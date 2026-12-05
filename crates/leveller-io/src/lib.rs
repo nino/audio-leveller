@@ -5,6 +5,8 @@
 //! `<name>_<key>.wav` next to the input, so a stage added later gets an output
 //! file without anything here changing.
 
+pub mod reader;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 

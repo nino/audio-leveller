@@ -2086,7 +2086,9 @@ version = "0.2.0"
 dependencies = [
  "leveller-corpus",
  "leveller-dsp",
+ "leveller-model",
  "leveller-pipeline",
+ "leveller-reader",
  "leveller-stages",
  "leveller-wav",
  "serde",
