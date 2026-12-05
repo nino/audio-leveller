@@ -107,6 +107,11 @@ pub fn run<I: IntoIterator<Item = String>>(argv: I) -> Result<(), String> {
     Ok(())
 }
 
+/// Script text on one line: an excerpt keeps the author's line breaks.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn time(seconds: f64) -> String {
     let m = (seconds / 60.0).floor();
     format!("{m:.0}:{:04.1}", seconds - m * 60.0)
@@ -139,7 +144,7 @@ fn summary(project: &Project) -> String {
                 "  {}  {} passes  “{}”",
                 time(start),
                 g.passes.len(),
-                doc.excerpt(g.from, (g.from + 8).min(g.to))
+                one_line(&doc.excerpt(g.from, (g.from + 8).min(g.to)))
             );
         }
     }
@@ -150,7 +155,7 @@ fn summary(project: &Project) -> String {
         }
         let _ = writeln!(out, "\n{} ({}):", class.label(), found.len());
         for d in found {
-            let expected = if d.from < d.to { doc.excerpt(d.from, d.to) } else { String::new() };
+            let expected = if d.from < d.to { one_line(&doc.excerpt(d.from, d.to)) } else { String::new() };
             let what = match (expected.is_empty(), d.heard.is_empty()) {
                 (true, _) => format!("+ “{}”", d.heard),
                 (false, true) => format!("− “{expected}”"),
