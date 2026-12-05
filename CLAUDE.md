@@ -15,10 +15,20 @@ asking first. Nino makes the product decisions: what the app does, how it
 sounds, what it looks like to a user, and what ships. When a change would alter
 any of those, ask Nino; when it only changes how the code gets there, decide.
 
-Owning the code doesn't loosen the rules below. The eval bounds, bit-identity,
-the commit style and the pre-PR review all still apply, and a refactor that
-moves the processed audio is a product change, so it needs the eval report
-like any other.
+Some things look like code but are product, so they stay with Nino:
+
+- **Names people depend on**: the `audio-leveller` binary, the
+  `_processed.wav` and `_roomtone.wav` output names, preset names, parameter
+  keys, and the app bundle and DMG names. Renaming internals is yours.
+- **Anything that moves the processed audio**, refactors included. It needs
+  Nino's sign-off as well as the eval report, and only Nino decides that a
+  movement is intended, which is what allows a baseline update.
+- **Retiring an app**: when the Tauri apps have reached parity, and so when the
+  AppKit apps can be deleted. Until then the AppKit and TypeScript trees keep
+  the "only when asked" rules under "Where the project is".
+
+Owning the code doesn't loosen the rest of this file either: the eval bounds,
+bit-identity, the commit style and the pre-PR review all still apply.
 
 ## Where the project is
 
