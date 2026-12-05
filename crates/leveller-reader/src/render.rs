@@ -1,0 +1,174 @@
+//! Cutting the recording to an edit.
+//!
+//! A pure function of the samples and the [`Piece`] list, so nothing is ever
+//! destroyed: changing a decision six edits later is a list operation, and the
+//! source file is only ever read.
+//!
+//! The word boundaries routing found are seeds, not cut points. At each join:
+//!
+//! 1. **Silence search.** Within the room the piece allows (the pause beside
+//!    the word, at most 0.4 s), move the edge to the quietest 20 ms. Inter-word
+//!    gaps are 50–200 ms, so this is the silence scan of `leveller-dsp`'s
+//!    segmenter at a much finer grain and with no minimum duration; at the
+//!    segmenter's defaults it would find nothing here.
+//! 2. **Zero crossing.** Within 2 ms, snap to a crossing, which removes most of
+//!    the step a crossfade would otherwise have to hide.
+//! 3. **Crossfade.** Equal-power, 10 ms: short enough not to smear a
+//!    consonant, long enough to kill the click.
+//!
+//! Not done yet, and named so it is not forgotten: gain matching between two
+//! passes recorded at different distances, a room-tone patch where the two
+//! sides' noise floors differ, and setting the gap at a join to the reader's
+//! own pause for that kind of boundary. The listening tests are what will say
+//! which of those matter most.
+
+use crate::edit::Piece;
+
+const SEARCH_WINDOW_SEC: f64 = 0.02;
+const SEARCH_HOP_SEC: f64 = 0.005;
+const ZERO_CROSSING_SEC: f64 = 0.002;
+const CROSSFADE_SEC: f64 = 0.010;
+
+/// The edit, rendered.
+pub fn render(channels: &[Vec<f32>], sample_rate: u32, pieces: &[Piece]) -> Vec<Vec<f32>> {
+    let rate = f64::from(sample_rate);
+    let length = channels.first().map_or(0, Vec::len);
+    let at = |seconds: f64| ((seconds * rate).round().max(0.0) as usize).min(length);
+    let mono = mixdown(channels);
+
+    let spans: Vec<(usize, usize)> = pieces
+        .iter()
+        .map(|p| {
+            let mut start = at(p.start);
+            let mut end = at(p.end);
+            if p.lead > 0.0 {
+                start = quietest(&mono, at(p.start - p.lead), start, rate);
+                start = zero_crossing(&mono, start, rate);
+            }
+            if p.tail > 0.0 {
+                end = quietest(&mono, end, at(p.end + p.tail), rate);
+                end = zero_crossing(&mono, end, rate);
+            }
+            (start, end.max(start))
+        })
+        .filter(|(s, e)| e > s)
+        .collect();
+
+    let fade = (CROSSFADE_SEC * rate) as usize;
+    channels
+        .iter()
+        .map(|channel| {
+            let mut out: Vec<f32> = Vec::with_capacity(length);
+            let mut previous_end: Option<usize> = None;
+            for &(start, end) in &spans {
+                let piece = &channel[start..end];
+                let contiguous = previous_end == Some(start);
+                previous_end = Some(end);
+                if out.is_empty() || contiguous {
+                    out.extend_from_slice(piece);
+                    continue;
+                }
+                let f = fade.min(piece.len() / 2).min(out.len() / 2);
+                let base = out.len() - f;
+                for k in 0..f {
+                    let theta = (k as f64 + 0.5) / f as f64 * std::f64::consts::FRAC_PI_2;
+                    let (fade_out, fade_in) = (theta.cos() as f32, theta.sin() as f32);
+                    out[base + k] = out[base + k] * fade_out + piece[k] * fade_in;
+                }
+                out.extend_from_slice(&piece[f..]);
+            }
+            out
+        })
+        .collect()
+}
+
+/// A stretch of the recording as it is, for playing back.
+pub fn excerpt(channels: &[Vec<f32>], sample_rate: u32, start: f64, end: f64) -> Vec<Vec<f32>> {
+    let rate = f64::from(sample_rate);
+    channels
+        .iter()
+        .map(|c| {
+            let a = ((start * rate).max(0.0) as usize).min(c.len());
+            let b = ((end * rate).max(0.0) as usize).min(c.len()).max(a);
+            c[a..b].to_vec()
+        })
+        .collect()
+}
+
+fn mixdown(channels: &[Vec<f32>]) -> Vec<f32> {
+    let length = channels.first().map_or(0, Vec::len);
+    let n = channels.len().max(1) as f32;
+    (0..length).map(|i| channels.iter().map(|c| c[i]).sum::<f32>() / n).collect()
+}
+
+/// The centre of the quietest short window between `from` and `to`.
+fn quietest(mono: &[f32], from: usize, to: usize, rate: f64) -> usize {
+    let window = ((SEARCH_WINDOW_SEC * rate) as usize).max(1);
+    let hop = ((SEARCH_HOP_SEC * rate) as usize).max(1);
+    let (from, to) = (from.min(to), to.max(from));
+    if to - from < window {
+        return (from + to) / 2;
+    }
+    let mut best = (f64::INFINITY, (from + to) / 2);
+    let mut start = from;
+    while start + window <= to {
+        let energy: f64 = mono[start..start + window].iter().map(|s| f64::from(*s) * f64::from(*s)).sum();
+        if energy < best.0 {
+            best = (energy, start + window / 2);
+        }
+        start += hop;
+    }
+    best.1
+}
+
+fn zero_crossing(mono: &[f32], around: usize, rate: f64) -> usize {
+    let reach = (ZERO_CROSSING_SEC * rate) as usize;
+    let lo = around.saturating_sub(reach).max(1);
+    let hi = (around + reach).min(mono.len().saturating_sub(1));
+    (lo..=hi)
+        .filter(|&i| (mono[i - 1] <= 0.0) != (mono[i] <= 0.0))
+        .min_by_key(|&i| i.abs_diff(around))
+        .unwrap_or(around)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RATE: u32 = 1000;
+
+    fn piece(start: f64, end: f64, lead: f64, tail: f64) -> Piece {
+        Piece { start, end, lead, tail }
+    }
+
+    #[test]
+    fn the_whole_recording_as_one_piece_comes_back_unchanged() {
+        let signal: Vec<f32> = (0..2000).map(|i| ((i as f32) * 0.37).sin()).collect();
+        let out = render(std::slice::from_ref(&signal), RATE, &[piece(0.0, 2.0, 0.0, 0.0)]);
+        assert_eq!(out[0], signal, "a bypassed edit must be bit-identical");
+    }
+
+    #[test]
+    fn a_cut_lands_in_the_silence_beside_the_word() {
+        // Loud, then silent from 1.0 s to 1.2 s, then loud.
+        let signal: Vec<f32> = (0..3000)
+            .map(|i| if (1000..1200).contains(&i) { 0.0 } else { 0.5 * ((i as f32) * 0.9).sin() })
+            .collect();
+        // Keep up to the word ending at 0.98 s, with room to move into the
+        // gap; then from 2.0 s.
+        let out = render(&[signal], RATE, &[piece(0.0, 0.98, 0.0, 0.3), piece(2.0, 3.0, 0.0, 0.0)]);
+        let kept_first = out[0].len() - 1000 + 10;
+        assert!(kept_first > 1000 && kept_first < 1200, "the cut moved into the silence: {kept_first}");
+    }
+
+    #[test]
+    fn joins_are_crossfaded_not_butted() {
+        let a = vec![1.0f32; 1000];
+        let b = vec![-1.0f32; 1000];
+        let signal: Vec<f32> = a.into_iter().chain(b).collect();
+        let out = render(&[signal], RATE, &[piece(0.0, 0.5, 0.0, 0.0), piece(1.5, 2.0, 0.0, 0.0)]);
+        let steps = out[0].windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+        assert!(steps < 0.5, "no sample-to-sample jump of a full step: {steps}");
+        assert_eq!(out[0].len(), 1000 - 10);
+    }
+}

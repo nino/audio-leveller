@@ -2131,6 +2131,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "leveller-reader"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "leveller-stages"
 version = "0.2.0"
 dependencies = [
