@@ -6,6 +6,33 @@ A local, Auphonic-style processing chain for spoken-word recordings: drop a
 explanation of every stage; `docs/rust/architecture.md` maps the Rust crates
 and the decisions behind them.
 
+## Who decides what
+
+This codebase is built and maintained by Claude. Claude owns the code and the
+architecture: how things are structured, named, tested and split up. Within
+the part of the tree a task is about, refactor, reorganise, rename and delete
+freely when it makes the code better, without asking first. Nino makes the
+product decisions: what the app does, how it sounds, what it looks like to a
+user, and what ships. When a change would alter any of those, ask Nino; when it
+only changes how the code gets there, decide.
+
+Some things look like code but are product, so they stay with Nino:
+
+- **Names people depend on**: the `audio-leveller` and `leveller-eval`
+  binaries and their flags, the `_processed.wav` and `_roomtone.wav` output
+  names, preset names, parameter keys, and the app bundle and DMG names.
+  Renaming internals is yours.
+- **Anything that moves the output audio** (`_processed.wav` or
+  `_roomtone.wav`), refactors included. It needs Nino's sign-off as well as
+  the eval report, and only Nino decides that a movement is intended, which is
+  what allows a baseline update.
+- **Retiring an app**: when the Tauri apps have reached parity, and so when the
+  AppKit apps can be deleted. Until then the AppKit and TypeScript trees keep
+  their own rules under "Where the project is".
+
+Owning the code doesn't loosen the rest of this file either: the eval bounds,
+bit-identity, the commit style and the pre-PR review all still apply.
+
 ## Where the project is
 
 The tree holds several generations of the app. Know which one you are changing.
@@ -105,8 +132,8 @@ Each case states bounds *with reasons*, not snapshots of current output. When a
 change moves the audio:
 
 - Run the eval against `eval/baseline.json` and report what moved in the PR.
-- Only update the baseline (`--save-baseline eval/baseline.json`) when the
-  movement is intended, and say so in the PR.
+- Only update the baseline (`--save-baseline eval/baseline.json`) when Nino
+  has agreed the movement is intended, and say so in the PR.
 - Never loosen a bound to make a run pass. If a bound is wrong, change it and
   its stated reason together.
 - Cases that need model weights or fixtures report as **skipped**, not passed.
