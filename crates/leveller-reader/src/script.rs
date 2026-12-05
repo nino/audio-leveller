@@ -117,7 +117,8 @@ impl ScriptDoc {
         let mut para = 0;
         let mut sentence = 0;
 
-        for (from, chunk) in chunks(text) {
+        let chunks = chunks(text);
+        for (k, &(from, chunk)) in chunks.iter().enumerate() {
             if !chunk.chars().any(char::is_alphanumeric) {
                 // A dash or an ellipsis on its own is punctuation, not a word:
                 // it belongs to the gap, and it marks a phrase boundary.
@@ -143,7 +144,15 @@ impl ScriptDoc {
                 sentence += 1;
             }
             let index = words.len();
-            let (spoken, rule) = spoken_form(chunk);
+            // "No." is "number" only before one ("No. 7"); anywhere else it
+            // is the word, and its full stop ends a sentence.
+            let number_sign = fold(chunk).trim_end_matches(TRAILING).eq_ignore_ascii_case("no.")
+                && chunks.get(k + 1).is_some_and(|(_, next)| next.starts_with(|c: char| c.is_ascii_digit()));
+            let (spoken, rule) = if number_sign {
+                (vec!["number".to_string()], Some("abbreviation"))
+            } else {
+                spoken_form(chunk)
+            };
             let wildcard = spoken.is_empty();
             if let Some(rule) = rule {
                 normalisations.push(Normalisation {
@@ -162,7 +171,7 @@ impl ScriptDoc {
                 wildcard,
                 para,
                 sentence,
-                boundary: boundary_after(chunk),
+                boundary: if number_sign { Boundary::Word } else { boundary_after(chunk) },
                 repeated_nearby: false,
             });
         }
@@ -257,10 +266,13 @@ fn split_dashes<'a>(text: &'a str, from: usize, to: usize, out: &mut Vec<(usize,
     }
 }
 
-const SENTENCE_ABBREVIATIONS: [&str; 9] = ["dr.", "mr.", "mrs.", "ms.", "st.", "e.g.", "i.e.", "vs.", "no."];
+const SENTENCE_ABBREVIATIONS: [&str; 8] = ["dr.", "mr.", "mrs.", "ms.", "st.", "e.g.", "i.e.", "vs."];
+
+/// What can follow a word's own last character: closing quotes and brackets.
+const TRAILING: [char; 7] = ['"', '\'', '”', '’', ')', ']', '»'];
 
 fn boundary_after(raw: &str) -> Boundary {
-    let trimmed = raw.trim_end_matches(['"', '\'', '”', '’', ')', ']', '»']);
+    let trimmed = raw.trim_end_matches(TRAILING);
     let lower = trimmed.to_lowercase();
     if SENTENCE_ABBREVIATIONS.contains(&lower.as_str()) {
         return Boundary::Word;
@@ -309,7 +321,7 @@ fn mark_repeats(words: &mut [ScriptWord]) {
 
 // ------------------------------------------------------------ the expansion --
 
-const ABBREVIATIONS: [(&str, &[&str]); 16] = [
+const ABBREVIATIONS: [(&str, &[&str]); 15] = [
     ("dr", &["doctor"]),
     ("mr", &["mister"]),
     ("mrs", &["missus"]),
@@ -324,7 +336,6 @@ const ABBREVIATIONS: [(&str, &[&str]); 16] = [
     ("jr", &["junior"]),
     ("sr", &["senior"]),
     ("prof", &["professor"]),
-    ("no", &["number"]),
     ("km", &["kilometres"]),
 ];
 
@@ -337,8 +348,10 @@ pub fn spoken_form(raw: &str) -> (Vec<String>, Option<&'static str>) {
 
     // Abbreviations only when written with their full stop, so "no" and "st"
     // as ordinary words stay ordinary words. "&" needs none.
+    // Quotes, brackets and phrase punctuation may follow the stop: "i.e.,"
+    // and "Mr.”" are still abbreviations.
     let with_stop = folded
-        .trim_end_matches(['"', '\'', ')', ']'])
+        .trim_end_matches(|c: char| TRAILING.contains(&c) || matches!(c, ',' | ';' | ':'))
         .ends_with('.');
     for (abbr, expansion) in ABBREVIATIONS {
         let hit = if abbr == "&" {
@@ -489,7 +502,7 @@ fn expand_number(core: &str) -> Option<(Vec<String>, &'static str)> {
     let n: u64 = plain.parse().ok()?;
     // A four-digit number with no thousands separator is read as a year, which
     // is what it nearly always is in prose ("in 1984"); "1,984" stays a count.
-    if plain.len() == 4 && !core.contains(',') && (1100..2000).contains(&n) || (2010..2100).contains(&n) && plain.len() == 4 {
+    if plain.len() == 4 && !core.contains(',') && ((1100..2000).contains(&n) || (2010..2100).contains(&n)) {
         return Some((words(&year(n)), "year"));
     }
     Some((words(&cardinal(n)), "cardinal"))
@@ -596,8 +609,32 @@ mod tests {
         assert_eq!(spoken("Dr."), "doctor");
         assert_eq!(spoken("e.g."), "for example");
         assert_eq!(spoken("no"), "no");
-        assert_eq!(spoken("No."), "number");
+        // On its own "No." is the word; see `no_is_number_only_before_one`.
+        assert_eq!(spoken("No."), "no");
         assert_eq!(spoken("&"), "and");
+    }
+
+    #[test]
+    fn no_is_number_only_before_one() {
+        let spoken_doc = |text: &str| {
+            let doc = ScriptDoc::parse(text);
+            doc.words.iter().flat_map(|w| w.spoken.clone()).collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(spoken_doc("Track No. 7"), "track number seven");
+        assert_eq!(spoken_doc("He said no. Then left"), "he said no then left");
+        let doc = ScriptDoc::parse("He said no. Then left");
+        assert_eq!(doc.words[2].boundary, Boundary::Sentence);
+    }
+
+    #[test]
+    fn an_abbreviation_may_be_followed_by_punctuation() {
+        assert_eq!(spoken("i.e.,"), "that is");
+        assert_eq!(spoken("Mr.”"), "mister");
+    }
+
+    #[test]
+    fn a_thousands_comma_is_never_a_year() {
+        assert_eq!(spoken("2,020"), "two thousand and twenty");
     }
 
     #[test]
