@@ -12,7 +12,8 @@ export function pluralize(count: number, singular: string, plural = `${singular}
 
 /** "0:07.4", "12:03.0", "1:02:03": tenths while a chapter is short enough to want them. */
 export function formatTime(seconds: number): string {
-  const s = Math.max(0, seconds);
+  // Round to what is shown first, so 59.96 reads "1:00.0" and not "0:60.0".
+  const s = Math.round(Math.max(0, seconds) * 10) / 10;
   const hours = Math.floor(s / 3600);
   const minutes = Math.floor((s % 3600) / 60);
   if (hours > 0) {
@@ -54,6 +55,8 @@ export function classColor(kind: Class | "retake" | null): string {
       return "#b2453c";
     case "skip":
       return "#6b6b6b";
+    case "uncertain":
+      return "#a8a8a8";
     case "retake":
       return "#b98ede";
     default:

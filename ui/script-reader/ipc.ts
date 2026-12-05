@@ -10,7 +10,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
-export type Class = "misreading" | "minor" | "disfluency" | "falseStart" | "aside" | "skip";
+export type Class = "misreading" | "minor" | "disfluency" | "falseStart" | "aside" | "skip" | "uncertain";
 export type Resolution = "open" | "acceptRead" | "keepScript" | "ignore" | "cut";
 export type GroupStatus = "open" | "applied" | "rejected";
 

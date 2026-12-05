@@ -7,6 +7,7 @@ describe("formatTime", () => {
     expect(formatTime(723)).toBe("12:03.0");
     expect(formatTime(3723.9)).toBe("1:02:03");
     expect(formatTime(-1)).toBe("0:00.0");
+    expect(formatTime(59.96)).toBe("1:00.0");
   });
 });
 

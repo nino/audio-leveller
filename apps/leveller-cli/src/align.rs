@@ -113,8 +113,9 @@ fn one_line(text: &str) -> String {
 }
 
 fn time(seconds: f64) -> String {
-    let m = (seconds / 60.0).floor();
-    format!("{m:.0}:{:04.1}", seconds - m * 60.0)
+    // Round to tenths first, so 59.96 reads "1:00.0" and not "0:60.0".
+    let tenths = (seconds.max(0.0) * 10.0).round() as u64;
+    format!("{}:{:02}.{}", tenths / 600, tenths % 600 / 10, tenths % 10)
 }
 
 /// What a person wants to know first: how many passes, how many problems of
@@ -189,5 +190,6 @@ mod tests {
     fn times_read_as_minutes_and_seconds() {
         assert_eq!(time(7.42), "0:07.4");
         assert_eq!(time(125.0), "2:05.0");
+        assert_eq!(time(59.96), "1:00.0");
     }
 }
