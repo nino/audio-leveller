@@ -140,9 +140,13 @@ function Script({ editor, send }: { editor: EditorView; send: Send }) {
   return (
     <div className="script" ref={box}>
       {editor.words.map((word, i) => {
-        const classes = ["w", word.state];
-        if (word.class) classes.push(word.class);
-        if (word.issue && word.issue === editor.selected) classes.push("sel");
+        // States and classes are prefixed: bare names like "issue" are taken by
+        // the rail's own rows.
+        const classes = ["w", `s-${word.state}`];
+        if (word.class) classes.push(`c-${word.class}`);
+        // A word that only has added words before it carries their issue, so a
+        // click on it finds them, but only the added words light up.
+        if (word.issue && word.issue === editor.selected && word.class !== null) classes.push("sel");
         if (word.wildcard) classes.push("wild");
         return (
           <span key={i}>

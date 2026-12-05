@@ -158,11 +158,11 @@ kbd {
   position: relative;
 }
 
-.w.read {
+.w.s-read {
   background: rgba(120, 190, 130, 0.12);
 }
 
-.w.unread {
+.w.s-unread {
   color: #8a8a8a;
 }
 
@@ -174,28 +174,28 @@ kbd {
   border-bottom: 1px dashed rgba(0, 0, 0, 0.3);
 }
 
-.w.issue.misreading,
-.w.issue.minor {
+.w.s-issue.c-misreading,
+.w.s-issue.c-minor {
   border-bottom: 2px solid #d98a12;
 }
 
-.w.issue.minor {
+.w.s-issue.c-minor {
   border-bottom-color: #b5b5b5;
 }
 
-.w.issue.skip,
-.w.issue.falseStart {
+.w.s-issue.c-skip,
+.w.s-issue.c-falseStart {
   text-decoration: line-through;
   text-decoration-color: #c2413a;
   color: #8d8d8d;
 }
 
-.w.retake {
+.w.s-retake {
   background: rgba(191, 143, 232, 0.34);
   box-shadow: 0 2px 0 rgba(142, 92, 196, 0.75);
 }
 
-.w.resolved {
+.w.s-resolved {
   border-bottom: 2px solid rgba(60, 150, 70, 0.55);
 }
 
@@ -216,7 +216,7 @@ kbd {
   pointer-events: none;
 }
 
-.w.resolved .ghost {
+.w.s-resolved .ghost {
   color: #3f7a45;
 }
 

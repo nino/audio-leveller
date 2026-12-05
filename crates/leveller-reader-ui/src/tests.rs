@@ -184,3 +184,24 @@ fn inputs_arrive_as_json_from_the_webview() {
     let input: Input = serde_json::from_str(r#"{"kind":"setGroupStatus","group":1,"status":"applied"}"#).unwrap();
     assert_eq!(Msg::from(input), Msg::SetGroupStatus { group: 1, status: GroupStatus::Applied });
 }
+
+/// The names `ui/script-reader/ipc.ts` reads. A rename here that is not
+/// made there would draw an empty window rather than fail to compile.
+#[test]
+fn the_view_serialises_with_the_names_the_webview_reads() {
+    let mut m = opened();
+    let editor = serde_json::to_value(m.view()).unwrap();
+    for key in ["revision", "screen", "recordingName", "modelInstalled", "hasProject", "status", "export", "editor"] {
+        assert!(editor.get(key).is_some(), "{key}");
+    }
+    for key in ["wordCount", "words", "overview", "ribbon", "issues", "punchList", "removedSec", "unreadWords"] {
+        assert!(editor["editor"].get(key).is_some(), "editor.{key}");
+    }
+    assert_eq!(editor["status"]["kind"], "idle");
+    m.update(Msg::SelectGroup(0));
+    let retakes = serde_json::to_value(m.view()).unwrap();
+    for key in ["x", "lanes", "owner", "segments", "joins", "why"] {
+        assert!(retakes["retakes"]["card"].get(key).is_some(), "card.{key}");
+    }
+    assert!(retakes["retakes"]["card"]["lanes"][0].get("levelOffsetDb").is_some());
+}

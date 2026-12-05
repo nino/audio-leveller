@@ -103,8 +103,10 @@ export function Setup({ view, send, choose }: { view: View; send: Send; choose: 
         )}
         <Status view={view} />
         <div className="acts">
-          {view.editor === null && view.recording && view.script && view.status.kind !== "working" && (
-            <span className="hint small">Listening takes about a minute for every ten of audio.</span>
+          {view.hasProject && !working && (
+            <button className="aqua-button" onClick={() => send({ kind: "show", screen: "editor" })}>
+              Back to the editor
+            </button>
           )}
           <span className="spacer" />
           <button
@@ -112,7 +114,7 @@ export function Setup({ view, send, choose }: { view: View; send: Send; choose: 
             disabled={working || !view.recording || !draft.trim() || !view.modelInstalled}
             onClick={analyse}
           >
-            {working ? "Listening…" : "Check the reading"}
+            {working ? "Listening…" : view.hasProject ? "Check it again" : "Check the reading"}
           </button>
         </div>
       </section>

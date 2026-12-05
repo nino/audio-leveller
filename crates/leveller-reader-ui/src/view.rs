@@ -32,6 +32,8 @@ pub struct View {
     pub recording_name: Option<String>,
     pub script: String,
     pub model_installed: bool,
+    /// An analysis is open, so the setup screen can go back to it.
+    pub has_project: bool,
     pub status: StatusView,
     pub notice: Option<String>,
     pub export: ExportView,
@@ -300,6 +302,7 @@ pub(crate) fn build(model: &Model) -> View {
         recording_name: model.recording.as_ref().and_then(name),
         script: model.script.clone(),
         model_installed: model.model_installed,
+        has_project: model.project.is_some(),
         status: match &model.status {
             Status::Idle => StatusView::Idle,
             Status::Working { phase, fraction } => StatusView::Working { label: phase.label(), fraction: *fraction },

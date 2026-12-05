@@ -177,6 +177,7 @@ export interface View {
   recordingName: string | null;
   script: string;
   modelInstalled: boolean;
+  hasProject: boolean;
   status: StatusView;
   notice: string | null;
   export: ExportView;
