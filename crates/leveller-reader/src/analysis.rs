@@ -106,7 +106,7 @@ pub enum Kind {
     Deletion,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Class {
     /// A different word from the one written.
@@ -1096,25 +1096,9 @@ fn median_f64(values: &[f64]) -> Option<f64> {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
-    use crate::ctc::tests::emissions_for;
-
-    /// Run the whole analysis on a "recording" spelled out as text. Each word
-    /// of `said` is spoken; `/` is a half-second pause.
-    pub fn analyse_said(script: &str, said: &str) -> (ScriptDoc, Analysis) {
-        let doc = ScriptDoc::parse(script);
-        let text: String = said
-            .split(' ')
-            .map(|w| if w == "/" { ".........................".to_string() } else { w.to_string() })
-            .collect::<Vec<_>>()
-            .join(" ");
-        let e = emissions_for(&format!("..{text}.."), 2);
-        let heard = ctc::greedy(&e);
-        let levels = vec![-20.0f32; e.frames];
-        let a = analyse(&doc, &e, &heard, &Levels { frame_db: &levels });
-        (doc, a)
-    }
+    use crate::synthetic::analyse_said;
 
     const SENTENCE: &str = "Nobody has ever found a reliable way to notice it from the inside, which is why the second pass exists at all.";
 

@@ -26,3 +26,5 @@ pub mod edit;
 pub mod render;
 pub mod route;
 pub mod script;
+#[doc(hidden)]
+pub mod synthetic;

@@ -284,35 +284,9 @@ pub fn spell(token: &str) -> Option<Vec<usize>> {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
-
-    /// Emissions that say `text` clearly, one symbol per `per` frames with a
-    /// blank between letters and the separator between words. A `.` in the
-    /// text is a frame of silence (blank).
-    pub fn emissions_for(text: &str, per: usize) -> Emissions {
-        let mut frames: Vec<usize> = Vec::new();
-        for c in text.chars() {
-            let s = match c {
-                ' ' => SEPARATOR,
-                '.' => BLANK,
-                c => symbol(c).expect("a letter of the alphabet"),
-            };
-            for _ in 0..per {
-                frames.push(s);
-            }
-            if c != ' ' && c != '.' {
-                frames.push(BLANK);
-            }
-        }
-        let mut logp = Vec::new();
-        for s in frames {
-            for k in 0..VOCAB.len() {
-                logp.push(if k == s { -0.05 } else { -6.0 });
-            }
-        }
-        Emissions::new(0.02, VOCAB.len(), logp)
-    }
+    use crate::synthetic::emissions_for;
 
     #[test]
     fn the_alphabet_round_trips() {

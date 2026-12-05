@@ -559,7 +559,7 @@ pub fn punch_list(script: &ScriptDoc, analysis: &Analysis, decisions: &Decisions
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::analysis::tests::analyse_said;
+    use crate::synthetic::analyse_said;
 
     const SENTENCE: &str = "Nobody has ever found a reliable way to notice it from the inside, which is why the second pass exists at all.";
     const SAID: &str = "nobody has ever found a reliable way to notice it from the inside which is why the second pass exists at all / \
