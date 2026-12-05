@@ -608,8 +608,11 @@ pub fn analyse(script: &ScriptDoc, emissions: &Emissions, heard: &[Heard], level
             // the written word, however similar the spellings look ("reliable"
             // and "dependable" are four edits apart). Without one, spelling is
             // all there is.
+            // A very large margin is a different word even when the spellings
+            // are close: "old" for "cold" is one letter away and means
+            // something else.
             let clearly_different = match margin {
-                Some(m) => m >= MARGIN_MISREAD && d > 0.3,
+                Some(m) => m >= MARGIN_MISREAD && (d > 0.3 || m >= 2.0 * MARGIN_MISREAD),
                 None => d > 0.5,
             };
             let (class, why) = if clarity < UNCERTAIN_CLARITY {
@@ -679,13 +682,9 @@ pub fn analyse(script: &ScriptDoc, emissions: &Emissions, heard: &[Heard], level
 
         for ins in &p.inserted {
             let words: Vec<&str> = ins.text.split(' ').collect();
-            let nearby: Vec<String> = (ins.before.saturating_sub(8)..(ins.before + 2).min(nwords))
-                .flat_map(|w| script.words[w].spoken.clone())
-                .collect();
-            let repeats = words.iter().filter(|w| nearby.iter().any(|n| n == *w || (w.len() >= 2 && n.starts_with(*w)))).count();
             let (class, why) = if ins.filler {
                 (Class::Disfluency, "A filled pause.".to_string())
-            } else if repeats * 2 >= words.len() {
+            } else if is_false_start(script, ins.before, &words) {
                 (Class::FalseStart, "Words from around here said and then said again.".to_string())
             } else {
                 (Class::Aside, format!("“{}” is not in the script.", ins.text))
@@ -971,6 +970,26 @@ fn script_margin(emissions: &Emissions, f0: usize, f1: usize, spoken: &[String])
     Some(((best_total - script_total).max(0.0) + missed) / letters.max(1) as f32)
 }
 
+/// Whether added words are a start at what comes next ("the ca" before "the
+/// cat") or a repeat of what was just read, rather than words of the reader's
+/// own. Matched as a run against the script on either side of the
+/// insertion: matching single words anywhere nearby took "and so on" for a
+/// false start because "on" and "so" (from "solid") were close by.
+fn is_false_start(script: &ScriptDoc, before: usize, words: &[&str]) -> bool {
+    let spoken = |range: std::ops::Range<usize>| -> Vec<String> {
+        range.flat_map(|w| script.words[w].spoken.clone()).collect()
+    };
+    let n = words.len();
+    let next = spoken(before..(before + n).min(script.words.len()));
+    let starts_next = next.len() >= n
+        && words.iter().zip(&next).enumerate().all(|(i, (w, s))| {
+            *w == s.as_str() || (i + 1 == n && w.len() >= 2 && s.starts_with(*w))
+        });
+    let previous = spoken(before.saturating_sub(n)..before);
+    let repeats_previous = previous.len() >= n && previous[previous.len() - n..].iter().zip(words).all(|(s, w)| s == w);
+    starts_next || repeats_previous
+}
+
 /// The suggested comp for one group: for each word in `from..to`, which
 /// member pass to keep it from.
 ///
@@ -1153,6 +1172,17 @@ mod tests {
         assert!(classes.contains(&(Class::Disfluency, "um")), "{classes:?}");
         assert!(classes.contains(&(Class::Skip, "")), "{classes:?}");
         assert!(classes.contains(&(Class::Aside, "and then it left")), "{classes:?}");
+    }
+
+    #[test]
+    fn a_false_start_is_a_run_of_the_script_and_an_aside_is_not() {
+        let doc = ScriptDoc::parse("The well had frozen solid. The cat sat on the mat. It was not a remarkable cat.");
+        let at = |w: &str| doc.words.iter().position(|x| x.raw == w).unwrap();
+        assert!(is_false_start(&doc, at("cat"), &["cat"]), "a word said twice");
+        assert!(is_false_start(&doc, at("sat"), &["sa"]), "a word begun");
+        assert!(is_false_start(&doc, at("on"), &["cat", "sat"]), "the words just read, again");
+        // "on" and "so" (from "solid") are both close by, but not as a run.
+        assert!(!is_false_start(&doc, at("It"), &["and", "so", "on"]));
     }
 
     #[test]
