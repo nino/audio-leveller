@@ -59,6 +59,12 @@ export function Editor({ view, editor, send }: Props) {
         case "x":
           resolve("cut");
           break;
+        case "r":
+          if (selected?.canRetake) send({ kind: "markRetake", id: selected.id });
+          break;
+        case "n":
+          if (selected?.kind === "retake" && selected.group != null) send({ kind: "notRetake", group: selected.group });
+          break;
         case "Enter":
           if (selected?.group != null) send({ kind: "selectGroup", group: selected.group });
           break;
@@ -347,6 +353,13 @@ function Detail({ issue, playing, send }: { issue: IssueView; playing: boolean; 
           >
             Compare the passes <kbd>⏎</kbd>
           </button>
+          <button
+            title="These were read once: treat the later reading as added words"
+            className="aqua-button small"
+            onClick={() => issue.group != null && send({ kind: "notRetake", group: issue.group })}
+          >
+            Not a retake <kbd>n</kbd>
+          </button>
         </div>
       </section>
     );
@@ -390,6 +403,15 @@ function Detail({ issue, playing, send }: { issue: IssueView; playing: boolean; 
             onClick={() => send({ kind: "resolve", id: issue.id, resolution: "cut" })}
           >
             Cut <kbd>x</kbd>
+          </button>
+        )}
+        {issue.canRetake && (
+          <button
+            title="The reader went back here: compare this reading with the one before it"
+            className="aqua-button small"
+            onClick={() => send({ kind: "markRetake", id: issue.id })}
+          >
+            It's a retake <kbd>r</kbd>
           </button>
         )}
       </div>

@@ -59,6 +59,9 @@ pub struct Inserted {
     pub text: String,
     /// Only "um", "uh" and the like.
     pub filler: bool,
+    /// Where each of its words starts, so a correction can name one.
+    #[serde(default)]
+    pub starts: Vec<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -169,6 +172,68 @@ pub struct Divergence {
     pub confidence: f32,
     /// One sentence on why it was classed this way.
     pub why: String,
+    /// For added words, where the reader would have gone back if this were
+    /// a retake: the first of them that, with the rest, reads the script
+    /// just before. A leading word that belongs to the abandoned reading
+    /// ("took *the*, Mr. Bucket took") stays with it.
+    #[serde(default)]
+    pub retake_at: Option<f64>,
+}
+
+/// The person's corrections to what was taken for a retake, as times in the
+/// recording, so they survive a new analysis that renumbers everything else.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Overrides {
+    /// The reader went back here.
+    pub retakes: Vec<f64>,
+    /// And did not go back anywhere in these spans.
+    pub not_retakes: Vec<(f64, f64)>,
+}
+
+/// How far a heard word may start from a time and still be the word meant.
+const OVERRIDE_SLACK: f64 = 0.03;
+
+impl Overrides {
+    pub fn is_empty(&self) -> bool {
+        self.retakes.is_empty() && self.not_retakes.is_empty()
+    }
+
+    /// Mark a retake at `at`, undoing any "not a retake" that covered it.
+    pub fn mark_retake(&mut self, at: f64) {
+        self.not_retakes.retain(|&(a, b)| !(a - OVERRIDE_SLACK..=b + OVERRIDE_SLACK).contains(&at));
+        if !self.retakes.iter().any(|t| (t - at).abs() < OVERRIDE_SLACK) {
+            self.retakes.push(at);
+        }
+    }
+
+    /// Mark `from..to` as read once, undoing any retake marked inside it.
+    pub fn mark_not_retake(&mut self, from: f64, to: f64) {
+        self.retakes.retain(|t| !(from - OVERRIDE_SLACK..=to + OVERRIDE_SLACK).contains(t));
+        self.not_retakes.push((from, to));
+    }
+
+    fn hints(&self, heard: &[Heard], sec: impl Fn(usize) -> f64 + Copy) -> route::Hints {
+        // Row `h` is the point just before heard word `h`.
+        let first_from = |t: f64| heard.iter().position(|h| sec(h.start) >= t - OVERRIDE_SLACK);
+        route::Hints {
+            force: self.retakes.iter().filter_map(|&t| first_from(t)).collect(),
+            forbid: self
+                .not_retakes
+                .iter()
+                .flat_map(|&(a, b)| {
+                    (0..=heard.len()).filter(move |&h| {
+                        let t = heard.get(h).map_or(f64::INFINITY, |w| sec(w.start));
+                        // The row after the span's last word too, so the
+                        // route cannot go back just as the span ends.
+                        let previous = h.checked_sub(1).and_then(|p| heard.get(p)).map_or(f64::NEG_INFINITY, |w| sec(w.start));
+                        (a - OVERRIDE_SLACK..=b + OVERRIDE_SLACK).contains(&t)
+                            || (a - OVERRIDE_SLACK..=b + OVERRIDE_SLACK).contains(&previous)
+                    })
+                })
+                .collect(),
+        }
+    }
 }
 
 /// A backward jump between two passes, and what in the audio supports it.
@@ -289,6 +354,17 @@ const FUNCTION_WORDS: [&str; 24] = [
 ];
 
 pub fn analyse(script: &ScriptDoc, emissions: &Emissions, heard: &[Heard], levels: &Levels) -> Analysis {
+    analyse_with(script, emissions, heard, levels, &Overrides::default())
+}
+
+/// [`analyse`], with the person's corrections to the retakes.
+pub fn analyse_with(
+    script: &ScriptDoc,
+    emissions: &Emissions,
+    heard: &[Heard],
+    levels: &Levels,
+    overrides: &Overrides,
+) -> Analysis {
     let tokens = script.tokens();
     let targets: Vec<Target> = tokens
         .iter()
@@ -301,8 +377,9 @@ pub fn analyse(script: &ScriptDoc, emissions: &Emissions, heard: &[Heard], level
         .collect();
     let heard = &join_split_words(heard, &tokens);
     let heard_text: Vec<&str> = heard.iter().map(|h| h.text.as_str()).collect();
-    let steps = route::route(&heard_text, &targets, Costs::default());
     let sec = |frame: usize| emissions.seconds(frame);
+    let hints = overrides.hints(heard, sec);
+    let steps = route::route_with(&heard_text, &targets, Costs::default(), &hints);
     let nwords = script.words.len();
 
     // ---- passes, from the steps ----
@@ -427,6 +504,7 @@ pub fn analyse(script: &ScriptDoc, emissions: &Emissions, heard: &[Heard], level
                     run.text.push(' ');
                     run.text.push_str(&hw.text);
                     run.filler &= is_filler(&hw.text);
+                    run.starts.push(sec(hw.start));
                 }
                 _ => runs.push(Inserted {
                     before,
@@ -434,6 +512,7 @@ pub fn analyse(script: &ScriptDoc, emissions: &Emissions, heard: &[Heard], level
                     end: sec(hw.end),
                     text: hw.text.clone(),
                     filler: is_filler(&hw.text),
+                    starts: vec![sec(hw.start)],
                 }),
             }
         }
@@ -630,7 +709,9 @@ pub fn analyse(script: &ScriptDoc, emissions: &Emissions, heard: &[Heard], level
                 None => d,
             };
             divergences.push(Divergence {
-                id: format!("sub-{}-{}", p.number, r.word),
+                // Named by word and time, not by pass, so a correction that
+                // adds a pass does not reopen every decision after it.
+                id: format!("sub-{}-{:.0}", r.word, r.start * 100.0),
                 pass: k,
                 kind: Kind::Substitution,
                 class,
@@ -641,6 +722,7 @@ pub fn analyse(script: &ScriptDoc, emissions: &Emissions, heard: &[Heard], level
                 heard: heard_text.to_string(),
                 confidence: confidence.clamp(0.0, 1.0),
                 why,
+                retake_at: None,
             });
         }
 
@@ -665,7 +747,7 @@ pub fn analyse(script: &ScriptDoc, emissions: &Emissions, heard: &[Heard], level
                     (Class::Skip, format!("“{}” was not read.", script.excerpt(from, to)))
                 };
                 divergences.push(Divergence {
-                    id: format!("del-{}-{}", p.number, from),
+                    id: format!("del-{}-{:.0}", from, at * 100.0),
                     pass: k,
                     kind: Kind::Deletion,
                     class,
@@ -676,6 +758,7 @@ pub fn analyse(script: &ScriptDoc, emissions: &Emissions, heard: &[Heard], level
                     heard: String::new(),
                     confidence: 0.8,
                     why,
+                    retake_at: None,
                 });
             }
             s = e;
@@ -694,7 +777,7 @@ pub fn analyse(script: &ScriptDoc, emissions: &Emissions, heard: &[Heard], level
             let clarity = emissions.clarity(f0, emissions.frame_at(ins.end).max(f0 + 1));
             let class = if clarity < UNCERTAIN_CLARITY && class == Class::Aside { Class::Uncertain } else { class };
             divergences.push(Divergence {
-                id: format!("ins-{}-{}-{:.0}", p.number, ins.before, ins.start * 100.0),
+                id: format!("ins-{}-{:.0}", ins.before, ins.start * 100.0),
                 pass: k,
                 kind: Kind::Insertion,
                 class,
@@ -705,6 +788,10 @@ pub fn analyse(script: &ScriptDoc, emissions: &Emissions, heard: &[Heard], level
                 heard: ins.text.clone(),
                 confidence: clarity.exp().clamp(0.0, 1.0),
                 why,
+                retake_at: (!ins.filler)
+                    .then(|| retake_offset(script, ins.before, &words))
+                    .flatten()
+                    .and_then(|k| ins.starts.get(k).copied()),
             });
         }
     }
@@ -1008,6 +1095,29 @@ fn join_split_words(heard: &[Heard], tokens: &[crate::script::Token]) -> Vec<Hea
     out
 }
 
+/// Which of some added words start a re-read of the script just before
+/// them: the earliest from which the rest spell those script words, so the
+/// longest re-read wins over "took" alone. Letters are compared loosely,
+/// because the decoder's spelling wanders ("buckett"), but the first word
+/// must itself be close, or "the mister" would pass for "so Mr." on the
+/// strength of everything after it.
+pub fn retake_offset(script: &ScriptDoc, before: usize, words: &[&str]) -> Option<usize> {
+    for k in 0..words.len() {
+        let tail: String = words[k..].concat();
+        if tail.len() < 3 {
+            break;
+        }
+        for m in 1..=(words.len() - k + 1).min(before) {
+            let first = script.words[before - m].spoken.concat();
+            let target: String = (before - m..before).flat_map(|w| script.words[w].spoken.clone()).collect();
+            if distance(words[k], &first) <= 0.34 && distance(&tail, &target) <= 0.2 {
+                return Some(k);
+            }
+        }
+    }
+    None
+}
+
 /// Whether added words are a start at what comes next ("the ca" before "the
 /// cat") or a repeat of what was just read, rather than words of the reader's
 /// own. Matched as a run against the script on either side of the
@@ -1251,6 +1361,33 @@ mod tests {
         let dig = doc.words.iter().position(|w| w.raw == "Dig").unwrap();
         let owner_pass = |w: usize| g.suggested[w - g.from].map(|m| g.passes[m]);
         assert_eq!(owner_pass(dig), Some(*g.passes.last().unwrap()), "{:?}", g.suggested);
+    }
+
+    #[test]
+    fn the_person_can_call_added_words_a_retake_or_a_retake_one_reading() {
+        let script = "So Mr. Bucket took his hat off and sat down.";
+        let said = "so mister bucket took the mister buckett took his hat off and sat down";
+        let (doc, e, heard, levels) = crate::synthetic::said(script, said);
+        let levels = Levels { frame_db: &levels };
+        let a = analyse(&doc, &e, &heard, &levels);
+        assert!(a.groups.is_empty(), "too short to be a retake on its own: {:#?}", a.divergences);
+        let added = a.divergences.iter().find(|d| d.kind == Kind::Insertion).expect("added words");
+        // "the" belongs to the abandoned reading; the retake starts at "mister".
+        let at = added.retake_at.expect("a retake can start inside them");
+        assert!(at > added.start, "{added:?}");
+
+        let mut o = Overrides::default();
+        o.mark_retake(at);
+        let b = analyse_with(&doc, &e, &heard, &levels, &o);
+        assert_eq!(b.groups.len(), 1, "{:#?}", b.divergences);
+        let mr = doc.words.iter().position(|w| w.raw == "Mr.").unwrap();
+        assert_eq!(b.passes[1].from, mr, "the retake starts at “Mr.”, not at “the”");
+
+        let second = &b.passes[b.groups[0].passes[1]];
+        o.mark_not_retake(second.start - 0.2, second.start + 1.0);
+        assert!(o.retakes.is_empty(), "calling it one reading undoes the retake");
+        let c = analyse_with(&doc, &e, &heard, &levels, &o);
+        assert!(c.groups.is_empty());
     }
 
     #[test]

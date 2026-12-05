@@ -92,7 +92,7 @@ pub fn run<I: IntoIterator<Item = String>>(argv: I) -> Result<(), String> {
             }
         }
     };
-    let (project, _) = analyse_recording(&recording, &script, &progress).map_err(|e| e.to_string())?;
+    let (project, _) = analyse_recording(&recording, &script, None, &progress).map_err(|e| e.to_string())?;
 
     let json = || serde_json::to_string_pretty(&project.analysis).map_err(|e| format!("could not render the analysis: {e}"));
     if let Some(path) = &args.report {

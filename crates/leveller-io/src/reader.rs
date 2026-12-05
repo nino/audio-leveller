@@ -12,7 +12,7 @@
 use std::path::{Path, PathBuf};
 
 use leveller_model::wav2vec2::{self, FRAME_SAMPLES, FRAME_SEC, SYMBOLS, WAV2VEC2, Wav2Vec2};
-use leveller_reader::analysis::{Analysis, Levels, analyse};
+use leveller_reader::analysis::{Analysis, Levels, Overrides, analyse_with};
 use leveller_reader::ctc::{self, Emissions, Heard};
 use leveller_reader::edit::Decisions;
 use leveller_reader::render;
@@ -178,10 +178,12 @@ pub fn emissions(
 }
 
 /// Analyse a recording against a script, and keep whatever decisions an
-/// earlier project for it holds.
+/// earlier project for it holds. `overrides`, when given, replace the
+/// earlier project's corrections to the retakes.
 pub fn analyse_recording(
     recording: &Path,
     script: &str,
+    overrides: Option<Overrides>,
     progress: &(dyn Fn(Phase, f64) + Sync),
 ) -> Result<(Project, Audio), ReaderError> {
     if script.trim().is_empty() {
@@ -195,21 +197,24 @@ pub fn analyse_recording(
     let doc = ScriptDoc::parse(script);
     let heard = ctc::greedy(&e);
     let levels = frame_levels(&input);
-    let analysis = analyse(&doc, &e, &heard, &Levels { frame_db: &levels });
-    // The analysis is a timeline, so it ends where the recording does, to
-    // the sample: the model's frames round it, and an edit that cut nothing
-    // must still be the whole recording.
-    let mut analysis = analysis;
-    analysis.duration = audio.signal.channels().first().map_or(0, Vec::len) as f64 / f64::from(audio.signal.sample_rate());
     // Decisions are kept by id, and the ids name groups and words by their
     // place in the script, so they only mean the same thing against the same
     // script and the same kind of analysis. Otherwise they start again.
-    let decisions = load_project(recording)
+    let mut decisions = load_project(recording)
         .ok()
         .flatten()
         .filter(|old| old.version == PROJECT_VERSION && old.script == script)
         .map(|p| p.decisions)
         .unwrap_or_default();
+    if let Some(overrides) = overrides {
+        decisions.overrides = overrides;
+    }
+    let analysis = analyse_with(&doc, &e, &heard, &Levels { frame_db: &levels }, &decisions.overrides);
+    // The analysis is a timeline, so it ends where the recording does, to
+    // the sample: the model's frames round it, and an edit that cut nothing
+    // must still be the whole recording.
+    let mut analysis = analysis;
+    analysis.duration = audio.signal.channels().first().map_or(0, Vec::len) as f64 / f64::from(audio.signal.sample_rate());
     let project = Project {
         version: PROJECT_VERSION,
         script: script.to_string(),
@@ -338,7 +343,7 @@ mod tests {
             format: leveller_wav::SampleFormat::Int,
         };
         std::fs::write(&wav, leveller_wav::encode(&audio).unwrap()).unwrap();
-        let err = analyse_recording(&wav, "Hello there.", &|_, _| {}).unwrap_err();
+        let err = analyse_recording(&wav, "Hello there.", None, &|_, _| {}).unwrap_err();
         assert!(matches!(err, ReaderError::NoModel), "{err}");
     }
 }

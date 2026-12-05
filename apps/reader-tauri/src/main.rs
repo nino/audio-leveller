@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use leveller_audio::{Clip, Player};
 use leveller_io::reader::{self, Phase};
 use leveller_model::wav2vec2::{self, WAV2VEC2};
+use leveller_reader::analysis::Overrides;
 use leveller_reader::edit::{Piece, PunchItem};
 use leveller_reader::render;
 use leveller_reader_ui::{ENVELOPE_SEC, Effect, Input, Model, Msg, Playback, View};
@@ -94,7 +95,7 @@ fn is_working(app: &AppHandle) -> bool {
 
 fn run(app: &AppHandle, effect: Effect) {
     match effect {
-        Effect::Analyse { recording, script } => analyse(app.clone(), recording, script),
+        Effect::Analyse { recording, script, overrides } => analyse(app.clone(), recording, script, overrides),
         Effect::Save(project) => {
             let recording = app.state::<Shell>().model.lock().expect("the model lock").recording().cloned();
             if let Some(recording) = recording
@@ -205,7 +206,7 @@ fn audio(app: &AppHandle) -> Option<Arc<Audio>> {
     app.state::<Shell>().audio.lock().expect("the audio lock").as_ref().map(|o| o.audio.clone())
 }
 
-fn analyse(app: AppHandle, recording: PathBuf, script: String) {
+fn analyse(app: AppHandle, recording: PathBuf, script: String, overrides: Option<Overrides>) {
     std::thread::spawn(move || {
         let last: Mutex<Option<Instant>> = Mutex::new(None);
         let progress = |phase: Phase, fraction: f64| {
@@ -222,7 +223,7 @@ fn analyse(app: AppHandle, recording: PathBuf, script: String) {
         // A panic must still end the run, or the window would show it
         // working for good and refuse every file after it.
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            reader::analyse_recording(&recording, &script, &progress).map_err(|e| e.to_string())
+            reader::analyse_recording(&recording, &script, overrides.clone(), &progress).map_err(|e| e.to_string())
         }))
         .unwrap_or_else(|panic| Err(panic_message(panic.as_ref())));
         match result {

@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::analysis::{Analysis, Class, Divergence, Kind, Pass, RetakeGroup};
+use crate::analysis::{Analysis, Class, Divergence, Kind, Overrides, Pass, RetakeGroup};
 use crate::script::ScriptDoc;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,6 +54,10 @@ pub struct GroupDecision {
 pub struct Decisions {
     pub resolutions: BTreeMap<String, Resolution>,
     pub groups: BTreeMap<String, GroupDecision>,
+    /// Corrections to what the analysis took for retakes. Unlike the rest,
+    /// these change the analysis itself, which runs again when they do.
+    #[serde(default)]
+    pub overrides: Overrides,
 }
 
 /// A run of words a comp takes from one pass.
@@ -87,7 +91,7 @@ const MAX_WINDOW: f64 = 0.4;
 
 impl Decisions {
     pub fn is_empty(&self) -> bool {
-        self.resolutions.is_empty() && self.groups.is_empty()
+        self.resolutions.is_empty() && self.groups.is_empty() && self.overrides.is_empty()
     }
 
     pub fn resolution(&self, id: &str) -> Resolution {

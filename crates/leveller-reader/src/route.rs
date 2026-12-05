@@ -70,6 +70,23 @@ impl Default for Costs {
     }
 }
 
+/// The person's corrections, as rows of the grid: a row is the point after
+/// that many heard words.
+///
+/// A forced row makes any jump there nearly free, so the route goes back at
+/// that point and lands wherever the words that follow fit best; the person
+/// says *that* it is a retake, the router still finds *of what*. A forbidden
+/// row allows no jump at all, so a re-read there is routed as added words.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Hints {
+    pub force: Vec<usize>,
+    pub forbid: Vec<usize>,
+}
+
+/// What a forced jump is worth: more than any stretch of a chapter could
+/// charge against it, so the route takes it whatever else it costs.
+const FORCE_BONUS: f32 = 1000.0;
+
 /// What the router sees of a script token.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Target<'a> {
@@ -131,6 +148,7 @@ const FINAL_DELETE: u8 = 2 << 2;
 
 struct Grid<'a> {
     heard: &'a [&'a str],
+    hints: &'a Hints,
     targets: &'a [Target<'a>],
     costs: Costs,
     /// Substitution cost of each heard word against each distinct token text,
@@ -144,7 +162,7 @@ struct Grid<'a> {
 }
 
 impl<'a> Grid<'a> {
-    fn new(heard: &'a [&'a str], targets: &'a [Target<'a>], costs: Costs) -> Self {
+    fn new(heard: &'a [&'a str], targets: &'a [Target<'a>], costs: Costs, hints: &'a Hints) -> Self {
         let mut kinds: HashMap<&str, usize> = HashMap::new();
         let target_kind: Vec<usize> = targets
             .iter()
@@ -188,6 +206,7 @@ impl<'a> Grid<'a> {
             .collect();
         Self {
             heard,
+            hints,
             targets,
             costs,
             substitution,
@@ -242,9 +261,11 @@ impl<'a> Grid<'a> {
         let mut best_right = f32::INFINITY;
         let mut best_source = m;
         let base = out.to_vec();
+        let allowed = !self.hints.forbid.contains(&i);
+        let jump = if self.hints.force.contains(&i) { self.costs.jump - FORCE_BONUS } else { self.costs.jump };
         for j in (0..=m).rev() {
-            if best_right.is_finite() {
-                let jumped = best_right - lambda * j as f32 + self.costs.jump + self.landing[j];
+            if allowed && best_right.is_finite() {
+                let jumped = best_right - lambda * j as f32 + jump + self.landing[j];
                 if jumped < out[j] {
                     out[j] = jumped;
                     finals[j] = FINAL_JUMP;
@@ -280,6 +301,11 @@ impl<'a> Grid<'a> {
 /// nothing, so an excerpt routes as well as a whole chapter, and chatter
 /// before the first line is simply inserted words.
 pub fn route(heard: &[&str], targets: &[Target<'_>], costs: Costs) -> Vec<Step> {
+    route_with(heard, targets, costs, &Hints::default())
+}
+
+/// [`route`], with the person's corrections.
+pub fn route_with(heard: &[&str], targets: &[Target<'_>], costs: Costs, hints: &Hints) -> Vec<Step> {
     let n = heard.len();
     let m = targets.len();
     if n == 0 {
@@ -288,7 +314,7 @@ pub fn route(heard: &[&str], targets: &[Target<'_>], costs: Costs) -> Vec<Step> 
     if m == 0 {
         return (0..n).map(|heard| Step::Insert { heard }).collect();
     }
-    let grid = Grid::new(heard, targets, costs);
+    let grid = Grid::new(heard, targets, costs, hints);
 
     // Forward, keeping checkpoints.
     let mut checkpoints: Vec<Vec<f32>> = vec![vec![0.0; m + 1]];
@@ -413,6 +439,26 @@ mod tests {
         let heard = ["the", "dog", "um", "sat", "the", "mat"];
         let steps = route(&heard, &targets(&script), Costs::default());
         assert_eq!(summary(&steps, &heard, &script), "the cat>dog +um sat -on the mat");
+    }
+
+    #[test]
+    fn the_person_can_force_a_short_retake_or_forbid_a_long_one() {
+        let script = ["so", "mister", "bucket", "took", "his", "hat", "off"];
+        // "so mister bucket took the / mister bucket took his hat off":
+        // too short a re-read, mid-sentence, to be worth a jump on its own.
+        let heard = ["so", "mister", "bucket", "took", "the", "mister", "bucket", "took", "his", "hat", "off"];
+        let t = targets(&script);
+        let plain = route(&heard, &t, Costs::default());
+        assert!(!plain.iter().any(|s| matches!(s, Step::Jump { .. })), "{}", summary(&plain, &heard, &script));
+        let forced = route_with(&heard, &t, Costs::default(), &Hints { force: vec![5], forbid: vec![] });
+        assert_eq!(summary(&forced, &heard, &script), "so mister bucket took +the <4:1 mister bucket took his hat off");
+
+        let mut long: Vec<&str> = script.to_vec();
+        long.extend_from_slice(&script);
+        let free = route(&long, &t, Costs::default());
+        assert!(free.iter().any(|s| matches!(s, Step::Jump { .. })));
+        let kept = route_with(&long, &t, Costs::default(), &Hints { force: vec![], forbid: (0..=long.len()).collect() });
+        assert!(!kept.iter().any(|s| matches!(s, Step::Jump { .. })), "{}", summary(&kept, &long, &script));
     }
 
     #[test]

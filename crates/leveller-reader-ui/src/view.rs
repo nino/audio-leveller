@@ -124,6 +124,8 @@ pub struct IssueView {
     pub status: Option<GroupStatus>,
     pub why: String,
     pub can_cut: bool,
+    /// Added words the person can say were a retake after all.
+    pub can_retake: bool,
     pub group: Option<usize>,
 }
 
@@ -235,6 +237,8 @@ pub enum Input {
     #[serde(rename_all = "camelCase")]
     Step { delta: i32, open_only: bool },
     Resolve { id: String, resolution: Resolution },
+    MarkRetake { id: String },
+    NotRetake { group: usize },
     ToggleFilter { class: Class },
     SelectGroup { group: usize },
     StepGroup { delta: i32 },
@@ -268,6 +272,8 @@ impl From<Input> for Msg {
             Input::SelectIssue { id } => Msg::SelectIssue(id),
             Input::Step { delta, open_only } => Msg::Step { delta, open_only },
             Input::Resolve { id, resolution } => Msg::Resolve { id, resolution },
+            Input::MarkRetake { id } => Msg::MarkRetake(id),
+            Input::NotRetake { group } => Msg::NotRetake(group),
             Input::ToggleFilter { class } => Msg::ToggleFilter(class),
             Input::SelectGroup { group } => Msg::SelectGroup(group),
             Input::StepGroup { delta } => Msg::StepGroup(delta),
@@ -409,6 +415,7 @@ fn editor(model: &Model, p: &Project, doc: &ScriptDoc) -> EditorView {
             status: None,
             why: x.why.clone(),
             can_cut: x.kind == Kind::Insertion,
+            can_retake: x.kind == Kind::Insertion && x.class != Class::Disfluency,
             group: None,
         })
         .collect();
@@ -430,6 +437,7 @@ fn editor(model: &Model, p: &Project, doc: &ScriptDoc) -> EditorView {
             status: Some(d.status(g)),
             why: g.notes.join(" "),
             can_cut: false,
+            can_retake: false,
             group: Some(k),
         });
     }

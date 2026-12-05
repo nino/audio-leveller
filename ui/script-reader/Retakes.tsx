@@ -150,6 +150,8 @@ function Card({ card, count, playing, send }: { card: CardView; count: number; p
         send({ kind: "setGroupStatus", group, status: "rejected" });
       } else if (e.key === "u") {
         send({ kind: "resetGroup", group });
+      } else if (e.key === "n") {
+        send({ kind: "notRetake", group });
       } else if (e.key === "]" || e.key === "ArrowDown") {
         send({ kind: "stepGroup", delta: 1 });
       } else if (e.key === "[" || e.key === "ArrowUp") {
@@ -293,6 +295,13 @@ function Card({ card, count, playing, send }: { card: CardView; count: number; p
         </button>
         <button className="aqua-button small" onClick={() => send({ kind: "resetGroup", group })}>
           Back to the suggestion <kbd>u</kbd>
+        </button>
+        <button
+          className="aqua-button small"
+          title="These were read once: treat the later reading as added words"
+          onClick={() => send({ kind: "notRetake", group })}
+        >
+          Not a retake <kbd>n</kbd>
         </button>
         <span className="spacer" />
         <button className="aqua-button small" onClick={() => send({ kind: "setGroupStatus", group, status: "rejected" })}>

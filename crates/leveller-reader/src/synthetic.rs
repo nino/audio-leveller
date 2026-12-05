@@ -7,7 +7,7 @@
 //! labelled real recording, not on these.
 
 use crate::analysis::{Analysis, Levels, analyse};
-use crate::ctc::{self, BLANK, Emissions, SEPARATOR, VOCAB, symbol};
+use crate::ctc::{self, BLANK, Emissions, Heard, SEPARATOR, VOCAB, symbol};
 use crate::script::ScriptDoc;
 
 /// Emissions that say `text` clearly, one symbol per `per` frames with a
@@ -37,9 +37,9 @@ pub fn emissions_for(text: &str, per: usize) -> Emissions {
     Emissions::new(0.02, VOCAB.len(), logp)
 }
 
-/// Run the whole analysis on a "recording" spelled out as text. Each word
-/// of `said` is spoken; `/` is a half-second pause.
-pub fn analyse_said(script: &str, said: &str) -> (ScriptDoc, Analysis) {
+/// The inputs of an analysis for a "recording" spelled out as text. Each
+/// word of `said` is spoken; `/` is a half-second pause.
+pub fn said(script: &str, said: &str) -> (ScriptDoc, Emissions, Vec<Heard>, Vec<f32>) {
     let doc = ScriptDoc::parse(script);
     let text: String = said
         .split(' ')
@@ -49,6 +49,12 @@ pub fn analyse_said(script: &str, said: &str) -> (ScriptDoc, Analysis) {
     let e = emissions_for(&format!("..{text}.."), 2);
     let heard = ctc::greedy(&e);
     let levels = vec![-20.0f32; e.frames];
+    (doc, e, heard, levels)
+}
+
+/// Run the whole analysis on a [`said`] recording.
+pub fn analyse_said(script: &str, text: &str) -> (ScriptDoc, Analysis) {
+    let (doc, e, heard, levels) = said(script, text);
     let a = analyse(&doc, &e, &heard, &Levels { frame_db: &levels });
     (doc, a)
 }

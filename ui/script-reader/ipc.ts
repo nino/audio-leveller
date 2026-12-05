@@ -54,6 +54,8 @@ export interface IssueView {
   status: GroupStatus | null;
   why: string;
   canCut: boolean;
+  /** Added words the person can say were a retake after all. */
+  canRetake: boolean;
   group: number | null;
 }
 
@@ -201,6 +203,8 @@ export type Input =
   | { kind: "selectIssue"; id: string | null }
   | { kind: "step"; delta: number; openOnly: boolean }
   | { kind: "resolve"; id: string; resolution: Resolution }
+  | { kind: "markRetake"; id: string }
+  | { kind: "notRetake"; group: number }
   | { kind: "toggleFilter"; class: Class }
   | { kind: "selectGroup"; group: number }
   | { kind: "stepGroup"; delta: number }

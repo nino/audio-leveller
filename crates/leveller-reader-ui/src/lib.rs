@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use leveller_io::reader::{Phase, Project};
-use leveller_reader::analysis::{Class, Kind};
+use leveller_reader::analysis::{Class, Kind, Overrides};
 use leveller_reader::edit::{self, GroupStatus, Piece, Resolution};
 use leveller_reader::script::ScriptDoc;
 
@@ -54,7 +54,9 @@ pub enum Playback {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
-    Analyse { recording: PathBuf, script: String },
+    /// `overrides`, when given, replace the project's corrections to the
+    /// retakes before it is analysed again.
+    Analyse { recording: PathBuf, script: String, overrides: Option<Overrides> },
     /// Write the project (the person's decisions changed).
     Save(Box<Project>),
     Play(Playback),
@@ -91,6 +93,11 @@ pub enum Msg {
     /// Next or previous issue; `open_only` skips what is decided.
     Step { delta: i32, open_only: bool },
     Resolve { id: String, resolution: Resolution },
+    /// Added words were a retake: go back where they start reading the
+    /// script again.
+    MarkRetake(String),
+    /// A retake group was read once: the later passes are added words.
+    NotRetake(usize),
     ToggleFilter(Class),
     SelectGroup(usize),
     StepGroup(i32),
@@ -126,6 +133,8 @@ pub struct Model {
     doc: Option<ScriptDoc>,
     envelope: Vec<f32>,
     selected: Option<String>,
+    /// Where a correction was made, to select what it became.
+    focus_at: Option<f64>,
     hidden: BTreeSet<Class>,
     group: usize,
     floor: f32,
@@ -155,6 +164,7 @@ impl Model {
             doc: None,
             envelope: Vec::new(),
             selected: None,
+            focus_at: None,
             // Minor differences and fillers are the noise of any reading; the
             // default view is the work list.
             hidden: [Class::Minor].into_iter().collect(),
@@ -251,8 +261,14 @@ impl Model {
                         self.status = Status::Idle;
                         self.set_project(*project);
                         self.screen = Screen::Editor;
+                        if let Some(at) = self.focus_at.take() {
+                            self.selected = self.issue_at(at);
+                        }
                     }
-                    Err(message) => self.status = Status::Failed(message),
+                    Err(message) => {
+                        self.focus_at = None;
+                        self.status = Status::Failed(message);
+                    }
                 }
                 None
             }
@@ -297,7 +313,7 @@ impl Model {
                     return None;
                 }
                 self.status = Status::Working { phase: Phase::Reading, fraction: 0.0 };
-                Some(Effect::Analyse { recording, script: self.script.clone() })
+                Some(Effect::Analyse { recording, script: self.script.clone(), overrides: None })
             }
             Msg::EditScript => {
                 self.screen = Screen::Setup;
@@ -319,6 +335,31 @@ impl Model {
                 None
             }
             Msg::Resolve { id, resolution } => self.resolve(&id, resolution),
+            Msg::MarkRetake(id) => {
+                let project = self.project.as_ref()?;
+                let d = project.analysis.divergences.iter().find(|d| d.id == id && d.kind == Kind::Insertion)?;
+                let at = d.retake_at.unwrap_or(d.start);
+                let mut overrides = project.decisions.overrides.clone();
+                overrides.mark_retake(at);
+                self.reanalyse(overrides, at)
+            }
+            Msg::NotRetake(group) => {
+                let project = self.project.as_ref()?;
+                let a = &project.analysis;
+                let g = a.groups.get(group)?;
+                let mut overrides = project.decisions.overrides.clone();
+                let mut first = f64::INFINITY;
+                // Every later pass's reading of the group, from the words it
+                // added before its first script word to its last word in it.
+                for &k in g.passes.iter().skip(1) {
+                    let p = &a.passes[k];
+                    let lead = p.inserted.iter().filter(|i| i.before <= p.from).map(|i| i.start).fold(p.start, f64::min);
+                    let last = (g.from..g.to).rev().find_map(|w| p.read(w)).map_or(p.end, |r| r.end);
+                    overrides.mark_not_retake(lead, last);
+                    first = first.min(lead);
+                }
+                self.reanalyse(overrides, first)
+            }
             Msg::ToggleFilter(class) => {
                 if !self.hidden.remove(&class) {
                     self.hidden.insert(class);
@@ -447,6 +488,18 @@ impl Model {
         }
     }
 
+    /// Run the analysis again with new corrections, and select what is at
+    /// `at` once it is back, so the person sees what their correction made.
+    fn reanalyse(&mut self, overrides: Overrides, at: f64) -> Option<Effect> {
+        if self.is_working() {
+            return None;
+        }
+        let recording = self.recording.clone()?;
+        self.focus_at = Some(at);
+        self.status = Status::Working { phase: Phase::Aligning, fraction: 0.0 };
+        Some(Effect::Analyse { recording, script: self.script.clone(), overrides: Some(overrides) })
+    }
+
     fn resolve(&mut self, id: &str, resolution: Resolution) -> Option<Effect> {
         let project = self.project.as_mut()?;
         let d = project.analysis.divergences.iter().find(|d| d.id == id)?;
@@ -464,6 +517,24 @@ impl Model {
             self.step(1, true);
         }
         Some(effect)
+    }
+
+    /// The issue nearest `at`: the retake group around it if there is one,
+    /// otherwise the divergence starting closest to it.
+    fn issue_at(&self, at: f64) -> Option<String> {
+        let a = &self.project.as_ref()?.analysis;
+        let group = a.groups.iter().find(|g| {
+            g.passes.iter().any(|&k| (a.passes[k].start - 1.0..=a.passes[k].end).contains(&at))
+                && g.passes.iter().skip(1).any(|&k| (a.passes[k].start - at).abs() < 1.5)
+        });
+        if let Some(g) = group {
+            return Some(g.id.clone());
+        }
+        a.divergences
+            .iter()
+            .min_by(|x, y| (x.start - at).abs().total_cmp(&(y.start - at).abs()))
+            .filter(|d| (d.start - at).abs() < 2.0)
+            .map(|d| d.id.clone())
     }
 
     /// The issues as the list shows them: live divergences in the classes
