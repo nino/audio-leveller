@@ -299,6 +299,7 @@ pub fn analyse(script: &ScriptDoc, emissions: &Emissions, heard: &[Heard], level
             sentence_start: t.sentence_start,
         })
         .collect();
+    let heard = &join_split_words(heard, &tokens);
     let heard_text: Vec<&str> = heard.iter().map(|h| h.text.as_str()).collect();
     let steps = route::route(&heard_text, &targets, Costs::default());
     let sec = |frame: usize| emissions.seconds(frame);
@@ -970,6 +971,43 @@ fn script_margin(emissions: &Emissions, f0: usize, f1: usize, spoken: &[String])
     Some(((best_total - script_total).max(0.0) + missed) / letters.max(1) as f32)
 }
 
+/// Heard words put back together where the model split one of the script's
+/// words in two: it hears "under ground" as readily as "underground", and the
+/// router, which reads word against word, would otherwise charge the split as
+/// a misreading plus an added word. That was enough to turn a three-word
+/// retake ("Dig deep underground! Dig deep under ground") into an aside.
+///
+/// Joined only when the two together spell a word of this script and the
+/// script never has the two apart, so a script that really says "under
+/// ground" keeps both.
+fn join_split_words(heard: &[Heard], tokens: &[crate::script::Token]) -> Vec<Heard> {
+    use std::collections::HashSet;
+    let words: HashSet<&str> = tokens.iter().map(|t| t.text.as_str()).collect();
+    let pairs: HashSet<(&str, &str)> = tokens.windows(2).map(|w| (w[0].text.as_str(), w[1].text.as_str())).collect();
+    let mut out: Vec<Heard> = Vec::with_capacity(heard.len());
+    let mut k = 0;
+    while k < heard.len() {
+        if let Some(next) = heard.get(k + 1) {
+            let (a, b) = (heard[k].text.as_str(), next.text.as_str());
+            let joined = format!("{a}{b}");
+            if words.contains(joined.as_str()) && !pairs.contains(&(a, b)) {
+                let (na, nb) = ((heard[k].end - heard[k].start) as f32, (next.end - next.start) as f32);
+                out.push(Heard {
+                    score: (heard[k].score * na + next.score * nb) / (na + nb).max(1.0),
+                    text: joined,
+                    start: heard[k].start,
+                    end: next.end,
+                });
+                k += 2;
+                continue;
+            }
+        }
+        out.push(heard[k].clone());
+        k += 1;
+    }
+    out
+}
+
 /// Whether added words are a start at what comes next ("the ca" before "the
 /// cat") or a repeat of what was just read, rather than words of the reader's
 /// own. Matched as a run against the script on either side of the
@@ -987,7 +1025,16 @@ fn is_false_start(script: &ScriptDoc, before: usize, words: &[&str]) -> bool {
         });
     let previous = spoken(before.saturating_sub(n)..before);
     let repeats_previous = previous.len() >= n && previous[previous.len() - n..].iter().zip(words).all(|(s, w)| s == w);
-    starts_next || repeats_previous
+    // The same comparison on letters alone, for a repeat the model heard
+    // with a word split or joined differently from the first time.
+    let heard: String = words.concat();
+    let letters = |range: std::ops::Range<usize>| spoken(range).concat();
+    let by_letters = heard.len() >= 4
+        && (1..=n + 1).any(|k| {
+            letters(before.saturating_sub(k)..before) == heard
+                || letters(before..(before + k).min(script.words.len())) == heard
+        });
+    starts_next || repeats_previous || by_letters
 }
 
 /// The suggested comp for one group: for each word in `from..to`, which
@@ -1036,7 +1083,12 @@ pub fn suggest(
         if p.level_offset_db.abs() > 3.0 {
             c += 3.0;
         }
-        if w == p.from && members[..m].iter().any(|&q| passes[q].reads(w.wrapping_sub(1))) {
+        // Only a restart in the middle of a sentence: a reader starting a
+        // sentence again starts it the way the script does, so its first word
+        // carries the right pitch. Charging that too kept the first of two
+        // readings of "Dig deep underground!" when the reader meant the second.
+        let mid_sentence = w > 0 && matches!(script.words[w - 1].boundary, Boundary::Word | Boundary::Phrase);
+        if mid_sentence && w == p.from && members[..m].iter().any(|&q| passes[q].reads(w - 1)) {
             c += 2.0;
         }
         let _ = r;
@@ -1183,6 +1235,40 @@ mod tests {
         assert!(is_false_start(&doc, at("on"), &["cat", "sat"]), "the words just read, again");
         // "on" and "so" (from "solid") are both close by, but not as a run.
         assert!(!is_false_start(&doc, at("It"), &["and", "so", "on"]));
+        assert!(is_false_start(&doc, at("It"), &["on", "the", "m", "at"]), "a repeat heard with a word split");
+    }
+
+    #[test]
+    fn a_short_sentence_read_again_with_a_split_word_is_a_retake_kept_from_the_second_reading() {
+        // From a real chapter: the model heard the second "underground" as
+        // two words, which made the re-read look like an aside.
+        let script = "Up into the air! Dig deep underground! Dive into the sea.";
+        let said = "up into the air / dig deep underground / dig deep under ground / dive into the sea";
+        let (doc, a) = analyse_said(script, said);
+        assert!(!a.divergences.iter().any(|d| d.class == Class::Aside), "{:#?}", a.divergences);
+        assert_eq!(a.groups.len(), 1, "{:#?}", a.divergences);
+        let g = &a.groups[0];
+        let dig = doc.words.iter().position(|w| w.raw == "Dig").unwrap();
+        let owner_pass = |w: usize| g.suggested[w - g.from].map(|m| g.passes[m]);
+        assert_eq!(owner_pass(dig), Some(*g.passes.last().unwrap()), "{:?}", g.suggested);
+    }
+
+    #[test]
+    fn split_words_are_joined_only_where_the_script_has_them_joined() {
+        let heard = |words: &[&str]| -> Vec<Heard> {
+            words
+                .iter()
+                .enumerate()
+                .map(|(k, w)| Heard { text: (*w).to_string(), start: k * 10, end: k * 10 + 5, score: -0.1 })
+                .collect()
+        };
+        let texts = |doc: &ScriptDoc, words: &[&str]| -> Vec<String> {
+            join_split_words(&heard(words), &doc.tokens()).into_iter().map(|h| h.text).collect()
+        };
+        let joined = ScriptDoc::parse("Dig deep underground.");
+        assert_eq!(texts(&joined, &["dig", "under", "ground"]), ["dig", "underground"]);
+        let apart = ScriptDoc::parse("Under ground, or underground.");
+        assert_eq!(texts(&apart, &["under", "ground"]), ["under", "ground"]);
     }
 
     #[test]

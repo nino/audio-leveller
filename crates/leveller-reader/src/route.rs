@@ -16,8 +16,11 @@
 //! a time.
 //!
 //! The jump cost decides what counts as a retake rather than a few inserted
-//! words. At the defaults a re-read of three words or fewer is cheaper as
-//! insertions (and is reported as a false start); four or more become a jump.
+//! words. At the defaults a re-read of three words that starts a sentence is
+//! a jump, as is any re-read of four or more; anything shorter is cheaper as
+//! insertions and is reported as a false start. A word the model splits in
+//! two ("under ground") is joined before routing, in the analysis, or it
+//! would add an insertion to every re-read it falls in.
 //! The plan says this should be calibrated on a labelled recording; until one
 //! exists the constants below are reasoned, not fitted.
 
