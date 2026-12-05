@@ -464,10 +464,6 @@ kbd {
   align-items: center;
 }
 
-.summary .blurb {
-  max-width: 460px;
-}
-
 .big {
   font-size: 22px;
   font-weight: bold;

@@ -70,10 +70,6 @@ export function Retakes({ view, retakes, send }: { view: View; retakes: RetakesV
               <div className="big">{formatDuration(retakes.removedSec)}</div>
               <div className="hint small">cut from the recording</div>
             </div>
-            <div className="hint small blurb">
-              Each group opens with the <b>suggested comp</b>: later passes preferred; misreadings, cut-off words and
-              muttered passes avoided; joins placed in pauses and kept off the first word of a mid-sentence restart.
-            </div>
           </div>
           <div className="pills">
             {retakes.groups.map((g) => (

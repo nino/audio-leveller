@@ -70,10 +70,6 @@ export function Setup({ view, send, choose }: { view: View; send: Send; choose: 
               </>
             )}
           </div>
-          <p className="hint small">
-            Nothing is uploaded. The analysis is kept in a <span className="mono">.reader</span> folder beside the
-            recording, and the edit is written beside it as <span className="mono">_edited.wav</span>.
-          </p>
         </section>
 
         <section className="panel metal-inset script-entry">
@@ -87,7 +83,7 @@ export function Setup({ view, send, choose }: { view: View; send: Send; choose: 
             className="script-input"
             value={draft}
             spellCheck={false}
-            placeholder="Paste the chapter's text. Numbers, dates and common abbreviations are checked the way they are usually read; anything else that is not a word is left unchecked."
+            placeholder="Paste the chapter's text."
             onChange={(e) => setDraft(e.target.value)}
           />
           <div className="hint small">{pluralize(words, "word")}</div>
