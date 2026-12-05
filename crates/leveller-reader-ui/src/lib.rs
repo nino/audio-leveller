@@ -75,6 +75,9 @@ pub enum Msg {
     Progress { phase: Phase, fraction: f64 },
     Analysed(Result<Box<Project>, String>),
     Exported(Result<(PathBuf, Option<PathBuf>), String>),
+    /// A save failed. Said out loud, because what failed to save is the
+    /// person's decisions.
+    SaveFailed(String),
     Playing(bool),
     WindowActive(bool),
     DragOver(bool),
@@ -177,6 +180,21 @@ impl Model {
         self.project.as_ref()
     }
 
+    /// The script as it was actually read, where the person accepted the
+    /// reading: what to send back to an author or publisher.
+    pub fn revised_script(&self) -> Option<String> {
+        let (project, doc) = (self.project.as_ref()?, self.doc.as_ref()?);
+        Some(project.decisions.revised_script(doc, &project.analysis))
+    }
+
+    /// What has to be recorded again, as text to read from.
+    pub fn punch_list(&self) -> Vec<edit::PunchItem> {
+        match (self.project.as_ref(), self.doc.as_ref()) {
+            (Some(p), Some(doc)) => edit::punch_list(doc, &p.analysis, &p.decisions),
+            _ => Vec::new(),
+        }
+    }
+
     pub fn recording(&self) -> Option<&PathBuf> {
         self.recording.as_ref()
     }
@@ -238,6 +256,10 @@ impl Model {
                     Ok((edited, processed)) => ExportStatus::Done { edited, processed },
                     Err(message) => ExportStatus::Failed(message),
                 };
+                None
+            }
+            Msg::SaveFailed(message) => {
+                self.notice = Some(format!("Could not save the project: {message}"));
                 None
             }
             Msg::Playing(playing) => {

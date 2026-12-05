@@ -1,0 +1,33 @@
+[package]
+name = "script-reader-tauri"
+description = "The Script Reader: an audiobook recording checked against its script, as a Tauri app."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "script-reader"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+leveller-audio.workspace = true
+leveller-io.workspace = true
+leveller-model.workspace = true
+leveller-reader.workspace = true
+leveller-reader-ui.workspace = true
+leveller-stages.workspace = true
+leveller-wav.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true
+objc2-app-kit = { workspace = true, features = ["NSButton", "NSControl", "NSResponder", "NSView", "NSWindow"] }

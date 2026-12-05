@@ -1,0 +1,519 @@
+//! The Script Reader, as a Tauri app.
+//!
+//! Built the same way as the leveller window: `leveller-reader-ui`'s `Model`
+//! holds the state and decides what every message means, the webview in
+//! `ui/script-reader` draws the `View` it produces, and this shell does only
+//! what neither of them can. Here that is more than for the leveller, because
+//! the reader keeps a recording open: it reads the audio once and holds it for
+//! playback and export, runs the analysis on a worker thread, and owns an
+//! audio thread that plays excerpts and reports the playhead.
+
+// No console window behind the app on Windows, in a release build.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::panic::AssertUnwindSafe;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use leveller_audio::{Clip, Player};
+use leveller_io::reader::{self, Phase};
+use leveller_model::wav2vec2::{self, WAV2VEC2};
+use leveller_reader::edit::{Piece, PunchItem};
+use leveller_reader::render;
+use leveller_reader_ui::{ENVELOPE_SEC, Effect, Input, Model, Msg, Playback, View};
+use leveller_stages::{ChainOptions, build_chain};
+use leveller_wav::Audio;
+use serde::Serialize;
+use tauri::{AppHandle, DragDropEvent, Emitter, Manager, RunEvent, WindowEvent};
+use tauri_plugin_dialog::DialogExt;
+
+#[cfg(target_os = "macos")]
+mod chrome;
+
+/// How often progress and the playhead are sent to the webview. Both arrive
+/// far faster than anyone can see, and a view is kilobytes of JSON.
+const REPAINT_INTERVAL: Duration = Duration::from_millis(50);
+
+/// The recording that is open, read once. An hour of stereo at 48 kHz is
+/// about 1.4 GB as `f32`, which is why it is shared rather than copied for
+/// every excerpt that is played.
+struct Open {
+    path: PathBuf,
+    audio: Arc<Audio>,
+}
+
+struct Shell {
+    model: Mutex<Model>,
+    audio: Mutex<Option<Open>>,
+    player: Sender<Sound>,
+}
+
+/// What the audio thread is asked to do.
+enum Sound {
+    /// Play this, which maps back onto the recording through `spans`.
+    Play { clip: Clip, spans: Vec<Span> },
+    Stop,
+}
+
+/// A stretch of what is playing and where it came from in the recording, so
+/// the playhead can be drawn on the recording's own timeline even when the
+/// audio is an edit stitched from several places.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Span {
+    at: f64,
+    source: f64,
+    length: f64,
+}
+
+/// Apply a message, start whatever it asks for, and return what to draw.
+fn dispatch(app: &AppHandle, msg: Msg) -> View {
+    let shell = app.state::<Shell>();
+    let (view, effect) = {
+        let mut model = shell.model.lock().expect("the model lock");
+        let effect = model.update(msg);
+        (model.view(), effect)
+    };
+    if let Some(effect) = effect {
+        run(app, effect);
+    }
+    view
+}
+
+/// [`dispatch`] for messages that do not come from the webview, which then has
+/// to be told.
+fn publish(app: &AppHandle, msg: Msg) {
+    let view = dispatch(app, msg);
+    let _ = app.emit("view", view);
+}
+
+fn is_working(app: &AppHandle) -> bool {
+    app.state::<Shell>().model.lock().expect("the model lock").is_working()
+}
+
+fn run(app: &AppHandle, effect: Effect) {
+    match effect {
+        Effect::Analyse { recording, script } => analyse(app.clone(), recording, script),
+        Effect::Save(project) => {
+            let recording = app.state::<Shell>().model.lock().expect("the model lock").recording().cloned();
+            if let Some(recording) = recording
+                && let Err(e) = reader::save_project(&recording, &project)
+            {
+                // From a thread, so the notice arrives as a view of its own
+                // after the one this `dispatch` is about to return.
+                let app = app.clone();
+                std::thread::spawn(move || publish(&app, Msg::SaveFailed(e.to_string())));
+            }
+        }
+        Effect::Play(playback) => play(app, playback),
+        Effect::Stop => {
+            let _ = app.state::<Shell>().player.send(Sound::Stop);
+        }
+        Effect::Export { project, level } => export(app.clone(), *project, level),
+    }
+}
+
+fn extension_is(path: &Path, extensions: &[&str]) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| extensions.iter().any(|x| e.eq_ignore_ascii_case(x)))
+}
+
+fn is_wav(path: &Path) -> bool {
+    extension_is(path, &["wav"])
+}
+
+/// A script can be dropped as well as pasted.
+fn is_script(path: &Path) -> bool {
+    extension_is(path, &["txt", "md", "markdown"])
+}
+
+/// A recording to open, with its project if it has one, or a script to use.
+fn open(app: &AppHandle, path: PathBuf) {
+    if is_script(&path) {
+        match std::fs::read_to_string(&path) {
+            Ok(text) => publish(app, Msg::SetScript(text)),
+            Err(e) => publish(app, Msg::SaveFailed(format!("could not read {}: {e}", path.display()))),
+        }
+        return;
+    }
+    if !is_wav(&path) || is_working(app) {
+        publish(app, Msg::DragOver(false));
+        return;
+    }
+    let project = match reader::load_project(&path) {
+        Ok(project) => project.map(Box::new),
+        Err(e) => {
+            // A project that cannot be read is reported, and the recording
+            // opens as new; analysing it again writes a fresh one.
+            eprintln!("reader: {e}");
+            None
+        }
+    };
+    *app.state::<Shell>().audio.lock().expect("the audio lock") = None;
+    let _ = app.state::<Shell>().player.send(Sound::Stop);
+    publish(app, Msg::Opened { recording: path.clone(), project });
+    publish(app, Msg::ModelInstalled(wav2vec2::installed(&WAV2VEC2)));
+
+    // The audio is read off the main thread: an hour takes a few seconds.
+    let app = app.clone();
+    std::thread::spawn(move || match reader::read_recording(&path) {
+        Ok(audio) => hold(&app, path, audio),
+        Err(e) => eprintln!("reader: {e}"),
+    });
+}
+
+/// Keep the recording for playback and draw its waveform, unless another one
+/// was opened while it was being read.
+fn hold(app: &AppHandle, path: PathBuf, audio: Audio) {
+    let current = app.state::<Shell>().model.lock().expect("the model lock").recording().cloned();
+    if current.as_deref() != Some(path.as_path()) {
+        return;
+    }
+    let envelope = envelope(&audio);
+    *app.state::<Shell>().audio.lock().expect("the audio lock") = Some(Open { path, audio: Arc::new(audio) });
+    publish(app, Msg::Envelope(envelope));
+}
+
+/// The peak of every [`ENVELOPE_SEC`] across all channels: enough to draw an
+/// hour as a waveform at any zoom the editor offers, at 360 000 numbers.
+fn envelope(audio: &Audio) -> Vec<f32> {
+    let channels = audio.signal.channels();
+    let step = ((f64::from(audio.signal.sample_rate()) * ENVELOPE_SEC).round() as usize).max(1);
+    let len = channels.first().map_or(0, Vec::len);
+    (0..len.div_ceil(step))
+        .map(|k| {
+            let range = k * step..((k + 1) * step).min(len);
+            channels
+                .iter()
+                .flat_map(|c| c[range.clone()].iter())
+                .fold(0.0f32, |peak, s| peak.max(s.abs()))
+        })
+        .collect()
+}
+
+fn audio(app: &AppHandle) -> Option<Arc<Audio>> {
+    app.state::<Shell>().audio.lock().expect("the audio lock").as_ref().map(|o| o.audio.clone())
+}
+
+fn analyse(app: AppHandle, recording: PathBuf, script: String) {
+    std::thread::spawn(move || {
+        let last: Mutex<Option<Instant>> = Mutex::new(None);
+        let progress = |phase: Phase, fraction: f64| {
+            {
+                let mut last = last.lock().expect("the progress lock");
+                // Phase changes always show; within a phase, at most 20 Hz.
+                if fraction > 0.0 && fraction < 1.0 && last.is_some_and(|at| at.elapsed() < REPAINT_INTERVAL) {
+                    return;
+                }
+                *last = Some(Instant::now());
+            }
+            publish(&app, Msg::Progress { phase, fraction });
+        };
+        // A panic must still end the run, or the window would show it
+        // working for good and refuse every file after it.
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            reader::analyse_recording(&recording, &script, &progress).map_err(|e| e.to_string())
+        }))
+        .unwrap_or_else(|panic| Err(panic_message(panic.as_ref())));
+        match result {
+            Ok((project, audio)) => {
+                if audio_missing(&app, &recording) {
+                    hold(&app, recording, audio);
+                }
+                publish(&app, Msg::Analysed(Ok(Box::new(project))));
+            }
+            Err(message) => publish(&app, Msg::Analysed(Err(message))),
+        }
+    });
+}
+
+fn audio_missing(app: &AppHandle, recording: &Path) -> bool {
+    app.state::<Shell>()
+        .audio
+        .lock()
+        .expect("the audio lock")
+        .as_ref()
+        .is_none_or(|o| o.path != recording)
+}
+
+fn play(app: &AppHandle, playback: Playback) {
+    let Some(audio) = audio(app) else {
+        return;
+    };
+    let rate = audio.signal.sample_rate();
+    let channels = audio.signal.channels();
+    let (samples, spans) = match playback {
+        Playback::Range { start, end } => (
+            render::excerpt(channels, rate, start, end),
+            vec![Span { at: 0.0, source: start, length: end - start }],
+        ),
+        Playback::Pieces(pieces) => (render::render(channels, rate, &pieces), spans_of(&pieces)),
+    };
+    let clip = Clip { channels: samples, sample_rate: rate };
+    let _ = app.state::<Shell>().player.send(Sound::Play { clip, spans });
+}
+
+/// Where each piece lands in the rendered audio. The crossfades overlap the
+/// pieces by a few milliseconds, which a playhead cannot show anyway.
+fn spans_of(pieces: &[Piece]) -> Vec<Span> {
+    let mut at = 0.0;
+    pieces
+        .iter()
+        .map(|p| {
+            let span = Span { at, source: p.start, length: p.end - p.start };
+            at += span.length;
+            span
+        })
+        .collect()
+}
+
+/// A position in what is playing, as a time in the recording.
+fn source_time(spans: &[Span], position: f64) -> Option<f64> {
+    let span = spans.iter().rev().find(|s| s.at <= position).or(spans.first())?;
+    Some(span.source + (position - span.at).clamp(0.0, span.length))
+}
+
+/// The audio thread. It owns the player because the device stream is not
+/// `Send` on every platform, and it is the one place that knows when
+/// playback ran off the end.
+fn audio_thread(app: AppHandle, commands: mpsc::Receiver<Sound>) {
+    let mut playing: Option<(Player, Vec<Span>)> = None;
+    let stop = |app: &AppHandle, playing: &mut Option<(Player, Vec<Span>)>| {
+        if playing.take().is_some() {
+            let _ = app.emit("playhead", None::<f64>);
+            publish(app, Msg::Playing(false));
+        }
+    };
+    loop {
+        match commands.recv_timeout(REPAINT_INTERVAL) {
+            Ok(Sound::Play { clip, spans }) => {
+                playing = None;
+                match Player::new(vec![clip]) {
+                    Ok(player) => {
+                        player.play();
+                        playing = Some((player, spans));
+                        publish(&app, Msg::Playing(true));
+                    }
+                    Err(e) => {
+                        eprintln!("audio: {e}");
+                        publish(&app, Msg::Playing(false));
+                    }
+                }
+            }
+            Ok(Sound::Stop) => stop(&app, &mut playing),
+            Err(RecvTimeoutError::Timeout) => {
+                let ended = playing.as_ref().is_some_and(|(p, _)| p.finished() || !p.is_playing());
+                if ended {
+                    stop(&app, &mut playing);
+                } else if let Some((player, spans)) = &playing {
+                    let _ = app.emit("playhead", source_time(spans, player.position_secs()));
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
+fn export(app: AppHandle, project: leveller_io::reader::Project, level: bool) {
+    std::thread::spawn(move || {
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| write_outputs(&app, &project, level)))
+            .unwrap_or_else(|panic| Err(panic_message(panic.as_ref())));
+        publish(&app, Msg::Exported(result));
+    });
+}
+
+/// `<name>_edited.wav`, and if asked, that run through the leveller's default
+/// chain as `<name>_edited_processed.wav`: the edit first, because the
+/// leveller's loudness and dynamics decisions should be made on the audio
+/// that ships, not on retakes that are cut away.
+fn write_outputs(
+    app: &AppHandle,
+    project: &leveller_io::reader::Project,
+    level: bool,
+) -> Result<(PathBuf, Option<PathBuf>), String> {
+    let recording = app
+        .state::<Shell>()
+        .model
+        .lock()
+        .expect("the model lock")
+        .recording()
+        .cloned()
+        .ok_or("no recording is open")?;
+    let audio = match audio(app) {
+        Some(audio) => audio,
+        None => Arc::new(reader::read_recording(&recording).map_err(|e| e.to_string())?),
+    };
+    let edited = reader::write_edit(&recording, &audio, project).map_err(|e| e.to_string())?;
+    if !level {
+        return Ok((edited, None));
+    }
+    let chain = build_chain(&ChainOptions::default()).map_err(|e| e.to_string())?;
+    let registry = leveller_model::registry();
+    let result = leveller_io::process_file(&edited, &chain, &registry, |_| {}).map_err(|e| e.to_string())?;
+    Ok((edited, Some(result.output_path)))
+}
+
+fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
+    let detail = panic
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_string())
+        .or_else(|| panic.downcast_ref::<String>().cloned());
+    match detail {
+        Some(detail) => format!("the run stopped unexpectedly: {detail}"),
+        None => "the run stopped unexpectedly".to_string(),
+    }
+}
+
+#[tauri::command]
+fn view(app: AppHandle) -> View {
+    app.state::<Shell>().model.lock().expect("the model lock").view()
+}
+
+#[tauri::command]
+fn send(app: AppHandle, input: Input) -> View {
+    dispatch(&app, input.into())
+}
+
+/// The open panel, for a recording or a script. Async, so it runs off the
+/// main thread, which the blocking panel needs to stay free.
+#[tauri::command]
+async fn choose_file(app: AppHandle, script: bool) -> View {
+    let dialog = app.dialog().file();
+    let dialog = if script {
+        dialog.set_title("Choose the script").add_filter("Text", &["txt", "md", "markdown"])
+    } else {
+        dialog.set_title("Choose the recording").add_filter("WAV audio", &["wav", "WAV"])
+    };
+    if let Some(path) = dialog.blocking_pick_file().and_then(|file| file.into_path().ok()) {
+        open(&app, path);
+    }
+    view(app)
+}
+
+/// What is not drawn on every repaint: the script as it was read, and what
+/// to record again. Asked for when the export panel opens.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Notes {
+    revised_script: Option<String>,
+    punch_list: Vec<PunchItem>,
+}
+
+#[tauri::command]
+fn notes(app: AppHandle) -> Notes {
+    let shell = app.state::<Shell>();
+    let model = shell.model.lock().expect("the model lock");
+    Notes {
+        revised_script: model.revised_script(),
+        punch_list: model.punch_list(),
+    }
+}
+
+/// Show a written file in Finder.
+#[tauri::command]
+fn reveal(path: String) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg("-R").arg(&path).spawn();
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = path;
+}
+
+fn main() {
+    let (player, commands) = mpsc::channel();
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .manage(Shell {
+            model: Mutex::new(Model::new()),
+            audio: Mutex::new(None),
+            player,
+        })
+        .invoke_handler(tauri::generate_handler![view, send, choose_file, notes, reveal])
+        .setup(move |app| {
+            #[cfg(target_os = "macos")]
+            if let Some(window) = app.get_webview_window("main") {
+                chrome::hide_system_buttons(&window);
+            }
+            let handle = app.handle().clone();
+            std::thread::spawn(move || audio_thread(handle, commands));
+            publish(app.handle(), Msg::ModelInstalled(wav2vec2::installed(&WAV2VEC2)));
+            // A file named on the command line, which is also how Windows and
+            // Linux hand over a file opened from the file manager.
+            for path in std::env::args_os().skip(1).map(PathBuf::from) {
+                open(app.handle(), path);
+            }
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            let app = window.app_handle();
+            match event {
+                WindowEvent::DragDrop(DragDropEvent::Enter { paths, .. }) => {
+                    let useful = paths.iter().any(|p| is_wav(p) || is_script(p));
+                    publish(app, Msg::DragOver(useful && !is_working(app)));
+                }
+                WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. }) => {
+                    publish(app, Msg::DragOver(false));
+                    // A recording and its script can be dropped together.
+                    for path in paths.iter().filter(|p| is_wav(p) || is_script(p)) {
+                        open(app, path.clone());
+                    }
+                }
+                WindowEvent::DragDrop(DragDropEvent::Leave) => publish(app, Msg::DragOver(false)),
+                WindowEvent::Focused(active) => {
+                    publish(app, Msg::WindowActive(*active));
+                    // Cheap, and the weights are usually fetched from a
+                    // terminal while the window waits.
+                    if *active {
+                        publish(app, Msg::ModelInstalled(wav2vec2::installed(&WAV2VEC2)));
+                    }
+                }
+                _ => {}
+            }
+        })
+        .build(tauri::generate_context!())
+        .expect("building the app");
+
+    app.run(on_run_event);
+}
+
+/// Finder's Open With, and a file dropped on the Dock icon.
+#[cfg(target_os = "macos")]
+fn on_run_event(app: &AppHandle, event: RunEvent) {
+    if let RunEvent::Opened { urls } = event {
+        for path in urls.iter().filter_map(|url| url.to_file_path().ok()) {
+            open(app, path);
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn on_run_event(_app: &AppHandle, _event: RunEvent) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recordings_and_scripts_are_told_apart() {
+        assert!(is_wav(Path::new("/tmp/chapter.WAV")));
+        assert!(is_script(Path::new("/tmp/chapter.md")));
+        assert!(!is_wav(Path::new("/tmp/chapter.txt")));
+        assert!(!is_script(Path::new("/tmp/chapter")));
+    }
+
+    #[test]
+    fn the_playhead_follows_an_edit_back_to_the_recording() {
+        let pieces = [
+            Piece { start: 10.0, end: 12.0, lead: 0.0, tail: 0.0 },
+            Piece { start: 30.0, end: 31.0, lead: 0.0, tail: 0.0 },
+        ];
+        let spans = spans_of(&pieces);
+        assert_eq!(source_time(&spans, 0.5), Some(10.5));
+        assert_eq!(source_time(&spans, 2.25), Some(30.25));
+        assert_eq!(source_time(&spans, 99.0), Some(31.0), "held at the end");
+        assert_eq!(source_time(&[], 1.0), None);
+    }
+}
