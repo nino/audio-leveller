@@ -2043,6 +2043,7 @@ dependencies = [
  "leveller-io",
  "leveller-model",
  "leveller-pipeline",
+ "leveller-reader",
  "leveller-stages",
  "leveller-wav",
  "serde_json",
