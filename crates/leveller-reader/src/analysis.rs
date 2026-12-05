@@ -1,0 +1,1425 @@
+//! From a route to what a person reviews: passes, divergences, retake groups
+//! and the suggested comp for each group.
+//!
+//! The route says, for every heard word, which script token it was an attempt
+//! at, and where the reader went back. Everything here is a transformation of
+//! that:
+//!
+//! - A **pass** is a run of the route with no backward jump: one continuous
+//!   attempt at one stretch of the script.
+//! - Word timings are then **pinned** by forcing the script's own spelling onto
+//!   short stretches of frames that routing has already paired with known
+//!   words. Short spans are where forced alignment is trustworthy, and the
+//!   forced score also says how well the script explains the audio, which is
+//!   what separates a misreading from the greedy decoder's spelling.
+//! - A **divergence** is a word read differently, a word skipped, or words
+//!   added.
+//! - A **retake group** is a stretch of script read by more than one pass. Its
+//!   *suggested comp* chooses, word by word, which pass to keep, with a small
+//!   dynamic program over script positions (see [`suggest`]).
+
+use serde::{Deserialize, Serialize};
+
+use crate::ctc::{self, Emissions, Heard};
+use crate::route::{self, Costs, Step, Target, distance, is_filler};
+use crate::script::{Boundary, ScriptDoc};
+
+/// One script word as one pass read it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadWord {
+    pub word: usize,
+    /// Seconds into the recording.
+    pub start: f64,
+    pub end: f64,
+    /// What the greedy decode heard, when it is not the script's spelling.
+    pub heard: Option<String>,
+    /// Silence (or at least no aligned speech) before and after the word, in
+    /// this pass: where a cut can go.
+    pub gap_before: f64,
+    pub gap_after: f64,
+    /// Whether the times were pinned by forced alignment, rather than taken
+    /// from the greedy decode.
+    pub pinned: bool,
+    /// Where the greedy decode put it, before pinning. A misreading's extra
+    /// letters can sit outside the pinned span of the written word, so this
+    /// is the span a divergence is judged over.
+    pub heard_span: (f64, f64),
+}
+
+/// Heard words that are not in the script, in one place.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Inserted {
+    /// The script word they come before (the script's length when after the
+    /// last word).
+    pub before: usize,
+    pub start: f64,
+    pub end: f64,
+    pub text: String,
+    /// Only "um", "uh" and the like.
+    pub filler: bool,
+    /// Where each of its words starts, so a correction can name one.
+    #[serde(default)]
+    pub starts: Vec<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Pass {
+    /// Its number, counting from 1 in recording order.
+    pub number: usize,
+    pub start: f64,
+    pub end: f64,
+    /// Script words `from..to`.
+    pub from: usize,
+    pub to: usize,
+    pub words: Vec<ReadWord>,
+    pub inserted: Vec<Inserted>,
+    /// The last word stops short of its spelling, as a word broken off by a
+    /// restart does.
+    pub truncated: bool,
+    /// Mean level of its speech, in dB relative to the recording's median
+    /// pass. A pass far below the others is usually muttered, not read.
+    pub level_offset_db: f32,
+    pub words_per_sec: f64,
+}
+
+impl Pass {
+    pub fn read(&self, word: usize) -> Option<&ReadWord> {
+        if word < self.from || word >= self.to {
+            return None;
+        }
+        self.words
+            .binary_search_by_key(&word, |w| w.word)
+            .ok()
+            .map(|k| &self.words[k])
+    }
+
+    pub fn reads(&self, word: usize) -> bool {
+        self.read(word).is_some()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Kind {
+    Substitution,
+    Insertion,
+    Deletion,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Class {
+    /// A different word from the one written.
+    Misreading,
+    /// a/the, toward/towards, a near miss: usually fine.
+    Minor,
+    /// um, uh.
+    Disfluency,
+    /// Words begun or repeated and then read again properly.
+    FalseStart,
+    /// Words added that are not in the script.
+    Aside,
+    /// Words not read.
+    Skip,
+    /// The acoustics do not support any confident reading. A statement about
+    /// the tool, not about the read.
+    Uncertain,
+}
+
+impl Class {
+    pub const ALL: [Self; 7] = [
+        Self::Misreading,
+        Self::Skip,
+        Self::Aside,
+        Self::FalseStart,
+        Self::Disfluency,
+        Self::Minor,
+        Self::Uncertain,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Misreading => "misreading",
+            Self::Minor => "minor",
+            Self::Disfluency => "filler",
+            Self::FalseStart => "false start",
+            Self::Aside => "added words",
+            Self::Skip => "skipped",
+            Self::Uncertain => "uncertain",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Divergence {
+    /// Stable across runs on the same input: kind, pass and word.
+    pub id: String,
+    pub pass: usize,
+    pub kind: Kind,
+    pub class: Class,
+    /// Script words `from..to`; for an insertion both are the word it
+    /// precedes.
+    pub from: usize,
+    pub to: usize,
+    pub start: f64,
+    pub end: f64,
+    pub heard: String,
+    /// 0 to 1. Low means the aligner is unsure, not that the reader was wrong.
+    pub confidence: f32,
+    /// One sentence on why it was classed this way.
+    pub why: String,
+    /// For added words, where the reader would have gone back if this were
+    /// a retake: the first of them that, with the rest, reads the script
+    /// just before. A leading word that belongs to the abandoned reading
+    /// ("took *the*, Mr. Bucket took") stays with it.
+    #[serde(default)]
+    pub retake_at: Option<f64>,
+}
+
+/// The person's corrections to what was taken for a retake, as times in the
+/// recording, so they survive a new analysis that renumbers everything else.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Overrides {
+    /// The reader went back here.
+    pub retakes: Vec<f64>,
+    /// And did not go back anywhere in these spans.
+    pub not_retakes: Vec<(f64, f64)>,
+}
+
+/// How far a heard word may start from a time and still be the word meant.
+const OVERRIDE_SLACK: f64 = 0.03;
+
+impl Overrides {
+    pub fn is_empty(&self) -> bool {
+        self.retakes.is_empty() && self.not_retakes.is_empty()
+    }
+
+    /// Mark a retake at `at`, undoing any "not a retake" that covered it.
+    pub fn mark_retake(&mut self, at: f64) {
+        self.not_retakes.retain(|&(a, b)| !(a - OVERRIDE_SLACK..=b + OVERRIDE_SLACK).contains(&at));
+        if !self.retakes.iter().any(|t| (t - at).abs() < OVERRIDE_SLACK) {
+            self.retakes.push(at);
+        }
+    }
+
+    /// Mark `from..to` as read once, undoing any retake marked inside it.
+    pub fn mark_not_retake(&mut self, from: f64, to: f64) {
+        self.retakes.retain(|t| !(from - OVERRIDE_SLACK..=to + OVERRIDE_SLACK).contains(t));
+        self.not_retakes.push((from, to));
+    }
+
+    fn hints(&self, heard: &[Heard], sec: impl Fn(usize) -> f64 + Copy) -> route::Hints {
+        // Row `h` is the point just before heard word `h`.
+        let first_from = |t: f64| heard.iter().position(|h| sec(h.start) >= t - OVERRIDE_SLACK);
+        route::Hints {
+            force: self.retakes.iter().filter_map(|&t| first_from(t)).collect(),
+            forbid: self
+                .not_retakes
+                .iter()
+                .flat_map(|&(a, b)| {
+                    (0..=heard.len()).filter(move |&h| {
+                        let t = heard.get(h).map_or(f64::INFINITY, |w| sec(w.start));
+                        // The row after the span's last word too, so the
+                        // route cannot go back just as the span ends.
+                        let previous = h.checked_sub(1).and_then(|p| heard.get(p)).map_or(f64::NEG_INFINITY, |w| sec(w.start));
+                        (a - OVERRIDE_SLACK..=b + OVERRIDE_SLACK).contains(&t)
+                            || (a - OVERRIDE_SLACK..=b + OVERRIDE_SLACK).contains(&previous)
+                    })
+                })
+                .collect(),
+        }
+    }
+}
+
+/// A backward jump between two passes, and what in the audio supports it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Jump {
+    /// The pass it ends (index into `passes`).
+    pub after: usize,
+    pub from_word: usize,
+    pub to_word: usize,
+    pub gap: f64,
+    /// Pause, cut-off word, filled pause, level step. Empty means nothing in
+    /// the audio marks a restart.
+    pub evidence: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RetakeGroup {
+    pub id: String,
+    /// Script words `from..to`: the stretch read more than once, with one word
+    /// of context on each side where there is one.
+    pub from: usize,
+    pub to: usize,
+    /// Indices into `passes` of the passes that read any of it, in recording
+    /// order.
+    pub passes: Vec<usize>,
+    /// For each word, the pass (index into `passes`) the suggested comp takes
+    /// it from. `None` where no pass read the word.
+    pub suggested: Vec<Option<usize>>,
+    pub confidence: f32,
+    /// Why the group exists: the jumps that made it, and what supports them.
+    pub notes: Vec<String>,
+    /// A jump into it has nothing in the audio to mark a restart, and the
+    /// script repeats itself there. Reported, never applied in bulk.
+    pub doubtful: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Analysis {
+    pub duration: f64,
+    pub passes: Vec<Pass>,
+    pub jumps: Vec<Jump>,
+    pub divergences: Vec<Divergence>,
+    pub groups: Vec<RetakeGroup>,
+    /// Script words `from..to` no pass read.
+    pub unread: Vec<(usize, usize)>,
+    /// The reader's own pause after a word, by what follows it in the script:
+    /// within a phrase, at a comma, at a sentence end, at a paragraph end.
+    pub pauses: Pauses,
+    /// Mean clarity of the heard words: how well the model could hear this
+    /// recording at all.
+    pub clarity: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Pauses {
+    pub word: f64,
+    pub phrase: f64,
+    pub sentence: f64,
+    pub paragraph: f64,
+}
+
+impl Pauses {
+    pub fn after(&self, boundary: Boundary) -> f64 {
+        match boundary {
+            Boundary::Word => self.word,
+            Boundary::Phrase => self.phrase,
+            Boundary::Sentence => self.sentence,
+            Boundary::Paragraph => self.paragraph,
+        }
+    }
+}
+
+/// What the analysis needs besides the script and the model's output.
+pub struct Levels<'a> {
+    /// Level of each emission frame in dB, from the recording itself.
+    pub frame_db: &'a [f32],
+}
+
+/// Below this many nats per letter, the script's own spelling explains the
+/// audio about as well as the greedy reading does, so a "substitution" is the
+/// decoder's spelling and not the reader's.
+const MARGIN_NOISE: f32 = 0.5;
+/// Above this, the audio is clearly not the written word. Both margins are
+/// reasoned from the shape of the scores, not fitted; the labelled fixture the
+/// plan calls for is what should set them.
+const MARGIN_MISREAD: f32 = 1.5;
+/// Greedy-only fallback: a normalised edit distance this small is spelling.
+const DISTANCE_NOISE: f32 = 0.25;
+/// Clarity below which a span is "could not follow", not a reading error.
+const UNCERTAIN_CLARITY: f32 = -1.2;
+/// A pause this long at a jump is evidence of a deliberate restart.
+const RESTART_PAUSE: f64 = 0.25;
+/// Contested runs closer than this many words are one decision.
+const MERGE_GAP: usize = 3;
+/// Words per forced-alignment chunk.
+const PIN_CHUNK: usize = 24;
+
+const MINOR_PAIRS: [(&str, &str); 10] = [
+    ("a", "the"),
+    ("an", "the"),
+    ("a", "an"),
+    ("toward", "towards"),
+    ("forward", "forwards"),
+    ("upward", "upwards"),
+    ("amongst", "among"),
+    ("whilst", "while"),
+    ("till", "until"),
+    ("okay", "ok"),
+];
+
+const FUNCTION_WORDS: [&str; 24] = [
+    "a", "an", "the", "of", "to", "in", "on", "at", "and", "or", "but", "is", "was", "it", "that", "for",
+    "as", "with", "by", "be", "are", "so", "then", "just",
+];
+
+pub fn analyse(script: &ScriptDoc, emissions: &Emissions, heard: &[Heard], levels: &Levels) -> Analysis {
+    analyse_with(script, emissions, heard, levels, &Overrides::default())
+}
+
+/// [`analyse`], with the person's corrections to the retakes.
+pub fn analyse_with(
+    script: &ScriptDoc,
+    emissions: &Emissions,
+    heard: &[Heard],
+    levels: &Levels,
+    overrides: &Overrides,
+) -> Analysis {
+    let tokens = script.tokens();
+    let targets: Vec<Target> = tokens
+        .iter()
+        .map(|t| Target {
+            text: &t.text,
+            wildcard: t.wildcard,
+            repeated_nearby: t.repeated_nearby,
+            sentence_start: t.sentence_start,
+        })
+        .collect();
+    let heard = &join_split_words(heard, &tokens);
+    let heard_text: Vec<&str> = heard.iter().map(|h| h.text.as_str()).collect();
+    let sec = |frame: usize| emissions.seconds(frame);
+    let hints = overrides.hints(heard, sec);
+    let steps = route::route_with(&heard_text, &targets, Costs::default(), &hints);
+    let nwords = script.words.len();
+
+    // ---- passes, from the steps ----
+    struct Build {
+        reads: Vec<(usize, usize)>,
+        deleted: Vec<usize>,
+        inserts: Vec<(usize, usize)>,
+    }
+    let mut builds = vec![Build {
+        reads: Vec::new(),
+        deleted: Vec::new(),
+        inserts: Vec::new(),
+    }];
+    let mut jumps_at = Vec::new();
+    let mut position = 0usize;
+    for step in &steps {
+        match *step {
+            Step::Read { heard, token } => {
+                builds.last_mut().expect("a pass").reads.push((heard, token));
+                position = token + 1;
+            }
+            Step::Delete { token } => {
+                builds.last_mut().expect("a pass").deleted.push(token);
+                position = token + 1;
+            }
+            Step::Insert { heard } => {
+                builds.last_mut().expect("a pass").inserts.push((heard, position));
+            }
+            Step::Jump { from, to } => {
+                jumps_at.push((from, to));
+                builds.push(Build {
+                    reads: Vec::new(),
+                    deleted: Vec::new(),
+                    inserts: Vec::new(),
+                });
+                position = to;
+            }
+        }
+    }
+    let word_of = |token: usize| tokens.get(token).map_or(nwords, |t| t.word);
+
+    let mut passes: Vec<Pass> = Vec::new();
+    // Per pass, per word: the heard words read against it and whether any of
+    // its tokens were skipped.
+    let mut deleted_words: Vec<Vec<usize>> = Vec::new();
+    let mut pass_inserts: Vec<Vec<(usize, usize)>> = Vec::new();
+    let mut kept_jumps: Vec<(usize, usize)> = Vec::new();
+    for (k, build) in builds.iter().enumerate() {
+        if build.reads.is_empty() {
+            // A pass that read nothing is only insertions: they belong to the
+            // pass before, as an aside at the point it stopped.
+            if let Some(prev) = pass_inserts.last_mut() {
+                prev.extend(build.inserts.iter().copied());
+            }
+            continue;
+        }
+        if k > 0 && !passes.is_empty() {
+            kept_jumps.push(jumps_at[k - 1]);
+        }
+        let mut words: Vec<ReadWord> = Vec::new();
+        for &(h, t) in &build.reads {
+            let w = word_of(t);
+            let heard_word = &heard[h];
+            match words.last_mut() {
+                Some(last) if last.word == w => {
+                    last.end = sec(heard_word.end);
+                    last.heard_span.1 = last.end;
+                    let text = last.heard.get_or_insert_with(String::new);
+                    text.push(' ');
+                    text.push_str(&heard_word.text);
+                }
+                _ => words.push(ReadWord {
+                    word: w,
+                    start: sec(heard_word.start),
+                    end: sec(heard_word.end),
+                    heard: Some(heard_word.text.clone()),
+                    gap_before: 0.0,
+                    gap_after: 0.0,
+                    pinned: false,
+                    heard_span: (sec(heard_word.start), sec(heard_word.end)),
+                }),
+            }
+        }
+        // A word can be reached twice in one pass only through a
+        // read-then-read of its tokens, which the loop above folds; sorting is
+        // for safety with the binary search in `Pass::read`.
+        words.sort_by_key(|w| w.word);
+        words.dedup_by_key(|w| w.word);
+        let deleted: Vec<usize> = build
+            .deleted
+            .iter()
+            .map(|&t| word_of(t))
+            .filter(|w| words.binary_search_by_key(w, |r| r.word).is_err())
+            .collect();
+        let from = words.first().map_or(0, |w| w.word);
+        let to = words.last().map_or(0, |w| w.word + 1);
+        passes.push(Pass {
+            number: passes.len() + 1,
+            start: words.first().map_or(0.0, |w| w.start),
+            end: words.last().map_or(0.0, |w| w.end),
+            from,
+            to,
+            words,
+            inserted: Vec::new(),
+            truncated: false,
+            level_offset_db: 0.0,
+            words_per_sec: 0.0,
+        });
+        deleted_words.push(deleted);
+        pass_inserts.push(build.inserts.clone());
+    }
+
+    // Insertions, grouped into runs at one place.
+    for (p, inserts) in passes.iter_mut().zip(&pass_inserts) {
+        let mut runs: Vec<Inserted> = Vec::new();
+        for &(h, before_token) in inserts {
+            let before = word_of(before_token);
+            let hw = &heard[h];
+            match runs.last_mut() {
+                Some(run) if run.before == before && sec(hw.start) - run.end < 1.0 => {
+                    run.end = sec(hw.end);
+                    run.text.push(' ');
+                    run.text.push_str(&hw.text);
+                    run.filler &= is_filler(&hw.text);
+                    run.starts.push(sec(hw.start));
+                }
+                _ => runs.push(Inserted {
+                    before,
+                    start: sec(hw.start),
+                    end: sec(hw.end),
+                    text: hw.text.clone(),
+                    filler: is_filler(&hw.text),
+                    starts: vec![sec(hw.start)],
+                }),
+            }
+        }
+        p.inserted = runs;
+    }
+
+    // The greedy decode sometimes splits a word in two or runs two together.
+    // Fold an insertion into its neighbour when that makes the neighbour
+    // closer to the script.
+    for p in &mut passes {
+        let mut keep = Vec::new();
+        for ins in std::mem::take(&mut p.inserted) {
+            if ins.filler || ins.text.contains(' ') {
+                keep.push(ins);
+                continue;
+            }
+            let expected = |w: usize| script.words.get(w).map(|s| s.spoken.concat());
+            let mut absorbed = false;
+            // Into the word after it, or the word before it.
+            for target in [Some(ins.before), ins.before.checked_sub(1)].into_iter().flatten() {
+                let Some(k) = p.words.iter().position(|r| r.word == target) else { continue };
+                let Some(exp) = expected(target) else { continue };
+                let current = p.words[k].heard.clone().unwrap_or_default().replace(' ', "");
+                let joined = if target == ins.before {
+                    format!("{}{}", ins.text, current)
+                } else {
+                    format!("{}{}", current, ins.text)
+                };
+                if distance(&joined, &exp) + 0.05 < distance(&current, &exp) {
+                    let r = &mut p.words[k];
+                    r.start = r.start.min(ins.start);
+                    r.end = r.end.max(ins.end);
+                    r.heard = Some(joined);
+                    r.heard_span = (r.start, r.end);
+                    absorbed = true;
+                    break;
+                }
+            }
+            if !absorbed {
+                keep.push(ins);
+            }
+        }
+        p.inserted = keep;
+    }
+
+    // ---- pinning ----
+    for p in &mut passes {
+        pin(script, emissions, p);
+    }
+
+    // Heard text equal to the script's spelling is not worth keeping.
+    for p in &mut passes {
+        for r in &mut p.words {
+            let exp = script.words[r.word].spoken.concat();
+            if r.heard.as_deref().map(|h| h.replace(' ', "")) == Some(exp) {
+                r.heard = None;
+            }
+        }
+    }
+
+    // ---- gaps, rate, level ----
+    let total = sec(emissions.frames);
+    for k in 0..passes.len() {
+        let next_start = passes.get(k + 1).map_or(total, |n| n.start);
+        let prev_end = if k == 0 { 0.0 } else { passes[k - 1].end };
+        let p = &mut passes[k];
+        let mut events: Vec<(f64, f64)> = p.words.iter().map(|w| (w.start, w.end)).collect();
+        events.extend(p.inserted.iter().map(|i| (i.start, i.end)));
+        events.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for r in &mut p.words {
+            let before = events
+                .iter()
+                .filter(|e| e.1 <= r.start + 1e-9 && e.0 < r.start)
+                .map(|e| e.1)
+                .fold(prev_end, f64::max);
+            let after = events
+                .iter()
+                .filter(|e| e.0 >= r.end - 1e-9 && e.1 > r.end)
+                .map(|e| e.0)
+                .fold(next_start, f64::min);
+            r.gap_before = (r.start - before).max(0.0);
+            r.gap_after = (after - r.end).max(0.0);
+        }
+        let speaking = p.end - p.start;
+        p.words_per_sec = if speaking > 0.0 { p.words.len() as f64 / speaking } else { 0.0 };
+    }
+    let pass_levels: Vec<f32> = passes
+        .iter()
+        .map(|p| {
+            let frames: Vec<f32> = p
+                .words
+                .iter()
+                .flat_map(|w| emissions.frame_at(w.start)..emissions.frame_at(w.end))
+                .filter_map(|f| levels.frame_db.get(f).copied())
+                .collect();
+            power_mean_db(&frames)
+        })
+        .collect();
+    let median_level = median_f32(&pass_levels);
+    for (p, level) in passes.iter_mut().zip(&pass_levels) {
+        p.level_offset_db = level - median_level;
+    }
+
+    // ---- truncation: the last word of a pass that is followed by a jump ----
+    for k in 0..passes.len().saturating_sub(1) {
+        let Some(last) = passes[k].words.last() else { continue };
+        let expected = script.words[last.word].spoken.concat();
+        let truncated = last.heard.as_deref().is_some_and(|h| {
+            let h = h.replace(' ', "");
+            h.len() < expected.len() && expected.starts_with(&h[..h.len().min(2)])
+        });
+        passes[k].truncated = truncated;
+    }
+
+    // ---- jumps, and what supports them ----
+    let mut jumps = Vec::new();
+    for k in 0..passes.len().saturating_sub(1) {
+        let (a, b) = (&passes[k], &passes[k + 1]);
+        let gap = b.start - a.end;
+        let mut evidence = Vec::new();
+        if gap >= RESTART_PAUSE {
+            evidence.push(format!("a {gap:.1} s pause"));
+        }
+        if a.truncated {
+            evidence.push(format!("“{}” is cut off", script.words[a.to - 1].raw));
+        }
+        if a.inserted.iter().chain(&b.inserted).any(|i| i.filler && (i.before == a.to || i.before == b.from)) {
+            evidence.push("a filled pause".into());
+        }
+        if (a.level_offset_db - b.level_offset_db).abs() > 3.0 {
+            evidence.push("a level step".into());
+        }
+        jumps.push(Jump {
+            after: k,
+            from_word: a.to,
+            to_word: b.from,
+            gap,
+            evidence,
+        });
+    }
+
+    // ---- divergences ----
+    let mut divergences = Vec::new();
+    for (k, p) in passes.iter().enumerate() {
+        let abandoned_tail = k + 1 < passes.len();
+        for r in &p.words {
+            let Some(heard_text) = r.heard.as_deref() else { continue };
+            let sw = &script.words[r.word];
+            if sw.wildcard {
+                continue;
+            }
+            if abandoned_tail && p.truncated && r.word + 1 == p.to {
+                // Cut off by the restart; the retake group deals with it.
+                continue;
+            }
+            let expected = sw.spoken.join(" ");
+            let (lo, hi) = (r.start.min(r.heard_span.0), r.end.max(r.heard_span.1));
+            let (f0, f1) = (emissions.frame_at(lo), emissions.frame_at(hi).max(emissions.frame_at(lo) + 1));
+            let clarity = emissions.clarity(f0, f1);
+            let d = distance(&heard_text.replace(' ', ""), &expected.replace(' ', ""));
+            let margin = if r.pinned { script_margin(emissions, f0, f1, &sw.spoken) } else { None };
+            let noise = match margin {
+                Some(m) => m < MARGIN_NOISE,
+                None => d <= DISTANCE_NOISE,
+            };
+            if noise {
+                continue;
+            }
+            let minor_pair = MINOR_PAIRS
+                .iter()
+                .any(|&(x, y)| (x == heard_text && y == expected) || (y == heard_text && x == expected));
+            // With a forced score, a large margin says the audio really is not
+            // the written word, however similar the spellings look ("reliable"
+            // and "dependable" are four edits apart). Without one, spelling is
+            // all there is.
+            // A very large margin is a different word even when the spellings
+            // are close: "old" for "cold" is one letter away and means
+            // something else.
+            let clearly_different = match margin {
+                Some(m) => m >= MARGIN_MISREAD && (d > 0.3 || m >= 2.0 * MARGIN_MISREAD),
+                None => d > 0.5,
+            };
+            let (class, why) = if clarity < UNCERTAIN_CLARITY {
+                (Class::Uncertain, "The model could not hear this clearly enough to say what was read.".to_string())
+            } else if minor_pair {
+                (Class::Minor, format!("“{heard_text}” for “{expected}” rarely changes the meaning."))
+            } else if !clearly_different {
+                (Class::Minor, "Close to the written word; may be the decoder's spelling rather than the read.".to_string())
+            } else {
+                (Class::Misreading, format!("Heard “{heard_text}” where the script says “{}”.", sw.raw))
+            };
+            let confidence = match margin {
+                Some(m) => 1.0 - (-m).exp(),
+                None => d,
+            };
+            divergences.push(Divergence {
+                // Named by word and time, not by pass, so a correction that
+                // adds a pass does not reopen every decision after it.
+                id: format!("sub-{}-{:.0}", r.word, r.start * 100.0),
+                pass: k,
+                kind: Kind::Substitution,
+                class,
+                from: r.word,
+                to: r.word + 1,
+                start: r.start,
+                end: r.end,
+                heard: heard_text.to_string(),
+                confidence: confidence.clamp(0.0, 1.0),
+                why,
+                retake_at: None,
+            });
+        }
+
+        // Skipped words, in runs.
+        let mut skipped: Vec<usize> = deleted_words[k].clone();
+        skipped.sort_unstable();
+        skipped.dedup();
+        let mut s = 0;
+        while s < skipped.len() {
+            let mut e = s + 1;
+            while e < skipped.len() && skipped[e] == skipped[e - 1] + 1 {
+                e += 1;
+            }
+            let (from, to) = (skipped[s], skipped[e - 1] + 1);
+            if from >= p.from && to <= p.to {
+                let at = p.read(from.saturating_sub(1)).map_or(p.start, |r| r.end);
+                let single_function = to - from == 1
+                    && FUNCTION_WORDS.contains(&script.words[from].spoken.concat().as_str());
+                let (class, why) = if single_function {
+                    (Class::Minor, "One small word left out; the sentence may still read.".to_string())
+                } else {
+                    (Class::Skip, format!("“{}” was not read.", script.excerpt(from, to)))
+                };
+                divergences.push(Divergence {
+                    id: format!("del-{}-{:.0}", from, at * 100.0),
+                    pass: k,
+                    kind: Kind::Deletion,
+                    class,
+                    from,
+                    to,
+                    start: at,
+                    end: at,
+                    heard: String::new(),
+                    confidence: 0.8,
+                    why,
+                    retake_at: None,
+                });
+            }
+            s = e;
+        }
+
+        for ins in &p.inserted {
+            let words: Vec<&str> = ins.text.split(' ').collect();
+            let (class, why) = if ins.filler {
+                (Class::Disfluency, "A filled pause.".to_string())
+            } else if is_false_start(script, ins.before, &words) {
+                (Class::FalseStart, "Words from around here said and then said again.".to_string())
+            } else {
+                (Class::Aside, format!("“{}” is not in the script.", ins.text))
+            };
+            let f0 = emissions.frame_at(ins.start);
+            let clarity = emissions.clarity(f0, emissions.frame_at(ins.end).max(f0 + 1));
+            let class = if clarity < UNCERTAIN_CLARITY && class == Class::Aside { Class::Uncertain } else { class };
+            divergences.push(Divergence {
+                id: format!("ins-{}-{:.0}", ins.before, ins.start * 100.0),
+                pass: k,
+                kind: Kind::Insertion,
+                class,
+                from: ins.before,
+                to: ins.before,
+                start: ins.start,
+                end: ins.end,
+                heard: ins.text.clone(),
+                confidence: clarity.exp().clamp(0.0, 1.0),
+                why,
+                retake_at: (!ins.filler)
+                    .then(|| retake_offset(script, ins.before, &words))
+                    .flatten()
+                    .and_then(|k| ins.starts.get(k).copied()),
+            });
+        }
+    }
+    divergences.sort_by(|a, b| a.start.total_cmp(&b.start));
+
+    // ---- retake groups ----
+    let mut coverage = vec![0usize; nwords];
+    for p in &passes {
+        for r in &p.words {
+            coverage[r.word] += 1;
+        }
+    }
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for (w, &count) in coverage.iter().enumerate() {
+        if count >= 2 {
+            match runs.last_mut() {
+                Some(run) if w <= run.1 + MERGE_GAP => run.1 = w + 1,
+                _ => runs.push((w, w + 1)),
+            }
+        }
+    }
+    let mut groups = Vec::new();
+    for (a, b) in runs {
+        let from = a.saturating_sub(1);
+        let to = (b + 1).min(nwords);
+        let members: Vec<usize> = (0..passes.len())
+            .filter(|&k| passes[k].words.iter().any(|r| r.word >= from && r.word < to))
+            .collect();
+        if members.len() < 2 {
+            continue;
+        }
+        let suggested = suggest(script, &passes, &divergences, &members, from, to);
+        let group_jumps: Vec<&Jump> = jumps
+            .iter()
+            .filter(|j| members.contains(&j.after) && members.contains(&(j.after + 1)))
+            .collect();
+        let doubtful = group_jumps
+            .iter()
+            .any(|j| j.evidence.is_empty() && script.words.get(j.to_word).is_some_and(|w| w.repeated_nearby));
+        let mut notes: Vec<String> = group_jumps
+            .iter()
+            .map(|j| {
+                let landing = &script.words[j.to_word.min(nwords - 1)].raw;
+                if j.evidence.is_empty() {
+                    format!("Back to “{landing}” with nothing in the audio marking a restart.")
+                } else {
+                    format!("Back to “{landing}” after {}.", j.evidence.join(", "))
+                }
+            })
+            .collect();
+        if doubtful {
+            notes.push("The script repeats itself here, so this may be the text, not a retake.".into());
+        }
+        let joins = suggested.windows(2).filter(|w| w[0].is_some() && w[1].is_some() && w[0] != w[1]).count();
+        let mut confidence = 0.97 - 0.06 * joins as f32;
+        if group_jumps.iter().any(|j| j.evidence.is_empty()) {
+            confidence -= 0.25;
+        }
+        if doubtful {
+            confidence -= 0.3;
+        }
+        groups.push(RetakeGroup {
+            id: format!("g{from}"),
+            from,
+            to,
+            passes: members,
+            suggested,
+            confidence: confidence.clamp(0.05, 0.99),
+            notes,
+            doubtful,
+        });
+    }
+
+    // ---- what was never read ----
+    let mut unread = Vec::new();
+    let mut w = 0;
+    while w < nwords {
+        if coverage[w] == 0 {
+            let s = w;
+            while w < nwords && coverage[w] == 0 {
+                w += 1;
+            }
+            unread.push((s, w));
+        } else {
+            w += 1;
+        }
+    }
+
+    // ---- the reader's pauses ----
+    let mut by_boundary: [Vec<f64>; 4] = Default::default();
+    for p in &passes {
+        for pair in p.words.windows(2) {
+            if pair[1].word != pair[0].word + 1 {
+                continue;
+            }
+            let gap = pair[1].start - pair[0].end;
+            let has_insert = p.inserted.iter().any(|i| i.before == pair[1].word);
+            if has_insert || !(0.0..3.0).contains(&gap) {
+                continue;
+            }
+            let slot = match script.words[pair[0].word].boundary {
+                Boundary::Word => 0,
+                Boundary::Phrase => 1,
+                Boundary::Sentence => 2,
+                Boundary::Paragraph => 3,
+            };
+            by_boundary[slot].push(gap);
+        }
+    }
+    let fallback = [0.05, 0.25, 0.5, 0.9];
+    let pause = |k: usize| median_f64(&by_boundary[k]).unwrap_or(fallback[k]);
+
+    let clarity = if heard.is_empty() {
+        f32::NEG_INFINITY
+    } else {
+        heard.iter().map(|h| h.score).sum::<f32>() / heard.len() as f32
+    };
+
+    Analysis {
+        duration: total,
+        passes,
+        jumps,
+        divergences,
+        groups,
+        unread,
+        pauses: Pauses {
+            word: pause(0),
+            phrase: pause(1),
+            sentence: pause(2),
+            paragraph: pause(3),
+        },
+        clarity,
+    }
+}
+
+/// Refine a pass's word times by forcing the script onto short stretches.
+///
+/// Chunks break at inserted words and at wildcards, because the forced
+/// alignment would have to put those somewhere and would put them in the
+/// neighbouring words. Each chunk runs from halfway through the gap before its
+/// first word to halfway through the gap after its last. A pinned time that
+/// lands far from where routing put the word is discarded: when the two
+/// disagree that much, the forced path has gone wrong, not the route.
+fn pin(script: &ScriptDoc, emissions: &Emissions, pass: &mut Pass) {
+    let n = pass.words.len();
+    let mut k = 0;
+    while k < n {
+        let mut end = k;
+        while end < n && end - k < PIN_CHUNK {
+            let w = &pass.words[end];
+            let sw = &script.words[w.word];
+            if sw.wildcard {
+                break;
+            }
+            if end > k && pass.inserted.iter().any(|i| i.before == w.word) {
+                break;
+            }
+            end += 1;
+        }
+        if end == k {
+            k += 1;
+            continue;
+        }
+        let lo = if k == 0 {
+            (pass.words[k].start - 0.3).max(0.0)
+        } else {
+            (pass.words[k - 1].end + pass.words[k].start) / 2.0
+        };
+        let hi = if end == n {
+            pass.words[n - 1].end + 0.3
+        } else {
+            (pass.words[end - 1].end + pass.words[end].start) / 2.0
+        };
+        // Never across an insertion: stop the chunk where it begins.
+        let hi = pass
+            .inserted
+            .iter()
+            .filter(|i| i.start > pass.words[end - 1].start && i.start < hi)
+            .map(|i| i.start)
+            .fold(hi, f64::min);
+        let lo = pass
+            .inserted
+            .iter()
+            .filter(|i| i.end < pass.words[k].end && i.end > lo)
+            .map(|i| i.end)
+            .fold(lo, f64::max);
+
+        // Every spoken token is a CTC word; remember which script word each
+        // belongs to.
+        let mut spelled = Vec::new();
+        let mut owner = Vec::new();
+        let mut ok = true;
+        for (j, r) in pass.words[k..end].iter().enumerate() {
+            for tok in &script.words[r.word].spoken {
+                match ctc::spell(tok) {
+                    Some(s) if !s.is_empty() => {
+                        spelled.push(s);
+                        owner.push(j);
+                    }
+                    _ => ok = false,
+                }
+            }
+        }
+        if ok
+            && let Some(placed) =
+                ctc::force_align(emissions, emissions.frame_at(lo), emissions.frame_at(hi), &spelled)
+        {
+            for j in 0..end - k {
+                let parts: Vec<_> = placed.iter().zip(&owner).filter(|(_, o)| **o == j).map(|(p, _)| *p).collect();
+                let (Some(first), Some(last)) = (parts.first(), parts.last()) else { continue };
+                let start = emissions.seconds(first.start);
+                let stop = emissions.seconds(last.end);
+                let r = &mut pass.words[k + j];
+                let centre = (start + stop) / 2.0;
+                if centre > r.start - 0.4 && centre < r.end + 0.4 {
+                    r.start = start;
+                    r.end = stop;
+                    r.pinned = true;
+                }
+            }
+        }
+        k = end;
+    }
+    if let (Some(first), Some(last)) = (pass.words.first(), pass.words.last()) {
+        pass.start = first.start;
+        pass.end = last.end;
+    }
+}
+
+/// How much better the greedy reading explains frames `f0..f1` than the
+/// script's spelling does, in nats per written letter. Small means the script
+/// fits.
+///
+/// Per letter rather than per frame, because most frames of any word are
+/// blanks that both readings share: averaged over frames, "cold" for "old"
+/// would vanish into the silence around it.
+fn script_margin(emissions: &Emissions, f0: usize, f1: usize, spoken: &[String]) -> Option<f32> {
+    let spelled: Option<Vec<Vec<usize>>> = spoken.iter().map(|t| ctc::spell(t)).collect();
+    let spelled = spelled?;
+    let letters: usize = spelled.iter().map(Vec::len).sum();
+    // A little room either side: the pinned span is tight around the letters.
+    let lo = f0.saturating_sub(2);
+    let hi = (f1 + 2).min(emissions.frames);
+    let placed = ctc::force_align(emissions, lo, hi, &spelled)?;
+    let script_total: f32 = placed.iter().map(|p| p.score * (p.end - p.start) as f32).sum();
+    let best_total: f32 = placed
+        .iter()
+        .map(|p| emissions.clarity(p.start, p.end) * (p.end - p.start) as f32)
+        .sum();
+    // The greedy reading may have put letters outside the script word's own
+    // frames (the "c" of "cold" before the "o" of "old"); count the clearest
+    // frames of the heard word that the forced path spent on blanks. Only the
+    // heard word's own frames: the padding may hold a neighbour's letters.
+    let outside: Vec<f32> = (f0..f1)
+        .filter(|&t| !placed.iter().any(|p| t >= p.start && t < p.end))
+        .map(|t| {
+            let row = emissions.row(t);
+            let best_letter = row[ctc::SEPARATOR + 1..].iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            best_letter - row[ctc::BLANK]
+        })
+        .filter(|gain| *gain > 0.0)
+        .collect();
+    let missed: f32 = outside.iter().sum();
+    Some(((best_total - script_total).max(0.0) + missed) / letters.max(1) as f32)
+}
+
+/// Heard words put back together where the model split one of the script's
+/// words in two: it hears "under ground" as readily as "underground", and the
+/// router, which reads word against word, would otherwise charge the split as
+/// a misreading plus an added word. That was enough to turn a three-word
+/// retake ("Dig deep underground! Dig deep under ground") into an aside.
+///
+/// Joined only when the two together spell a word of this script and the
+/// script never has the two apart, so a script that really says "under
+/// ground" keeps both.
+fn join_split_words(heard: &[Heard], tokens: &[crate::script::Token]) -> Vec<Heard> {
+    use std::collections::HashSet;
+    let words: HashSet<&str> = tokens.iter().map(|t| t.text.as_str()).collect();
+    let pairs: HashSet<(&str, &str)> = tokens.windows(2).map(|w| (w[0].text.as_str(), w[1].text.as_str())).collect();
+    let mut out: Vec<Heard> = Vec::with_capacity(heard.len());
+    let mut k = 0;
+    while k < heard.len() {
+        if let Some(next) = heard.get(k + 1) {
+            let (a, b) = (heard[k].text.as_str(), next.text.as_str());
+            let joined = format!("{a}{b}");
+            if words.contains(joined.as_str()) && !pairs.contains(&(a, b)) {
+                let (na, nb) = ((heard[k].end - heard[k].start) as f32, (next.end - next.start) as f32);
+                out.push(Heard {
+                    score: (heard[k].score * na + next.score * nb) / (na + nb).max(1.0),
+                    text: joined,
+                    start: heard[k].start,
+                    end: next.end,
+                });
+                k += 2;
+                continue;
+            }
+        }
+        out.push(heard[k].clone());
+        k += 1;
+    }
+    out
+}
+
+/// Which of some added words start a re-read of the script just before
+/// them: the earliest from which the rest spell those script words, so the
+/// longest re-read wins over "took" alone. Letters are compared loosely,
+/// because the decoder's spelling wanders ("buckett"), but the first word
+/// must itself be close, or "the mister" would pass for "so Mr." on the
+/// strength of everything after it.
+pub fn retake_offset(script: &ScriptDoc, before: usize, words: &[&str]) -> Option<usize> {
+    for k in 0..words.len() {
+        let tail: String = words[k..].concat();
+        if tail.len() < 3 {
+            break;
+        }
+        for m in 1..=(words.len() - k + 1).min(before) {
+            let first = script.words[before - m].spoken.concat();
+            let target: String = (before - m..before).flat_map(|w| script.words[w].spoken.clone()).collect();
+            if distance(words[k], &first) <= 0.34 && distance(&tail, &target) <= 0.2 {
+                return Some(k);
+            }
+        }
+    }
+    None
+}
+
+/// Whether added words are a start at what comes next ("the ca" before "the
+/// cat") or a repeat of what was just read, rather than words of the reader's
+/// own. Matched as a run against the script on either side of the
+/// insertion: matching single words anywhere nearby took "and so on" for a
+/// false start because "on" and "so" (from "solid") were close by.
+fn is_false_start(script: &ScriptDoc, before: usize, words: &[&str]) -> bool {
+    let spoken = |range: std::ops::Range<usize>| -> Vec<String> {
+        range.flat_map(|w| script.words[w].spoken.clone()).collect()
+    };
+    let n = words.len();
+    let next = spoken(before..(before + n).min(script.words.len()));
+    let starts_next = next.len() >= n
+        && words.iter().zip(&next).enumerate().all(|(i, (w, s))| {
+            *w == s.as_str() || (i + 1 == n && w.len() >= 2 && s.starts_with(*w))
+        });
+    let previous = spoken(before.saturating_sub(n)..before);
+    let repeats_previous = previous.len() >= n && previous[previous.len() - n..].iter().zip(words).all(|(s, w)| s == w);
+    // The same comparison on letters alone, for a repeat the model heard
+    // with a word split or joined differently from the first time.
+    let heard: String = words.concat();
+    let letters = |range: std::ops::Range<usize>| spoken(range).concat();
+    let by_letters = heard.len() >= 4
+        && (1..=n + 1).any(|k| {
+            letters(before.saturating_sub(k)..before) == heard
+                || letters(before..(before + k).min(script.words.len())) == heard
+        });
+    starts_next || repeats_previous || by_letters
+}
+
+/// The suggested comp for one group: for each word in `from..to`, which
+/// member pass to keep it from.
+///
+/// A small dynamic program over script positions. The cost of taking word `w`
+/// from pass `p`:
+///
+/// - later passes are cheaper, so "the last complete pass" — the reader's own
+///   judgement, made in the room — falls out as the default whenever nothing
+///   argues against it;
+/// - a divergence, a filled pause before the word, the cut-off last word of an
+///   abandoned pass and a pass far below the others' level are all expensive;
+/// - the first word of a mid-sentence restart is charged, because it tends to
+///   carry the pitch reset of a sentence start, so a join placed exactly
+///   there can sound like a restart even when the cut is clean.
+///
+/// And every join costs something, more in the middle of a phrase than at a
+/// pause, and more where either side has no silence to cut in.
+pub fn suggest(
+    script: &ScriptDoc,
+    passes: &[Pass],
+    divergences: &[Divergence],
+    members: &[usize],
+    from: usize,
+    to: usize,
+) -> Vec<Option<usize>> {
+    let len = to - from;
+    let n = members.len();
+    let word_cost = |m: usize, w: usize| -> Option<f64> {
+        let p = &passes[members[m]];
+        let r = p.read(w)?;
+        let mut c = (n - 1 - m) as f64 * 0.25;
+        let diverges = divergences.iter().any(|d| {
+            d.pass == members[m] && d.kind != Kind::Insertion && d.from <= w && w < d.to.max(d.from + 1)
+        });
+        if diverges {
+            c += 4.0;
+        }
+        if p.inserted.iter().any(|i| i.before == w && i.filler) {
+            c += 2.0;
+        }
+        if p.truncated && w + 1 == p.to {
+            c += 10.0;
+        }
+        if p.level_offset_db.abs() > 3.0 {
+            c += 3.0;
+        }
+        // Only a restart in the middle of a sentence: a reader starting a
+        // sentence again starts it the way the script does, so its first word
+        // carries the right pitch. Charging that too kept the first of two
+        // readings of "Dig deep underground!" when the reader meant the second.
+        let mid_sentence = w > 0 && matches!(script.words[w - 1].boundary, Boundary::Word | Boundary::Phrase);
+        if mid_sentence && w == p.from && members[..m].iter().any(|&q| passes[q].reads(w - 1)) {
+            c += 2.0;
+        }
+        let _ = r;
+        Some(c)
+    };
+    let splice = |a: usize, b: usize, w: usize| -> f64 {
+        let mut c = 1.0;
+        // A join inside a phrase is the one a listener hears, so it has to
+        // cost more than the preference for later passes gains over a whole
+        // phrase. At 0.6 a later pass that misread one word still won the
+        // phrase after it, and a clean earlier pass was cut in three.
+        if w > 0 && !script.words[w - 1].boundary.is_pause() {
+            c += 2.0;
+        }
+        let left = passes[members[a]].read(w.wrapping_sub(1)).map_or(0.0, |r| r.gap_after);
+        let right = passes[members[b]].read(w).map_or(0.0, |r| r.gap_before);
+        if left < 0.06 || right < 0.06 {
+            c += 0.5;
+        }
+        c
+    };
+
+    let mut best = vec![vec![f64::INFINITY; n]; len];
+    let mut back = vec![vec![usize::MAX; n]; len];
+    for i in 0..len {
+        let w = from + i;
+        let previous_any = i > 0 && best[i - 1].iter().any(|v| v.is_finite());
+        for m in 0..n {
+            let Some(cost) = word_cost(m, w) else { continue };
+            if !previous_any {
+                best[i][m] = cost;
+                continue;
+            }
+            for q in 0..n {
+                let prev = best[i - 1][q];
+                if !prev.is_finite() {
+                    continue;
+                }
+                let c = prev + if q == m { 0.0 } else { splice(q, m, w) } + cost;
+                if c < best[i][m] {
+                    best[i][m] = c;
+                    back[i][m] = q;
+                }
+            }
+        }
+    }
+    let mut owner = vec![None; len];
+    let mut current: Option<usize> = None;
+    for i in (0..len).rev() {
+        let pick = match current {
+            Some(m) if best[i][m].is_finite() => Some(m),
+            _ => (0..n)
+                .filter(|&m| best[i][m].is_finite())
+                .min_by(|&a, &b| best[i][a].total_cmp(&best[i][b])),
+        };
+        owner[i] = pick;
+        current = pick.and_then(|m| (back[i][m] != usize::MAX).then_some(back[i][m]));
+    }
+    owner
+}
+
+fn power_mean_db(values: &[f32]) -> f32 {
+    if values.is_empty() {
+        return -120.0;
+    }
+    let mean = values.iter().map(|db| 10f64.powf(f64::from(*db) / 10.0)).sum::<f64>() / values.len() as f64;
+    (10.0 * mean.max(1e-12).log10()) as f32
+}
+
+fn median_f32(values: &[f32]) -> f32 {
+    let mut v: Vec<f32> = values.to_vec();
+    v.sort_by(f32::total_cmp);
+    v.get(v.len() / 2).copied().unwrap_or(0.0)
+}
+
+fn median_f64(values: &[f64]) -> Option<f64> {
+    let mut v: Vec<f64> = values.to_vec();
+    v.sort_by(f64::total_cmp);
+    v.get(v.len() / 2).copied()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::synthetic::analyse_said;
+
+    const SENTENCE: &str = "Nobody has ever found a reliable way to notice it from the inside, which is why the second pass exists at all.";
+
+    #[test]
+    fn a_clean_read_is_one_pass_with_nothing_to_review() {
+        let (doc, a) = analyse_said(SENTENCE, "nobody has ever found a reliable way to notice it from the inside / which is why the second pass exists at all");
+        assert_eq!(a.passes.len(), 1);
+        assert_eq!(a.passes[0].words.len(), doc.words.len());
+        assert!(a.divergences.is_empty(), "{:?}", a.divergences);
+        assert!(a.groups.is_empty());
+        assert!(a.unread.is_empty());
+        assert!(a.passes[0].words.iter().all(|w| w.pinned));
+    }
+
+    #[test]
+    fn the_whole_sentence_then_its_second_half_is_one_group_stitched_from_two_passes() {
+        let said = "nobody has ever found a reliable way to notice it from the inside which is why the second pass exists at all / \
+                    nobody has ever found a dependable way to notice it from the inside which is why the second pass exists at all / \
+                    which is why the secon / \
+                    which is why the second pass exists at all";
+        let (doc, a) = analyse_said(SENTENCE, said);
+        assert_eq!(a.passes.len(), 4, "{:#?}", a.jumps);
+        assert_eq!(a.groups.len(), 1);
+        let g = &a.groups[0];
+        assert_eq!((g.from, g.to), (0, doc.words.len()));
+        assert!(a.passes[2].truncated, "“secon” is cut off");
+        // The second pass misreads "reliable", so the first half comes from
+        // the first pass; the second half from the last.
+        let owner_pass = |w: usize| g.suggested[w - g.from].map(|m| g.passes[m]);
+        assert_eq!(owner_pass(5), Some(0), "{:?}", g.suggested);
+        assert_eq!(owner_pass(doc.words.len() - 1), Some(3));
+        // And one join, not a slice of the second pass between them: its
+        // words after the misreading are not worth two joins mid-phrase.
+        let joins = g.suggested.windows(2).filter(|w| w[0] != w[1]).count();
+        assert_eq!(joins, 1, "{:?}", g.suggested);
+        assert!(a.divergences.iter().any(|d| d.class == Class::Misreading && d.from == 5 && d.pass == 1), "{:#?}", a.divergences);
+        assert!(!g.doubtful);
+        assert!(a.jumps.iter().all(|j| !j.evidence.is_empty()));
+    }
+
+    #[test]
+    fn fillers_skips_and_asides_are_classified() {
+        let (_, a) = analyse_said(
+            "The cat sat on the old mat by the door.",
+            "the cat um sat on the mat by the door and then it left",
+        );
+        let classes: Vec<_> = a.divergences.iter().map(|d| (d.class, d.heard.as_str())).collect();
+        assert!(classes.contains(&(Class::Disfluency, "um")), "{classes:?}");
+        assert!(classes.contains(&(Class::Skip, "")), "{classes:?}");
+        assert!(classes.contains(&(Class::Aside, "and then it left")), "{classes:?}");
+    }
+
+    #[test]
+    fn a_false_start_is_a_run_of_the_script_and_an_aside_is_not() {
+        let doc = ScriptDoc::parse("The well had frozen solid. The cat sat on the mat. It was not a remarkable cat.");
+        let at = |w: &str| doc.words.iter().position(|x| x.raw == w).unwrap();
+        assert!(is_false_start(&doc, at("cat"), &["cat"]), "a word said twice");
+        assert!(is_false_start(&doc, at("sat"), &["sa"]), "a word begun");
+        assert!(is_false_start(&doc, at("on"), &["cat", "sat"]), "the words just read, again");
+        // "on" and "so" (from "solid") are both close by, but not as a run.
+        assert!(!is_false_start(&doc, at("It"), &["and", "so", "on"]));
+        assert!(is_false_start(&doc, at("It"), &["on", "the", "m", "at"]), "a repeat heard with a word split");
+    }
+
+    #[test]
+    fn a_short_sentence_read_again_with_a_split_word_is_a_retake_kept_from_the_second_reading() {
+        // From a real chapter: the model heard the second "underground" as
+        // two words, which made the re-read look like an aside.
+        let script = "Up into the air! Dig deep underground! Dive into the sea.";
+        let said = "up into the air / dig deep underground / dig deep under ground / dive into the sea";
+        let (doc, a) = analyse_said(script, said);
+        assert!(!a.divergences.iter().any(|d| d.class == Class::Aside), "{:#?}", a.divergences);
+        assert_eq!(a.groups.len(), 1, "{:#?}", a.divergences);
+        let g = &a.groups[0];
+        let dig = doc.words.iter().position(|w| w.raw == "Dig").unwrap();
+        let owner_pass = |w: usize| g.suggested[w - g.from].map(|m| g.passes[m]);
+        assert_eq!(owner_pass(dig), Some(*g.passes.last().unwrap()), "{:?}", g.suggested);
+    }
+
+    #[test]
+    fn the_person_can_call_added_words_a_retake_or_a_retake_one_reading() {
+        let script = "So Mr. Bucket took his hat off and sat down.";
+        let said = "so mister bucket took the mister buckett took his hat off and sat down";
+        let (doc, e, heard, levels) = crate::synthetic::said(script, said);
+        let levels = Levels { frame_db: &levels };
+        let a = analyse(&doc, &e, &heard, &levels);
+        assert!(a.groups.is_empty(), "too short to be a retake on its own: {:#?}", a.divergences);
+        let added = a.divergences.iter().find(|d| d.kind == Kind::Insertion).expect("added words");
+        // "the" belongs to the abandoned reading; the retake starts at "mister".
+        let at = added.retake_at.expect("a retake can start inside them");
+        assert!(at > added.start, "{added:?}");
+
+        let mut o = Overrides::default();
+        o.mark_retake(at);
+        let b = analyse_with(&doc, &e, &heard, &levels, &o);
+        assert_eq!(b.groups.len(), 1, "{:#?}", b.divergences);
+        let mr = doc.words.iter().position(|w| w.raw == "Mr.").unwrap();
+        assert_eq!(b.passes[1].from, mr, "the retake starts at “Mr.”, not at “the”");
+
+        let second = &b.passes[b.groups[0].passes[1]];
+        o.mark_not_retake(second.start - 0.2, second.start + 1.0);
+        assert!(o.retakes.is_empty(), "calling it one reading undoes the retake");
+        let c = analyse_with(&doc, &e, &heard, &levels, &o);
+        assert!(c.groups.is_empty());
+    }
+
+    #[test]
+    fn split_words_are_joined_only_where_the_script_has_them_joined() {
+        let heard = |words: &[&str]| -> Vec<Heard> {
+            words
+                .iter()
+                .enumerate()
+                .map(|(k, w)| Heard { text: (*w).to_string(), start: k * 10, end: k * 10 + 5, score: -0.1 })
+                .collect()
+        };
+        let texts = |doc: &ScriptDoc, words: &[&str]| -> Vec<String> {
+            join_split_words(&heard(words), &doc.tokens()).into_iter().map(|h| h.text).collect()
+        };
+        let joined = ScriptDoc::parse("Dig deep underground.");
+        assert_eq!(texts(&joined, &["dig", "under", "ground"]), ["dig", "underground"]);
+        let apart = ScriptDoc::parse("Under ground, or underground.");
+        assert_eq!(texts(&apart, &["under", "ground"]), ["under", "ground"]);
+    }
+
+    #[test]
+    fn numbers_are_aligned_through_their_expansion() {
+        let (_, a) = analyse_said("In 1984 it rained.", "in nineteen eighty four it rained");
+        assert!(a.divergences.is_empty(), "{:?}", a.divergences);
+        assert_eq!(a.passes[0].words.len(), 4);
+    }
+
+    #[test]
+    fn the_readers_pauses_are_measured_by_boundary() {
+        let (_, a) = analyse_said("One, two. Three four", "one / two / three four");
+        assert!(a.pauses.phrase > 0.3);
+        assert!(a.pauses.sentence > 0.3);
+        assert!(a.pauses.word < 0.2);
+    }
+}

@@ -8,6 +8,7 @@ use std::path::PathBuf;
 
 pub const USAGE: &str = "\
 Usage: audio-leveller <input.wav> [output.wav] [options]
+       audio-leveller align <script.txt> <recording.wav>   (see align --help)
 
 Options:
   --only <a,b>      run only these stages (in chain order)

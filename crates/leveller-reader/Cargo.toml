@@ -1,0 +1,13 @@
+[package]
+name = "leveller-reader"
+description = "Script-aware alignment: where a reading follows its script, where it diverges, and where it went back to try again."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true

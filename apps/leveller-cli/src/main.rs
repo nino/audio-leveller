@@ -4,6 +4,7 @@
 //! `--bypass` with `--report` — for comparing a stage against itself when
 //! tuning by ear.
 
+mod align;
 mod args;
 mod summary;
 
@@ -24,7 +25,11 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<(), String> {
-    let args = args::parse(std::env::args().skip(1))?;
+    let mut argv = std::env::args().skip(1).peekable();
+    if argv.peek().is_some_and(|a| a == "align") {
+        return align::run(argv.skip(1));
+    }
+    let args = args::parse(argv)?;
     // The model backend included: it runs where its weights are installed and
     // verify, and otherwise the classical suppressor does and the report says
     // why.

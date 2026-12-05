@@ -19,6 +19,8 @@ leveller-pipeline = { path = "crates/leveller-pipeline" }
 leveller-io = { path = "crates/leveller-io" }
 leveller-listen = { path = "crates/leveller-listen" }
 leveller-model = { path = "crates/leveller-model" }
+leveller-reader = { path = "crates/leveller-reader" }
+leveller-reader-ui = { path = "crates/leveller-reader-ui" }
 leveller-stages = { path = "crates/leveller-stages" }
 leveller-ui = { path = "crates/leveller-ui" }
 leveller-wav = { path = "crates/leveller-wav" }

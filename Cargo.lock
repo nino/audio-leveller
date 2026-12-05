@@ -2043,6 +2043,7 @@ dependencies = [
  "leveller-io",
  "leveller-model",
  "leveller-pipeline",
+ "leveller-reader",
  "leveller-stages",
  "leveller-wav",
  "serde_json",
@@ -2086,7 +2087,9 @@ version = "0.2.0"
 dependencies = [
  "leveller-corpus",
  "leveller-dsp",
+ "leveller-model",
  "leveller-pipeline",
+ "leveller-reader",
  "leveller-stages",
  "leveller-wav",
  "serde",
@@ -2128,6 +2131,24 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.20",
+]
+
+[[package]]
+name = "leveller-reader"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "leveller-reader-ui"
+version = "0.2.0"
+dependencies = [
+ "leveller-io",
+ "leveller-reader",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -3474,6 +3495,26 @@ name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
+
+[[package]]
+name = "script-reader-tauri"
+version = "0.2.0"
+dependencies = [
+ "leveller-audio",
+ "leveller-io",
+ "leveller-model",
+ "leveller-reader",
+ "leveller-reader-ui",
+ "leveller-stages",
+ "leveller-wav",
+ "objc2",
+ "objc2-app-kit",
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-dialog",
+]
 
 [[package]]
 name = "selectors"

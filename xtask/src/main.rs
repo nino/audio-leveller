@@ -61,7 +61,9 @@ Tasks:
   sign <identity>         codesign the bundles with the hardened runtime
   dmg                     build a disk image from the bundles
   verify                  check the signatures and the notarisation
-  fetch-model [<id>]      download and verify the DeepFilterNet3 weights
+  fetch-model [<id>]      download and verify the DeepFilterNet3 weights, or
+                          wav2vec2-base-960h for the script reader (378 MB,
+                          only when named)
   fetch-fixtures [<id>]   download and verify the evaluation recordings";
 
 fn main() -> Result<()> {
@@ -98,6 +100,15 @@ fn main() -> Result<()> {
         }
         Some("fetch-model") => {
             let wanted: Vec<String> = args.collect();
+            let acoustic = leveller_model::wav2vec2::WAV2VEC2;
+            if wanted.iter().any(|w| w == acoustic.id) {
+                fetch_acoustic(&acoustic)?;
+                let rest: Vec<String> = wanted.into_iter().filter(|w| w != acoustic.id).collect();
+                if rest.is_empty() {
+                    return Ok(());
+                }
+                return fetch_models(&rest);
+            }
             fetch_models(&wanted)
         }
         Some("fetch-fixtures") => fetch_fixtures(args.next().as_deref()),
@@ -474,6 +485,50 @@ fn fetch_models(wanted: &[String]) -> Result<()> {
         let _ = Role::ALL;
     }
 
+    Ok(())
+}
+
+/// Download a single-file model and verify it.
+///
+/// Not part of a bare `fetch-model`: CI runs that to get the denoiser for the
+/// evaluation, and the script reader's model is 378 MB that nothing in CI
+/// needs yet.
+fn fetch_acoustic(spec: &leveller_model::wav2vec2::AcousticSpec) -> Result<()> {
+    use leveller_model::wav2vec2::{model_path, verify};
+
+    let target = model_path(spec);
+    if verify(spec).is_ok() {
+        println!("{}: already present at {}", spec.id, target.display());
+        return Ok(());
+    }
+    println!("{}: fetching {} ({} MB)", spec.id, spec.url, spec.megabytes);
+    println!("  licence: {} — see {}", spec.licence, spec.source);
+    let scratch = target.with_extension("part");
+    fs::create_dir_all(target.parent().context("a model directory")?)?;
+    run(
+        "curl",
+        &[
+            "--fail",
+            "--location",
+            "--show-error",
+            "--progress-bar",
+            "--output",
+            &scratch.to_string_lossy(),
+            spec.url,
+        ],
+    )?;
+    let digest = leveller_model::sha256_file(&scratch)?;
+    if digest != spec.file.sha256 {
+        let _ = fs::remove_file(&scratch);
+        bail!(
+            "{}: checksum mismatch\n  expected {}\n  got      {}",
+            spec.id,
+            spec.file.sha256,
+            digest
+        );
+    }
+    fs::rename(&scratch, &target)?;
+    println!("{}: installed at {}", spec.id, target.display());
     Ok(())
 }
 
