@@ -1025,8 +1025,12 @@ pub fn suggest(
     };
     let splice = |a: usize, b: usize, w: usize| -> f64 {
         let mut c = 1.0;
+        // A join inside a phrase is the one a listener hears, so it has to
+        // cost more than the preference for later passes gains over a whole
+        // phrase. At 0.6 a later pass that misread one word still won the
+        // phrase after it, and a clean earlier pass was cut in three.
         if w > 0 && !script.words[w - 1].boundary.is_pause() {
-            c += 0.6;
+            c += 2.0;
         }
         let left = passes[members[a]].read(w.wrapping_sub(1)).map_or(0.0, |r| r.gap_after);
         let right = passes[members[b]].read(w).map_or(0.0, |r| r.gap_before);
@@ -1130,6 +1134,10 @@ mod tests {
         let owner_pass = |w: usize| g.suggested[w - g.from].map(|m| g.passes[m]);
         assert_eq!(owner_pass(5), Some(0), "{:?}", g.suggested);
         assert_eq!(owner_pass(doc.words.len() - 1), Some(3));
+        // And one join, not a slice of the second pass between them: its
+        // words after the misreading are not worth two joins mid-phrase.
+        let joins = g.suggested.windows(2).filter(|w| w[0] != w[1]).count();
+        assert_eq!(joins, 1, "{:?}", g.suggested);
         assert!(a.divergences.iter().any(|d| d.class == Class::Misreading && d.from == 5 && d.pass == 1), "{:#?}", a.divergences);
         assert!(!g.doubtful);
         assert!(a.jumps.iter().all(|j| !j.evidence.is_empty()));
