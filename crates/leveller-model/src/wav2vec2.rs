@@ -100,7 +100,14 @@ impl Wav2Vec2 {
         verify(spec).map_err(ModelError::Weights)?;
         let path = model_path(spec);
         let build = || -> TractResult<Arc<TypedRunnableModel>> {
+            // The export annotates its intermediate tensors with symbolic
+            // `batch_size` and `sequence_length` dimensions, which refuse to
+            // unify with the concrete window this runs at. Those annotations
+            // are hints, not constraints; tract infers the same shapes
+            // without them.
             tract_onnx::onnx()
+                .with_ignore_value_info(true)
+                .with_ignore_output_shapes(true)
                 .model_for_path(&path)?
                 .with_input_fact(0, f32::fact([1, WINDOW]).into())?
                 .into_optimized()?
