@@ -153,7 +153,15 @@ fn open(app: &AppHandle, path: PathBuf) {
     };
     *app.state::<Shell>().audio.lock().expect("the audio lock") = None;
     let _ = app.state::<Shell>().player.send(Sound::Stop);
+    // A project from another version of the analysis opens as its script.
+    let (project, stale_script) = match project {
+        Some(p) if !p.is_current() => (None, Some(p.script)),
+        other => (other, None),
+    };
     publish(app, Msg::Opened { recording: path.clone(), project });
+    if let Some(script) = stale_script {
+        publish(app, Msg::SetScript(script));
+    }
     publish(app, Msg::ModelInstalled(wav2vec2::installed(&WAV2VEC2)));
 
     // The audio is read off the main thread: an hour takes a few seconds.

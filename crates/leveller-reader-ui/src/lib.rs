@@ -243,6 +243,11 @@ impl Model {
             Msg::Analysed(result) => {
                 match result {
                     Ok(project) => {
+                        let had = self.project.as_ref().is_some_and(|p| !p.decisions.is_empty());
+                        if had && project.decisions.is_empty() {
+                            self.notice =
+                                Some("The script changed, so the earlier decisions were set aside.".into());
+                        }
                         self.status = Status::Idle;
                         self.set_project(*project);
                         self.screen = Screen::Editor;

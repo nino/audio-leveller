@@ -86,6 +86,10 @@ pub struct Piece {
 const MAX_WINDOW: f64 = 0.4;
 
 impl Decisions {
+    pub fn is_empty(&self) -> bool {
+        self.resolutions.is_empty() && self.groups.is_empty()
+    }
+
     pub fn resolution(&self, id: &str) -> Resolution {
         self.resolutions.get(id).copied().unwrap_or_default()
     }
@@ -99,7 +103,10 @@ impl Decisions {
         self.groups
             .get(&group.id)
             .and_then(|d| d.owner.clone())
-            .filter(|o| o.len() == group.suggested.len())
+            // A comp saved against a different analysis of this group (the
+            // script changed, or the analysis did) may name passes it no
+            // longer has; the suggestion stands in for it.
+            .filter(|o| o.len() == group.suggested.len() && o.iter().flatten().all(|&m| m < group.passes.len()))
             .unwrap_or_else(|| group.suggested.clone())
     }
 
@@ -215,8 +222,12 @@ impl Decisions {
             if self.status(g) != GroupStatus::Applied {
                 continue;
             }
-            let Some((r0, r1)) = group_region(analysis, g) else { continue };
-            replacements.push((r0, r1, comp_pieces(analysis, g, &self.owner(g))));
+            // The comp goes where the first stretch of the group was; the
+            // other stretches are cut and the audio between them is kept.
+            let mut comp = Some(comp_pieces(analysis, g, &self.owner(g)));
+            for (r0, r1) in group_cuts(analysis, g) {
+                replacements.push((r0, r1, comp.take().unwrap_or_default()));
+            }
         }
         for d in &analysis.divergences {
             if d.kind != Kind::Insertion || self.resolution(&d.id) != Resolution::Cut {
@@ -303,9 +314,43 @@ impl Decisions {
     }
 }
 
-/// The span of the recording an applied group replaces: from the first time
-/// any member reads the group's first words to the last time any member
-/// reads its last.
+/// The stretches of the recording an applied group takes out: each member
+/// pass's reading of the group's words, merged with the next where nothing
+/// but the reader's own restarts lies between them (the pause, "sorry, again").
+///
+/// Not one span from the first member's reading to the last's: a group's
+/// passes need not be adjacent, and a pick-up at the end of a session for
+/// words read an hour earlier would then have taken the hour with it.
+pub fn group_cuts(analysis: &Analysis, group: &RetakeGroup) -> Vec<(f64, f64)> {
+    let mut spans: Vec<(f64, f64)> = group
+        .passes
+        .iter()
+        .filter_map(|&p| {
+            let reads = analysis.passes[p].words.iter().filter(|r| r.word >= group.from && r.word < group.to);
+            reads.fold(None, |span: Option<(f64, f64)>, r| {
+                Some(span.map_or((r.start, r.end), |(a, b)| (a.min(r.start), b.max(r.end))))
+            })
+        })
+        .collect();
+    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // Script read between two stretches, outside the group: that audio stays.
+    let read_between = |a: f64, b: f64| {
+        analysis.passes.iter().flat_map(|p| &p.words).any(|r| {
+            (r.word < group.from || r.word >= group.to) && r.start >= a && r.end <= b
+        })
+    };
+    let mut out: Vec<(f64, f64)> = Vec::new();
+    for (a, b) in spans {
+        match out.last_mut() {
+            Some(last) if a <= last.1 || !read_between(last.1, a) => last.1 = last.1.max(b),
+            _ => out.push((a, b)),
+        }
+    }
+    out
+}
+
+/// The whole span a group covers, from the first time any member reads its
+/// words to the last: where to point at it, not what to cut.
 pub fn group_region(analysis: &Analysis, group: &RetakeGroup) -> Option<(f64, f64)> {
     let mut lo = f64::INFINITY;
     let mut hi = f64::NEG_INFINITY;
@@ -610,6 +655,28 @@ mod tests {
         assert!(kept < (pass(0).end - pass(0).start) * 1.4 + 2.0, "{pieces:?}");
         assert!(d.removed(&a) > 10.0);
         assert!(pieces.windows(2).all(|w| w[0].end <= w[1].start + 1e-9 || w[1].start < w[0].start));
+    }
+
+    #[test]
+    fn a_pick_up_at_the_end_does_not_take_what_was_read_in_between() {
+        let script = "The cold came down from the hills in the night. By morning the well had frozen solid, \
+                      and the children were sent to the river with buckets and a long rope.";
+        // The whole paragraph, then the first sentence's end read again.
+        let said = "the cold came down from the hills in the night by morning the well had frozen solid \
+                    and the children were sent to the river with buckets and a long rope / \
+                    from the hills in the night";
+        let (doc, a) = analyse_said(script, said);
+        let g = a.groups.first().expect("the pick-up makes a group");
+        let mut d = Decisions::default();
+        d.set_status(g, GroupStatus::Applied);
+        let pieces = d.pieces(&a);
+        let rope = doc.words.iter().position(|w| w.raw == "rope.").unwrap();
+        let read = a.passes[0].read(rope).expect("the first pass read the last word");
+        assert!(
+            pieces.iter().any(|p| p.start <= read.start && read.end <= p.end + 1e-9),
+            "the second sentence stays in the edit: {pieces:?}"
+        );
+        assert_eq!(group_cuts(&a, g).len(), 2, "two stretches, with the second sentence between them");
     }
 
     #[test]
