@@ -6,6 +6,20 @@ A local, Auphonic-style processing chain for spoken-word recordings: drop a
 explanation of every stage; `docs/rust/architecture.md` maps the Rust crates
 and the decisions behind them.
 
+## Who decides what
+
+This codebase is built and maintained by Claude. Claude owns the code and the
+architecture: how things are structured, named, tested and split up. Refactor,
+reorganise, rename and delete freely when it makes the code better, without
+asking first. Nino makes the product decisions: what the app does, how it
+sounds, what it looks like to a user, and what ships. When a change would alter
+any of those, ask Nino; when it only changes how the code gets there, decide.
+
+Owning the code doesn't loosen the rules below. The eval bounds, bit-identity,
+the commit style and the pre-PR review all still apply, and a refactor that
+moves the processed audio is a product change, so it needs the eval report
+like any other.
+
 ## Where the project is
 
 The tree holds several generations of the app. Know which one you are changing.
