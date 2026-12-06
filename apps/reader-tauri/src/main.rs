@@ -14,7 +14,6 @@
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -52,7 +51,7 @@ struct Shell {
     audio: Mutex<Option<Open>>,
     player: Sender<Sound>,
     /// The downloads running, by model id, and the switch that stops each.
-    downloads: Mutex<HashMap<&'static str, Arc<AtomicBool>>>,
+    downloads: Mutex<Vec<Job>>,
     /// Counts the plays and stops asked for. A play is rendered on a thread
     /// of its own and only sent to the player if nothing was asked for since,
     /// so a stop, or a later play, is never overtaken by an earlier play that
@@ -153,10 +152,11 @@ fn run(app: &AppHandle, effect: Effect) {
                 std::thread::spawn(move || publish(&app, Msg::Notice(format!("Could not save the settings: {e}"))));
             }
         }
-        Effect::Download(spec) => download(app.clone(), spec),
-        Effect::CancelDownload(spec) => {
-            if let Some(cancel) = app.state::<Shell>().downloads.lock().expect("the downloads lock").get(spec.id) {
-                cancel.store(true, Ordering::Relaxed);
+        Effect::Download { spec, generation } => download(app.clone(), spec, generation),
+        Effect::CancelDownload { spec, generation } => {
+            let downloads = app.state::<Shell>().downloads.lock().expect("the downloads lock").clone();
+            for job in downloads.iter().filter(|j| j.id == spec.id && j.generation == generation) {
+                job.cancel.store(true, Ordering::Relaxed);
             }
         }
         Effect::RemoveModel(spec) => {
@@ -183,16 +183,57 @@ fn installed_models() -> Vec<String> {
     TRANSCRIBERS.iter().filter(|t| transcriber::installed(t)).map(|t| t.id.to_string()).collect()
 }
 
+/// A download the shell is running, and the switch that stops it.
+#[derive(Clone)]
+struct Job {
+    id: &'static str,
+    generation: u64,
+    cancel: Arc<AtomicBool>,
+}
+
+/// Takes a download off the list however its thread ends, a panic included,
+/// so a later download of the same model is never left waiting for it.
+struct Listed<'a> {
+    shell: &'a Shell,
+    generation: u64,
+}
+
+impl Drop for Listed<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut downloads) = self.shell.downloads.lock() {
+            downloads.retain(|j| j.generation != self.generation);
+        }
+    }
+}
+
 /// Fetch a model on a thread of its own, reporting progress at most 20 times
 /// a second, as the analysis does.
-fn download(app: AppHandle, spec: &'static TranscriberSpec) {
-    let cancel = Arc::new(AtomicBool::new(false));
-    app.state::<Shell>()
-        .downloads
-        .lock()
-        .expect("the downloads lock")
-        .insert(spec.id, cancel.clone());
+///
+/// A download stopped and started again quickly can find the stopped one's
+/// thread still finishing (curl is told at once, but a file may be mid-hash),
+/// and two curls appending to one `.part` file would corrupt it. So the new
+/// one is listed at once, where a Stop can reach it, and waits for any earlier
+/// download of the same model to finish before it starts.
+fn download(app: AppHandle, spec: &'static TranscriberSpec, generation: u64) {
     std::thread::spawn(move || {
+        let shell = app.state::<Shell>();
+        let cancel = Arc::new(AtomicBool::new(false));
+        shell.downloads.lock().expect("the downloads lock").push(Job { id: spec.id, generation, cancel: cancel.clone() });
+        let _listed = Listed { shell: &shell, generation };
+        let earlier = || {
+            shell
+                .downloads
+                .lock()
+                .expect("the downloads lock")
+                .iter()
+                .any(|j| j.id == spec.id && j.generation < generation)
+        };
+        while earlier() {
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
         let last: Mutex<Option<Instant>> = Mutex::new(None);
         let progress = |done: u64, total: u64| {
             let mut last = last.lock().expect("the progress lock");
@@ -200,11 +241,13 @@ fn download(app: AppHandle, spec: &'static TranscriberSpec) {
                 return;
             }
             *last = Some(Instant::now());
-            publish(&app, Msg::DownloadProgress { id: spec.id.to_string(), fraction: done as f64 / total.max(1) as f64 });
+            let fraction = done as f64 / total.max(1) as f64;
+            publish(&app, Msg::DownloadProgress { id: spec.id.to_string(), generation, fraction });
         };
         let result = models::download(spec, &progress, &cancel).map_err(|e| e.to_string());
-        app.state::<Shell>().downloads.lock().expect("the downloads lock").remove(spec.id);
-        publish(&app, Msg::Downloaded { id: spec.id.to_string(), result });
+        // Reported whatever happened: the model knows which download it still
+        // wants, and drops what any other says.
+        publish(&app, Msg::Downloaded { id: spec.id.to_string(), generation, result });
         publish(&app, Msg::ModelsInstalled(installed_models()));
     });
 }
@@ -662,7 +705,7 @@ fn main() {
             model: Mutex::new(Model::new()),
             audio: Mutex::new(None),
             player,
-            downloads: Mutex::new(HashMap::new()),
+            downloads: Mutex::new(Vec::new()),
             asked: Mutex::new(0),
         })
         .invoke_handler(tauri::generate_handler![view, send, choose_file, notes, reveal, envelope_bytes])
@@ -698,6 +741,13 @@ fn main() {
                 return;
             }
             match event {
+                // The settings belong to the main window: closing that ends
+                // the app, as it did when it was the only window.
+                WindowEvent::Destroyed => {
+                    if let Some(settings) = app.get_webview_window(SETTINGS) {
+                        let _ = settings.close();
+                    }
+                }
                 WindowEvent::DragDrop(DragDropEvent::Enter { paths, .. }) => {
                     let useful = paths.iter().any(|p| is_wav(p) || is_script(p) || is_reader_folder(p));
                     publish(app, Msg::DragOver(useful && !is_working(app)));

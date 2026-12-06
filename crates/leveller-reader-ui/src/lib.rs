@@ -136,8 +136,10 @@ pub enum Effect {
     SaveSettings(Settings),
     /// Fetch a model's files, reporting [`Msg::DownloadProgress`] and then
     /// [`Msg::Downloaded`].
-    Download(&'static TranscriberSpec),
-    CancelDownload(&'static TranscriberSpec),
+    /// Each download has its own number, so that what a stopped one reports
+    /// late is never taken for news of the one that replaced it.
+    Download { spec: &'static TranscriberSpec, generation: u64 },
+    CancelDownload { spec: &'static TranscriberSpec, generation: u64 },
     /// Delete a model's files, then report what is installed.
     RemoveModel(&'static TranscriberSpec),
     /// Show the settings window, or bring it forward.
@@ -147,7 +149,7 @@ pub enum Effect {
 /// A model being fetched, or the reason the last try failed.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Fetch {
-    Running(f64),
+    Running { fraction: f64, generation: u64 },
     Failed(String),
 }
 
@@ -214,9 +216,9 @@ pub enum Msg {
     Chapters(Vec<Chapter>),
     /// The ids of the models whose files are all present.
     ModelsInstalled(Vec<String>),
-    DownloadProgress { id: String, fraction: f64 },
+    DownloadProgress { id: String, generation: u64, fraction: f64 },
     /// A download ended: done, stopped, or failed with a reason.
-    Downloaded { id: String, result: Result<(), String> },
+    Downloaded { id: String, generation: u64, result: Result<(), String> },
     Progress { phase: Phase, fraction: f64 },
     Analysed(Result<Box<Project>, String>),
     Exported(Result<(PathBuf, Option<PathBuf>), String>),
@@ -317,6 +319,7 @@ pub struct Model {
     /// Ids of the models whose files are all present.
     installed: BTreeSet<String>,
     fetching: BTreeMap<String, Fetch>,
+    downloads_started: u64,
     status: Status,
     project: Option<Project>,
     doc: Option<ScriptDoc>,
@@ -357,6 +360,7 @@ impl Model {
             script: String::new(),
             installed: BTreeSet::new(),
             fetching: BTreeMap::new(),
+            downloads_started: 0,
             status: Status::Idle,
             project: None,
             doc: None,
@@ -421,6 +425,14 @@ impl Model {
         self.recording.as_ref()
     }
 
+    /// The number of the download of `id` that is running, if one is.
+    fn running(&self, id: &str) -> Option<u64> {
+        match self.fetching.get(id) {
+            Some(Fetch::Running { generation, .. }) => Some(*generation),
+            _ => None,
+        }
+    }
+
     /// The model chosen to transcribe with, when it and the aligner are
     /// both installed: what a check needs. A choice saved by a version that
     /// knew a model this one does not falls back to the aligner's reading.
@@ -479,26 +491,32 @@ impl Model {
             }
             Msg::ModelsInstalled(ids) => {
                 self.installed = ids.into_iter().collect();
+                // A failure is stale once the files are there, fetched from a
+                // terminal or by a later try.
+                let installed = &self.installed;
+                self.fetching.retain(|id, f| matches!(f, Fetch::Running { .. }) || !installed.contains(id));
                 None
             }
-            Msg::DownloadProgress { id, fraction } => {
-                if matches!(self.fetching.get(&id), Some(Fetch::Running(_))) {
-                    self.fetching.insert(id, Fetch::Running(fraction));
+            Msg::DownloadProgress { id, generation, fraction } => {
+                if self.running(&id) == Some(generation) {
+                    self.fetching.insert(id, Fetch::Running { fraction, generation });
                 }
                 None
             }
-            Msg::Downloaded { id, result } => {
+            Msg::Downloaded { id, generation, result } => {
+                // Only the download still wanted: one the person stopped ends
+                // too, maybe with an error, and that is not news.
+                if self.running(&id) != Some(generation) {
+                    return None;
+                }
                 match result {
                     Ok(()) => {
                         self.fetching.remove(&id);
                         self.installed.insert(id);
                     }
-                    // Only while it was still wanted: a download the person
-                    // stopped ends in an error too, and that is not news.
-                    Err(message) if matches!(self.fetching.get(&id), Some(Fetch::Running(_))) => {
+                    Err(message) => {
                         self.fetching.insert(id, Fetch::Failed(message));
                     }
-                    Err(_) => {}
                 }
                 None
             }
@@ -576,18 +594,21 @@ impl Model {
             Msg::OpenSettings => Some(Effect::OpenSettings),
             Msg::DownloadModel(id) => {
                 let spec = transcriber(&id)?;
-                if self.installed.contains(&id) || matches!(self.fetching.get(&id), Some(Fetch::Running(_))) {
+                if self.installed.contains(&id) || self.running(&id).is_some() {
                     return None;
                 }
-                self.fetching.insert(id, Fetch::Running(0.0));
-                Some(Effect::Download(spec))
+                self.downloads_started += 1;
+                let generation = self.downloads_started;
+                self.fetching.insert(id, Fetch::Running { fraction: 0.0, generation });
+                Some(Effect::Download { spec, generation })
             }
             Msg::CancelDownload(id) => {
                 let spec = transcriber(&id)?;
                 // Forgotten now, not when the shell confirms: a stopped
                 // download is not a failure to report.
-                self.fetching.remove(&id)?;
-                Some(Effect::CancelDownload(spec))
+                let generation = self.running(&id)?;
+                self.fetching.remove(&id);
+                Some(Effect::CancelDownload { spec, generation })
             }
             Msg::RemoveModel(id) => {
                 let spec = transcriber(&id)?;
@@ -1043,11 +1064,11 @@ impl Model {
         let project = self.project.as_ref()?;
         let script = project.script.clone();
         let decisions = Box::new(Decisions { overrides, ..project.decisions.clone() });
-        // The model the project was checked with, whose transcript is cached,
-        // so a correction does not quietly change what was heard.
-        let spec = transcriber(&project.model)
-            .filter(|t| self.installed.contains(t.id) && self.installed.contains(WAV2VEC2_READING.id))
-            .or_else(|| self.ready_transcriber())?;
+        // The model the project was checked with, whatever is chosen now or
+        // installed: its reading is cached beside the project, so a correction
+        // needs no model at all, and another model would quietly change what
+        // was heard. Where the cache is gone too, the analysis says so.
+        let spec = transcriber(&project.model).unwrap_or(&WAV2VEC2_READING);
         self.focus_at = Some(at);
         self.status = Status::Working { phase: Phase::Aligning, fraction: 0.0 };
         Some(Effect::Analyse { recording, script, decisions: Some(decisions), transcriber: spec })

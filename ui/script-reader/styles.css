@@ -1171,6 +1171,16 @@ body.inactive .toolbar {
 
 /* ---- settings ---- */
 
+/* A window that cannot be minimised or zoomed: its lights are grey, as Aqua's were. */
+.light:disabled {
+  background: linear-gradient(to bottom, #d4d4d4, #a9a9a9);
+  border-color: #7d7d7d;
+}
+
+.light:disabled::before {
+  display: none;
+}
+
 .settings h2 {
   margin-bottom: 10px;
 }

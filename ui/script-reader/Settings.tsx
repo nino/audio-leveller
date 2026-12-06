@@ -24,7 +24,7 @@ export function SettingsWindow() {
 
   return (
     <div className="window">
-      <TitleBar title="Settings" />
+      <TitleBar title="Settings" fixed />
       <div className="content settings">
         <h2>Transcribe with</h2>
         <div className="panel glass model-list" role="radiogroup" aria-label="Transcription model">

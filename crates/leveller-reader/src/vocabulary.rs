@@ -163,7 +163,7 @@ fn best_at<'a>(emissions: &Emissions, heard: &[Heard], spelled: &[(&'a str, Vec<
             if distance(&joined, word) > SPELLING_GATE {
                 continue;
             }
-            let Some(margin) = ctc::margin(&span, from - lo, last.end - lo, std::slice::from_ref(letters)) else {
+            let Some(margin) = ctc::margin(&span, from - lo, (last.end - lo).min(span.frames), std::slice::from_ref(letters)) else {
                 continue;
             };
             // Fewer pieces win a tie: the join has to earn its extra words.

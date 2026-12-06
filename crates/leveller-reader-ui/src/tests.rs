@@ -634,15 +634,15 @@ fn a_model_is_downloaded_chosen_and_kept_while_chosen() {
     assert_eq!(row(&m).state, "missing");
     assert_eq!(m.update(Msg::ChooseTranscriber(id.clone())), None, "not until it is there");
 
-    assert_eq!(m.update(Msg::DownloadModel(id.clone())), Some(Effect::Download(&PARAKEET_V3)));
+    assert_eq!(m.update(Msg::DownloadModel(id.clone())), Some(Effect::Download { spec: &PARAKEET_V3, generation: 1 }));
     assert_eq!(m.update(Msg::DownloadModel(id.clone())), None, "once at a time");
-    m.update(Msg::DownloadProgress { id: id.clone(), fraction: 0.5 });
+    m.update(Msg::DownloadProgress { id: id.clone(), generation: 1, fraction: 0.5 });
     assert_eq!((row(&m).state, row(&m).fraction), ("downloading", 0.5));
-    m.update(Msg::Downloaded { id: id.clone(), result: Err("offline".into()) });
+    m.update(Msg::Downloaded { id: id.clone(), generation: 1, result: Err("offline".into()) });
     assert_eq!((row(&m).state, row(&m).error), ("failed", Some("offline".to_string())));
 
     m.update(Msg::DownloadModel(id.clone()));
-    m.update(Msg::Downloaded { id: id.clone(), result: Ok(()) });
+    m.update(Msg::Downloaded { id: id.clone(), generation: 2, result: Ok(()) });
     assert_eq!(row(&m).state, "installed");
 
     let Some(Effect::SaveSettings(settings)) = m.update(Msg::ChooseTranscriber(id.clone())) else {
@@ -663,9 +663,21 @@ fn a_stopped_download_is_forgotten_not_failed() {
     use leveller_model::transcriber::FLUID_SPEECH_PRO;
     let mut m = ready();
     let id = FLUID_SPEECH_PRO.id.to_string();
+    let row = |m: &Model| m.view().models.into_iter().find(|r| r.id == FLUID_SPEECH_PRO.id).unwrap();
     m.update(Msg::DownloadModel(id.clone()));
-    assert_eq!(m.update(Msg::CancelDownload(id.clone())), Some(Effect::CancelDownload(&FLUID_SPEECH_PRO)));
-    m.update(Msg::Downloaded { id: id.clone(), result: Err("stopped".into()) });
-    let row = m.view().models.into_iter().find(|r| r.id == FLUID_SPEECH_PRO.id).unwrap();
-    assert_eq!(row.state, "missing");
+    assert_eq!(
+        m.update(Msg::CancelDownload(id.clone())),
+        Some(Effect::CancelDownload { spec: &FLUID_SPEECH_PRO, generation: 1 })
+    );
+    m.update(Msg::Downloaded { id: id.clone(), generation: 1, result: Err("checksum".into()) });
+    assert_eq!(row(&m).state, "missing");
+
+    // Started again before the stopped one has finished: what the stopped one
+    // says late is not about this one.
+    m.update(Msg::DownloadModel(id.clone()));
+    m.update(Msg::DownloadProgress { id: id.clone(), generation: 1, fraction: 0.9 });
+    m.update(Msg::Downloaded { id: id.clone(), generation: 1, result: Err("checksum".into()) });
+    assert_eq!((row(&m).state, row(&m).fraction), ("downloading", 0.0));
+    m.update(Msg::DownloadProgress { id: id.clone(), generation: 2, fraction: 0.3 });
+    assert_eq!(row(&m).fraction, 0.3);
 }

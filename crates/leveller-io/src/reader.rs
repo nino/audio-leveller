@@ -38,10 +38,10 @@ pub enum ReaderError {
     Write { path: PathBuf, source: std::io::Error },
     #[error("{path} is not audio this can read: {source}")]
     Decode { path: PathBuf, source: leveller_wav::WavError },
-    #[error("the speech model is not installed. Run `cargo xtask fetch-model {}` to download it ({} MB).", WAV2VEC2.id, WAV2VEC2.megabytes)]
+    #[error("the speech model is not downloaded: get it in the Script Reader's Settings, or with `cargo xtask fetch-model {}`.", WAV2VEC2.id)]
     NoModel,
-    #[error("{0} is not downloaded. Download it in Settings, or choose another model there.")]
-    NoTranscriber(&'static str),
+    #[error("{name} is not downloaded: get it in the Script Reader's Settings, or with `cargo xtask fetch-model {id}`.")]
+    NoTranscriber { name: &'static str, id: &'static str },
     #[error("the speech model failed: {0}")]
     Model(String),
     #[error("the project file is damaged: {0}")]
@@ -319,26 +319,14 @@ fn transcribed(
     spec: &TranscriberSpec,
     progress: &(dyn Fn(Phase, f64) + Sync),
 ) -> Result<Vec<Written>, ReaderError> {
-    #[derive(Serialize, Deserialize)]
-    struct Cache {
-        fingerprint: u64,
-        words: Vec<(String, f64, f64)>,
-    }
     let fingerprint = fingerprint(input);
-    let path = project_dir(recording).join(format!("{}.words.json", spec.id));
-    let written = |words: Vec<(String, f64, f64)>| {
-        words
-            .into_iter()
-            .map(|(text, start, end)| Written { text, start, end })
-            .collect()
-    };
-    if let Some(cache) = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<Cache>(&text).ok())
-        .filter(|c| c.fingerprint == fingerprint)
-    {
-        return Ok(written(cache.words));
+    if let Some(words) = cached_words(recording, fingerprint, spec) {
+        return Ok(words);
     }
+    if !transcriber::installed(spec) {
+        return Err(ReaderError::NoTranscriber { name: spec.name, id: spec.id });
+    }
+    let path = words_file(recording, spec);
     progress(Phase::LoadingModel, 0.0);
     let model = Tdt::load(spec).map_err(|e| ReaderError::Model(e.to_string()))?;
     progress(Phase::Transcribing, 0.0);
@@ -349,7 +337,7 @@ fn transcribed(
         .map(|w| (w.text, w.start, w.end))
         .collect();
     // A cache that cannot be written only costs time next run.
-    if let Ok(text) = serde_json::to_string(&Cache {
+    if let Ok(text) = serde_json::to_string(&WordsCache {
         fingerprint,
         words: words.clone(),
     }) && std::fs::create_dir_all(project_dir(recording)).is_ok()
@@ -360,6 +348,28 @@ fn transcribed(
         }
     }
     Ok(written(words))
+}
+
+/// A transducer's words for one recording, as cached beside its project.
+#[derive(Serialize, Deserialize)]
+struct WordsCache {
+    fingerprint: u64,
+    words: Vec<(String, f64, f64)>,
+}
+
+fn words_file(recording: &Path, spec: &TranscriberSpec) -> PathBuf {
+    project_dir(recording).join(format!("{}.words.json", spec.id))
+}
+
+fn written(words: Vec<(String, f64, f64)>) -> Vec<Written> {
+    words.into_iter().map(|(text, start, end)| Written { text, start, end }).collect()
+}
+
+/// The cached words, when the cache is for this recording.
+fn cached_words(recording: &Path, fingerprint: u64, spec: &TranscriberSpec) -> Option<Vec<Written>> {
+    let text = std::fs::read_to_string(words_file(recording, spec)).ok()?;
+    let cache: WordsCache = serde_json::from_str(&text).ok()?;
+    (cache.fingerprint == fingerprint).then(|| written(cache.words))
 }
 
 /// Analyse a recording against a script, keeping the person's decisions.
@@ -380,10 +390,13 @@ pub fn analyse_recording(
     if script.trim().is_empty() {
         return Err(ReaderError::NoScript);
     }
-    // Asked before the aligner runs, so a missing download is said at once
-    // rather than after minutes of listening.
-    if !transcriber::installed(transcriber) {
-        return Err(ReaderError::NoTranscriber(transcriber.name));
+    // Asked before anything is read, so a missing download is said at once
+    // rather than after minutes of listening. Not when its transcript is
+    // cached, which is all a correction to the retakes needs; whether the
+    // cache is this recording's is known once the recording is read, and
+    // [`transcribed`] asks again then.
+    if transcriber.kind == Kind::Tdt && !transcriber::installed(transcriber) && !words_file(recording, transcriber).is_file() {
+        return Err(ReaderError::NoTranscriber { name: transcriber.name, id: transcriber.id });
     }
     progress(Phase::Reading, 0.0);
     let audio = read_recording(recording)?;
@@ -604,6 +617,34 @@ mod tests {
         };
         std::fs::write(&wav, leveller_wav::encode(&audio).unwrap()).unwrap();
         let err = analyse_recording(&wav, "Hello there.", None, &WAV2VEC2_READING, &|_, _| {}).unwrap_err();
-        assert!(matches!(err, ReaderError::NoTranscriber(_)), "{err}");
+        assert!(matches!(err, ReaderError::NoModel), "{err}");
+    }
+
+    #[test]
+    fn a_missing_transcriber_is_said_at_once_unless_its_words_are_cached() {
+        use leveller_model::transcriber::PARAKEET_V3;
+        if transcriber::installed(&PARAKEET_V3) {
+            eprintln!("skipping: the model is installed");
+            return;
+        }
+        let dir = scratch("notranscriber");
+        let wav = dir.join("take.wav");
+        let audio = Audio {
+            signal: leveller_dsp::Signal::mono(16_000, vec![0.0; 16_000]),
+            bit_depth: 16,
+            format: leveller_wav::SampleFormat::Int,
+        };
+        std::fs::write(&wav, leveller_wav::encode(&audio).unwrap()).unwrap();
+        let err = analyse_recording(&wav, "Hello there.", None, &PARAKEET_V3, &|_, _| {}).unwrap_err();
+        assert!(matches!(err, ReaderError::NoTranscriber { .. }), "{err}");
+
+        // With this recording's words cached, the transducer is not needed;
+        // what is missing now, if anything, is the aligner.
+        let input = model_input(&read_recording(&wav).unwrap());
+        let cache = WordsCache { fingerprint: fingerprint(&input), words: vec![("Hello".into(), 0.1, 0.4)] };
+        std::fs::create_dir_all(project_dir(&wav)).unwrap();
+        std::fs::write(words_file(&wav, &PARAKEET_V3), serde_json::to_string(&cache).unwrap()).unwrap();
+        let result = analyse_recording(&wav, "Hello there.", None, &PARAKEET_V3, &|_, _| {});
+        assert!(!matches!(result, Err(ReaderError::NoTranscriber { .. })));
     }
 }

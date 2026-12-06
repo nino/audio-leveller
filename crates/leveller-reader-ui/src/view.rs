@@ -385,9 +385,9 @@ fn models(model: &Model) -> Vec<ModelView> {
         .iter()
         .map(|t| {
             let (state, fraction, error) = match model.fetching.get(t.id) {
-                Some(Fetch::Running(f)) => ("downloading", *f, None),
+                Some(Fetch::Running { fraction, .. }) => ("downloading", *fraction, None),
+                _ if model.installed.contains(t.id) => ("installed", 1.0, None),
                 Some(Fetch::Failed(message)) => ("failed", 0.0, Some(message.clone())),
-                None if model.installed.contains(t.id) => ("installed", 1.0, None),
                 None => ("missing", 0.0, None),
             };
             ModelView {

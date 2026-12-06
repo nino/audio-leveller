@@ -79,14 +79,15 @@ export function App() {
   );
 }
 
-export function TitleBar({ title }: { title: string }) {
+/** `fixed`: a window that cannot be minimised or zoomed, whose lights say so. */
+export function TitleBar({ title, fixed = false }: { title: string; fixed?: boolean }) {
   const window = getCurrentWindow();
   return (
     <div className="titlebar" data-tauri-drag-region>
       <div className="lights">
         <button className="light red" aria-label="Close" onClick={() => void window.close()} />
-        <button className="light yellow" aria-label="Minimise" onClick={() => void window.minimize()} />
-        <button className="light green" aria-label="Zoom" onClick={() => void window.toggleMaximize()} />
+        <button className="light yellow" aria-label="Minimise" disabled={fixed} onClick={() => void window.minimize()} />
+        <button className="light green" aria-label="Zoom" disabled={fixed} onClick={() => void window.toggleMaximize()} />
       </div>
       <span className="title" data-tauri-drag-region>
         {title}

@@ -74,13 +74,24 @@ pub fn heard(emissions: &Emissions, words: &[Written]) -> Vec<Heard> {
             }
             continue;
         }
-        let span = to.saturating_sub(from) as f64;
+        // Shared out from after the word before, and only within the
+        // recording: a transducer can put a word at its very last step.
+        let from = from.max(floor);
+        if from >= emissions.frames {
+            continue;
+        }
+        let span = to.min(emissions.frames).saturating_sub(from) as f64;
         let mut done = 0;
         for token in spoken {
             let n = token.chars().count();
-            let start = from + (span * done as f64 / letters as f64).round() as usize;
+            // Never before the token before it, which a span shorter than
+            // the tokens would otherwise put them on top of.
+            let start = (from + (span * done as f64 / letters as f64).round() as usize).max(out.last().map_or(0, |h| h.end));
             done += n;
-            let end = (from + (span * done as f64 / letters as f64).round() as usize).max(start + 1).min(emissions.frames.max(start + 1));
+            let end = (from + (span * done as f64 / letters as f64).round() as usize).max(start + 1).min(emissions.frames);
+            if start >= end {
+                break;
+            }
             out.push(Heard {
                 text: token,
                 start,
@@ -116,6 +127,23 @@ mod tests {
         assert_eq!(h[2].start, 50);
         assert_eq!(h[4].end, 100);
         assert!(h.windows(2).all(|p| p[0].end <= p[1].start), "{h:?}");
+    }
+
+    #[test]
+    fn words_with_no_room_left_are_not_stacked() {
+        // Silence, so nothing is placed by its letters; "1984." has less time
+        // than its three spoken words and starts before "so" ends.
+        let e = emissions_for(&".".repeat(100), 1);
+        let h = heard(&e, &[written("so", 0.2, 0.8), written("1984.", 0.6, 0.66)]);
+        assert!(h.windows(2).all(|p| p[0].end <= p[1].start), "{h:?}");
+        assert!(h.iter().all(|w| w.start < w.end));
+    }
+
+    #[test]
+    fn a_word_at_the_very_end_stays_inside_the_recording() {
+        let e = emissions_for(&".".repeat(50), 1);
+        let h = heard(&e, &[written("so", 0.9, 1.0), written("Keerthi", 1.0, 1.08)]);
+        assert!(h.iter().all(|w| w.start < w.end && w.end <= e.frames), "{h:?}");
     }
 
     #[test]
