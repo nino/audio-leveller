@@ -638,7 +638,12 @@ function Script(props: {
 
     const issueId = inserted ? span?.dataset.issue : (word.issue ?? null);
     const issue = editor.issues.find((x) => x.id === issueId) ?? editor.hiddenIssues.find((x) => x.id === issueId);
+    // A divergence offers its own re-record of these words, so the word's
+    // own would be the same item twice. Asked of the action, not its label,
+    // so renaming the button cannot bring the double back.
+    let rerecords = false;
     if (issue?.kind === "divergence") {
+      rerecords = actionsFor(issue).some((a) => a.input.kind === "resolve" && a.input.resolution === "keepScript");
       const items: MenuEntries = actionsFor(issue).map((a) => ({ label: a.label, checked: a.pressed, run: () => send(a.input) }));
       if (issue.alike > 1 && issue.resolution === "open")
         items.splice(items.findIndex((x) => x?.label === "Recording is correct") + 1, 0, {
@@ -658,8 +663,7 @@ function Script(props: {
       group([
         { label: "Play from here", run: () => send({ kind: "playFrom", seconds: a }) },
         { label: `Cut ${quote(word.raw)}`, disabled: word.state === "cut", run: () => send({ kind: "cut", from: a, to: b }) },
-        // A divergence offers its own re-record, which is this one.
-        ...(out.some((x) => x?.label === "Re-record")
+        ...(rerecords
           ? []
           : [{ label: `Re-record ${quote(word.raw)}`, run: () => send({ kind: "pickup", from: i, to: i + 1 }) }]),
         { label: `Add a pause before ${quote(word.raw)}`, run: () => send({ kind: "addPause", at: a }) },

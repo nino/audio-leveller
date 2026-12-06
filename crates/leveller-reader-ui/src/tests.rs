@@ -580,6 +580,8 @@ fn one_decision_settles_every_like_mishearing_but_not_one_already_decided() {
         id: ids[2].clone(),
         resolution: Resolution::KeepScript,
     });
+    let edits = m.view().editor.unwrap().edits;
+    assert!(edits.iter().any(|x| x.kind == "pickup" && x.label.starts_with("Re-record “Mahuika")), "{edits:?}");
     assert!(
         m.update(Msg::ResolveAlike {
             id: ids[0].clone(),
