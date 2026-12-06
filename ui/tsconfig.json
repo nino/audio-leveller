@@ -24,6 +24,7 @@
     "noFallthroughCasesInSwitch": true
   },
   "include": [
-    "audio-leveller"
+    "audio-leveller",
+    "script-reader"
   ]
 }

@@ -10,7 +10,9 @@ repository.workspace = true
 
 [dependencies]
 leveller-dsp.workspace = true
+leveller-model.workspace = true
 leveller-pipeline.workspace = true
+leveller-reader.workspace = true
 leveller-stages.workspace = true
 leveller-wav.workspace = true
 serde.workspace = true

@@ -1,0 +1,301 @@
+/**
+ * The bridge to the Rust shell, and the shapes that cross it.
+ *
+ * The shell owns the state (`leveller-reader-ui`'s `Model`). It sends a `View`
+ * after every change, as the result of `send` or as a `view` event when the
+ * analysis makes progress or playback stops, and the window draws from that
+ * alone. These types mirror `crates/leveller-reader-ui/src/view.rs`.
+ */
+
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+
+export type Class = "misreading" | "minor" | "disfluency" | "falseStart" | "aside" | "skip" | "uncertain";
+export type Resolution = "open" | "acceptRead" | "keepScript" | "ignore" | "cut" | "misheard";
+export type GroupStatus = "open" | "applied" | "rejected";
+
+export type StatusView =
+  | { kind: "idle" }
+  | { kind: "working"; label: string; fraction: number }
+  | { kind: "failed"; message: string };
+
+export type ExportView =
+  | { kind: "idle" }
+  | { kind: "working" }
+  | { kind: "done"; edited: string; processed: string | null }
+  | { kind: "failed"; message: string };
+
+export type Hear = "edit" | "original";
+
+/** A piece of the edit: `start..end` of the recording plays from `at`. */
+export interface Placed {
+  start: number;
+  end: number;
+  at: number;
+  /**
+   * Room tone for a pause added at this moment of the recording; then
+   * `start..end` is where the tone comes from, not where it plays.
+   */
+  fill?: number | null;
+}
+
+export interface PauseView {
+  kind: "long" | "shortened" | "added";
+  /** How long it is in the edit now. */
+  seconds: number;
+  /** How long it was as recorded. */
+  was: number;
+  /** The silence, in seconds of the recording. */
+  start: number;
+  end: number;
+  edit: string | null;
+}
+
+export interface PauseSettings {
+  longerThan: number;
+  shortenTo: number;
+  add: number;
+}
+
+export interface MarkView {
+  /** What the edit took out just before a word. */
+  kind: "cut" | "added" | "retake" | "join";
+  seconds: number;
+  /** The id of the edit in the list that made it. */
+  edit: string | null;
+}
+
+export interface WordView {
+  raw: string;
+  before: string;
+  state: "read" | "unread" | "cut" | "issue" | "resolved" | "retake";
+  class: Class | null;
+  heard: string | null;
+  inserted: string | null;
+  insertedCut: boolean;
+  issue: string | null;
+  group: number | null;
+  /** The reading the edit keeps, in seconds of the recording. */
+  span: [number, number] | null;
+  pickup: boolean;
+  mark: MarkView | null;
+  /** The pauses just before this word. */
+  pauses: PauseView[];
+  wildcard: boolean;
+}
+
+export interface IssueView {
+  id: string;
+  kind: "divergence" | "retake";
+  class: Class | null;
+  label: string;
+  start: number;
+  end: number;
+  from: number;
+  to: number;
+  expected: string;
+  heard: string;
+  confidence: number;
+  resolution: Resolution;
+  status: GroupStatus | null;
+  why: string;
+  canCut: boolean;
+  /** Added words the person can say were a retake after all. */
+  canRetake: boolean;
+  /** Open divergences just like this one, itself included. */
+  alike: number;
+  group: number | null;
+}
+
+export interface FilterView {
+  class: Class;
+  label: string;
+  shown: boolean;
+  count: number;
+}
+
+export interface PunchItem {
+  id: string;
+  from: number;
+  to: number;
+  text: string;
+  start: number;
+  end: number;
+  class: Class;
+}
+
+export interface TakeLane {
+  member: number;
+  number: number;
+  /** Per word of the folder, the stretch of the recording this take spent on it. */
+  reads: ([number, number] | null)[];
+  /** Script indices of words this take misread or skipped. */
+  misread: number[];
+  truncated: boolean;
+  levelOffsetDb: number;
+}
+
+export interface TakeFolder {
+  group: number;
+  id: string;
+  status: GroupStatus;
+  label: string;
+  /** Script words `from..to`. */
+  from: number;
+  to: number;
+  /** Where the group starts in the edit. */
+  at: number;
+  /** Per word, the stretch of the edit it fills. */
+  columns: ([number, number] | null)[];
+  lanes: TakeLane[];
+  owner: (number | null)[];
+  suggested: (number | null)[];
+  /** Script indices of the first word after each change of take. */
+  joins: number[];
+  doubtful: boolean;
+}
+
+export interface EditView {
+  id: string;
+  kind: "cut" | "script" | "pickup" | "takes" | "retake" | "pause" | "heard";
+  label: string;
+  /** In seconds of the recording. */
+  at: number;
+}
+
+export interface EditorView {
+  duration: number;
+  editDuration: number;
+  hear: Hear;
+  map: Placed[];
+  /** Stretches of the recording the edit leaves out. */
+  removed: [number, number][];
+  /** Of those, the ones cut by hand. */
+  cuts: [number, number][];
+  /** How many peaks the shell holds; fetch them again when it changes. */
+  envelope: number;
+  model: string;
+  wordCount: number;
+  words: WordView[];
+  after: string;
+  issues: IssueView[];
+  /** Divergences in classes filtered out of the list, for the menu. */
+  hiddenIssues: IssueView[];
+  selected: string | null;
+  filters: FilterView[];
+  open: number;
+  resolved: number;
+  takes: TakeFolder[];
+  edits: EditView[];
+  canUndo: boolean;
+  canRedo: boolean;
+  punchList: PunchItem[];
+  scriptEdits: number;
+  removedSec: number;
+  unreadWords: number;
+  clarity: number;
+  pauseSettings: PauseSettings;
+  /** Long pauses not yet tightened. */
+  longPauses: number;
+}
+
+export interface Chapter {
+  recording: string;
+  name: string;
+  folder: string;
+  /** Seconds since 1970. */
+  opened: number;
+  exists: boolean;
+  checked: boolean;
+  duration: number;
+  left: number;
+  total: number;
+  edits: number;
+}
+
+export interface View {
+  /** Counts the messages the model has applied; a higher one is newer. */
+  revision: number;
+  screen: "chapters" | "setup" | "editor";
+  recording: string | null;
+  recordingName: string | null;
+  script: string;
+  modelInstalled: boolean;
+  hasProject: boolean;
+  status: StatusView;
+  notice: string | null;
+  export: ExportView;
+  playing: boolean;
+  windowActive: boolean;
+  dragOver: boolean;
+  chapters: Chapter[];
+  editor: EditorView | null;
+}
+
+/**
+ * What a click or a key can ask for. Mirrors `Input` in `view.rs`. Times are
+ * on the timeline shown; word indices are script indices, and `take`'s `to`
+ * is the last word taken, not one past it.
+ */
+export type Input =
+  | { kind: "showChapters" }
+  | { kind: "openChapter"; path: string }
+  | { kind: "forgetChapter"; path: string }
+  | { kind: "newChapter" }
+  | { kind: "setScript"; text: string }
+  | { kind: "analyse" }
+  | { kind: "editScript" }
+  | { kind: "backToEditor" }
+  | { kind: "selectIssue"; id: string | null }
+  | { kind: "step"; delta: number; openOnly: boolean }
+  | { kind: "resolve"; id: string; resolution: Resolution }
+  | { kind: "resolveAlike"; id: string; resolution: Resolution }
+  | { kind: "markRetake"; id: string }
+  | { kind: "notRetake"; group: number }
+  | { kind: "toggleFilter"; class: Class }
+  | { kind: "take"; group: number; member: number; from: number; to: number }
+  | { kind: "takeAll"; group: number; member: number }
+  | { kind: "nudge"; group: number; at: number; direction: number }
+  | { kind: "resetGroup"; group: number }
+  | { kind: "setGroupStatus"; group: number; status: GroupStatus }
+  | { kind: "hear"; hear: Hear }
+  | { kind: "cut"; from: number; to: number }
+  | { kind: "restore"; from: number; to: number }
+  | { kind: "pickup"; from: number; to: number }
+  | { kind: "shortenPause"; start: number; end: number; keep: number | null }
+  | { kind: "shortenAllPauses" }
+  | { kind: "addPause"; at: number }
+  | { kind: "setPauseSettings"; settings: PauseSettings }
+  | { kind: "removeEdit"; id: string }
+  | { kind: "undo" }
+  | { kind: "redo" }
+  | { kind: "playIssue"; id: string }
+  | { kind: "playFrom"; seconds: number }
+  | { kind: "playRange"; from: number; to: number }
+  | { kind: "stop" }
+  | { kind: "export"; level: boolean }
+  | { kind: "dismissNotice" };
+
+export interface Notes {
+  revisedScript: string | null;
+  punchList: PunchItem[];
+}
+
+export const shell = {
+  view: (): Promise<View> => invoke("view"),
+  send: (input: Input): Promise<View> => invoke("send", { input }),
+  /** The open panel, for the recording or for a script file. */
+  chooseFile: (script: boolean): Promise<View> => invoke("choose_file", { script }),
+  notes: (): Promise<Notes> => invoke("notes"),
+  /** The recording's peaks, a byte each, scaled so the loudest is 255. */
+  envelope: async (): Promise<Uint8Array> => new Uint8Array(await invoke<ArrayBuffer>("envelope_bytes")),
+  reveal: (path: string): Promise<void> => invoke("reveal", { path }),
+  onView: (callback: (view: View) => void): Promise<UnlistenFn> =>
+    listen<View>("view", (event) => callback(event.payload)),
+  /**
+   * Where playback is: seconds of the recording, and seconds into a pause
+   * added there; null when stopped.
+   */
+  onPlayhead: (callback: (playhead: [number, number] | null) => void): Promise<UnlistenFn> =>
+    listen<[number, number] | null>("playhead", (event) => callback(event.payload)),
+};

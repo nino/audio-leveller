@@ -1,0 +1,1157 @@
+//! What the Script Reader app *is*, with no window in sight.
+//!
+//! The same shape as `leveller-ui`: state, the messages that change it, and
+//! the effects that fall out, which the shell runs (an analysis on a worker
+//! thread, a save, something to play). The frontend draws the [`View`] and
+//! sends [`Input`]s back; everything that decides what an input means — which
+//! suggestion comes next, whether a pass read the words being taken from it,
+//! where in the recording a stretch of the edit came from — is here, where it
+//! is tested.
+//!
+//! The editor works on the edit, not on the recording. Retakes are comped
+//! from the start, so what plays and what the timeline draws is the chapter
+//! as it would be exported; the recording as it was is one switch away
+//! ([`Hear::Original`]). Times that cross the boundary are in the axis the
+//! person is looking at, and the model maps them back to the recording.
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+use leveller_io::reader::{PauseSettings, Phase, Project, Recent, Settings};
+use leveller_reader::analysis::{Class, Kind, Overrides};
+use leveller_reader::edit::{self, Decisions, EditMap, GroupStatus, Pause, Piece, Resolution};
+use leveller_reader::script::ScriptDoc;
+use serde::Serialize;
+
+mod view;
+pub use view::{Input, View};
+
+/// The open divergences like `id`, itself among them: the same kind, and the
+/// same words in the script and heard once case and punctuation are set
+/// aside. Only open ones, so a decision made by hand is never overwritten,
+/// and only live ones (not in a take the comp drops), so the count shown is
+/// the count the person can see.
+pub(crate) fn alike(p: &Project, doc: &ScriptDoc, id: &str) -> Vec<String> {
+    let a = &p.analysis;
+    let Some(x) = a.divergences.iter().find(|x| x.id == id) else {
+        return Vec::new();
+    };
+    let want = alike_key(doc, x);
+    let owners = p.decisions.owners(a, doc.words.len());
+    a.divergences
+        .iter()
+        .filter(|y| {
+            y.id == x.id
+                || (p.decisions.resolution(&y.id) == Resolution::Open
+                    && p.decisions.live(a, y, &owners)
+                    && alike_key(doc, y) == want)
+        })
+        .map(|y| y.id.clone())
+        .collect()
+}
+
+/// What makes two divergences alike: the kind, and the words in the script
+/// and heard, plain.
+pub(crate) fn alike_key(doc: &ScriptDoc, x: &leveller_reader::analysis::Divergence) -> (Kind, String, String) {
+    (x.kind, plain(&doc.excerpt(x.from, x.to)), plain(&x.heard))
+}
+
+fn plain(text: &str) -> String {
+    text.split_whitespace()
+        .map(|w| {
+            w.chars()
+                .filter(|c| c.is_alphanumeric() || *c == '\'')
+                .flat_map(char::to_lowercase)
+                .collect::<String>()
+        })
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Screen {
+    /// The chapters opened before, and a way to start a new one.
+    Chapters,
+    /// Paste a script, choose a recording.
+    Setup,
+    /// The script, the edit, and what the analysis suggests.
+    Editor,
+}
+
+/// Which timeline the editor shows and plays.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Hear {
+    /// The chapter as it would be exported.
+    #[default]
+    Edit,
+    /// The recording as it was, with what the edit removes marked on it.
+    Original,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Status {
+    Idle,
+    Working { phase: Phase, fraction: f64 },
+    Failed(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ExportStatus {
+    Idle,
+    Working,
+    Done { edited: PathBuf, processed: Option<PathBuf> },
+    Failed(String),
+}
+
+/// What to play.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Playback {
+    /// A stretch of the recording as it is.
+    Range { start: f64, end: f64 },
+    /// Pieces of the recording, cut and joined as the edit would.
+    Pieces(Vec<Piece>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Effect {
+    /// `decisions`, when given, are the ones to keep: the model's own, which
+    /// may be newer than the saved project's, with any new corrections to
+    /// the retakes in them. None keeps the saved project's.
+    Analyse { recording: PathBuf, script: String, decisions: Option<Box<Decisions>> },
+    /// Write the project (the person's decisions changed).
+    Save(Box<Project>),
+    Play(Playback),
+    Stop,
+    Export { project: Box<Project>, level: bool },
+    /// Open a recording, or the `.reader` folder of one.
+    Open(PathBuf),
+    /// Read the list of chapters and what each one's project says.
+    ListChapters,
+    /// Take a chapter off the list (the files stay where they are).
+    Forget(PathBuf),
+    /// Write the person's settings.
+    SaveSettings(Settings),
+}
+
+/// A chapter on the chapters screen, summarised from its project.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Chapter {
+    pub recording: String,
+    pub name: String,
+    pub folder: String,
+    /// Seconds since 1970.
+    pub opened: u64,
+    /// The recording is still where it was.
+    pub exists: bool,
+    /// It has been checked against its script.
+    pub checked: bool,
+    pub duration: f64,
+    /// Suggestions not yet looked at, of `total`.
+    pub left: usize,
+    pub total: usize,
+    pub edits: usize,
+}
+
+impl Chapter {
+    pub fn new(recent: &Recent, project: Option<&Project>, exists: bool) -> Self {
+        let path = &recent.recording;
+        let name = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let folder = path
+            .parent()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let project = project.filter(|p| p.is_current());
+        let (left, total, edits) = project.map_or((0, 0, 0), |p| {
+            let doc = p.script_doc();
+            let order = suggestion_order(p, doc.words.len(), &default_hidden());
+            let left = order.iter().filter(|o| o.2).count();
+            (left, order.len(), view::edits(p, &doc).len())
+        });
+        Self {
+            recording: path.to_string_lossy().into_owned(),
+            name,
+            folder,
+            opened: recent.opened,
+            exists,
+            checked: project.is_some(),
+            duration: project.map_or(0.0, |p| p.analysis.duration),
+            left,
+            total,
+            edits,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Msg {
+    // From the shell.
+    /// A recording was chosen or dropped, with the project already saved for
+    /// it, if there is one.
+    Opened { recording: PathBuf, project: Option<Box<Project>> },
+    /// The recording's level envelope, once it has been read: the peak of
+    /// every [`ENVELOPE_SEC`] of audio, for drawing waveforms.
+    Envelope(Vec<f32>),
+    Chapters(Vec<Chapter>),
+    ModelInstalled(bool),
+    Progress { phase: Phase, fraction: f64 },
+    Analysed(Result<Box<Project>, String>),
+    Exported(Result<(PathBuf, Option<PathBuf>), String>),
+    /// A save failed. Said out loud, because what failed to save is the
+    /// person's decisions.
+    SaveFailed(String),
+    /// Something the shell could not do that the person should hear about,
+    /// such as a file it could not read; shown as it is.
+    Notice(String),
+    Playing(bool),
+    WindowActive(bool),
+    DragOver(bool),
+    /// The settings, as saved.
+    Settings(Settings),
+
+    // From the person.
+    ShowChapters,
+    OpenChapter(PathBuf),
+    ForgetChapter(PathBuf),
+    NewChapter,
+    SetScript(String),
+    Analyse,
+    EditScript,
+    BackToEditor,
+    SelectIssue(Option<String>),
+    /// Next or previous suggestion; `open_only` skips what is decided.
+    Step { delta: i32, open_only: bool },
+    Resolve { id: String, resolution: Resolution },
+    /// The same resolution for every open divergence like `id`: the same
+    /// kind, the same words in the script and the same words heard. A name
+    /// the aligner mishears once it mishears all chapter long.
+    ResolveAlike { id: String, resolution: Resolution },
+    /// Added words were a retake: go back where they start reading the
+    /// script again.
+    MarkRetake(String),
+    /// A retake group was read once: the later passes are added words.
+    NotRetake(usize),
+    ToggleFilter(Class),
+    Take { group: usize, member: usize, from: usize, to: usize },
+    TakeAll { group: usize, member: usize },
+    Nudge { group: usize, at: usize, direction: i32 },
+    ResetGroup(usize),
+    SetGroupStatus { group: usize, status: GroupStatus },
+    Hear(Hear),
+    /// Cut `from..to` of the timeline shown.
+    Cut { from: f64, to: f64 },
+    /// Put back the hand cuts in `from..to` of the recording.
+    Restore { from: f64, to: f64 },
+    /// Script words `from..to` to record again.
+    Pickup { from: usize, to: usize },
+    /// Tighten the silence `start..end` of the recording to `keep` seconds,
+    /// or to the length set. A `keep` as long as the silence puts it back.
+    ShortenPause { start: f64, end: f64, keep: Option<f64> },
+    /// Tighten every long pause the edit plays whole.
+    ShortenAllPauses,
+    /// Add a pause of the length set at `at` on the timeline shown.
+    AddPause { at: f64 },
+    SetPauseSettings(PauseSettings),
+    /// Take back one of the edits the list shows, by its id.
+    RemoveEdit(String),
+    Undo,
+    Redo,
+    PlayIssue(String),
+    /// Play the timeline shown from `seconds` on.
+    PlayFrom(f64),
+    /// Play `from..to` of the timeline shown.
+    PlayRange { from: f64, to: f64 },
+    Stop,
+    Export { level: bool },
+    DismissNotice,
+}
+
+/// Resolution of the level envelope the shell sends.
+pub const ENVELOPE_SEC: f64 = 0.01;
+/// Context either side of a suggestion when it is played.
+const PRE_ROLL: f64 = 1.5;
+/// How many steps of undo are kept: a session's worth.
+const UNDO_LIMIT: usize = 200;
+
+/// Minor differences are the noise of any reading; the default view is the
+/// work list.
+fn default_hidden() -> BTreeSet<Class> {
+    [Class::Minor].into_iter().collect()
+}
+
+pub struct Model {
+    revision: u64,
+    screen: Screen,
+    chapters: Vec<Chapter>,
+    recording: Option<PathBuf>,
+    script: String,
+    model_installed: bool,
+    status: Status,
+    project: Option<Project>,
+    doc: Option<ScriptDoc>,
+    /// The edit as it stands, kept beside the decisions it comes from.
+    pieces: Vec<Piece>,
+    map: EditMap,
+    /// The pauses the text offers to tighten, and the ones tightened.
+    pauses: Vec<Pause>,
+    envelope: Vec<f32>,
+    settings: Settings,
+    hear: Hear,
+    selected: Option<String>,
+    /// Where a correction was made, to select what it became.
+    focus_at: Option<f64>,
+    hidden: BTreeSet<Class>,
+    undo: Vec<Decisions>,
+    redo: Vec<Decisions>,
+    notice: Option<String>,
+    export: ExportStatus,
+    playing: bool,
+    window_active: bool,
+    drag_over: bool,
+}
+
+impl Default for Model {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Model {
+    pub fn new() -> Self {
+        Self {
+            revision: 0,
+            screen: Screen::Chapters,
+            chapters: Vec::new(),
+            recording: None,
+            script: String::new(),
+            model_installed: false,
+            status: Status::Idle,
+            project: None,
+            doc: None,
+            pieces: Vec::new(),
+            map: EditMap::default(),
+            pauses: Vec::new(),
+            envelope: Vec::new(),
+            settings: Settings::default(),
+            hear: Hear::Edit,
+            selected: None,
+            focus_at: None,
+            hidden: default_hidden(),
+            undo: Vec::new(),
+            redo: Vec::new(),
+            notice: None,
+            export: ExportStatus::Idle,
+            playing: false,
+            window_active: true,
+            drag_over: false,
+        }
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn is_working(&self) -> bool {
+        matches!(self.status, Status::Working { .. }) || self.export == ExportStatus::Working
+    }
+
+    /// The analysis is running. An export may run alongside decisions, since
+    /// it works from a copy of them; an analysis replaces them when it ends.
+    fn analysing(&self) -> bool {
+        matches!(self.status, Status::Working { .. })
+    }
+
+    pub fn project(&self) -> Option<&Project> {
+        self.project.as_ref()
+    }
+
+    /// The recording's peaks, for the webview to draw at any zoom.
+    pub fn envelope(&self) -> &[f32] {
+        &self.envelope
+    }
+
+    /// The script as it was actually read, where the person accepted the
+    /// reading: what to send back to an author or publisher.
+    pub fn revised_script(&self) -> Option<String> {
+        let (project, doc) = (self.project.as_ref()?, self.doc.as_ref()?);
+        Some(project.decisions.revised_script(doc, &project.analysis))
+    }
+
+    /// What has to be recorded again, as text to read from.
+    pub fn punch_list(&self) -> Vec<edit::PunchItem> {
+        match (self.project.as_ref(), self.doc.as_ref()) {
+            (Some(p), Some(doc)) => edit::punch_list(doc, &p.analysis, &p.decisions),
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn recording(&self) -> Option<&PathBuf> {
+        self.recording.as_ref()
+    }
+
+    pub fn update(&mut self, msg: Msg) -> Option<Effect> {
+        self.revision += 1;
+        match msg {
+            Msg::Opened { recording, project } => {
+                if self.is_working() {
+                    return None;
+                }
+                let another = self.recording.as_ref() != Some(&recording);
+                if another {
+                    self.envelope.clear();
+                }
+                // The script of the chapter open until now is that chapter's,
+                // not a start on this one's. A script dropped or pasted
+                // before any chapter was open is kept for the recording.
+                if another && self.project.is_some() {
+                    self.script.clear();
+                }
+                self.recording = Some(recording);
+                self.export = ExportStatus::Idle;
+                self.status = Status::Idle;
+                self.selected = None;
+                self.hear = Hear::Edit;
+                self.undo.clear();
+                self.redo.clear();
+                match project {
+                    Some(p) => {
+                        self.script = p.script.clone();
+                        self.set_project(*p);
+                        self.screen = Screen::Editor;
+                    }
+                    None => {
+                        self.project = None;
+                        self.doc = None;
+                        self.refresh_edit();
+                        self.screen = Screen::Setup;
+                    }
+                }
+                None
+            }
+            Msg::Envelope(envelope) => {
+                self.envelope = envelope;
+                self.refresh_pauses();
+                None
+            }
+            Msg::Chapters(chapters) => {
+                self.chapters = chapters;
+                None
+            }
+            Msg::ModelInstalled(installed) => {
+                self.model_installed = installed;
+                None
+            }
+            Msg::Progress { phase, fraction } => {
+                if matches!(self.status, Status::Working { .. }) {
+                    self.status = Status::Working { phase, fraction };
+                }
+                None
+            }
+            Msg::Analysed(result) => {
+                if !self.analysing() {
+                    return None;
+                }
+                match result {
+                    Ok(project) => {
+                        let had = self.project.as_ref().is_some_and(|p| !p.decisions.is_empty());
+                        if had && project.decisions.is_empty() {
+                            self.notice =
+                                Some("The script changed, so the earlier decisions were set aside.".into());
+                        }
+                        // Decisions name words by their place in the script,
+                        // so earlier ones undone onto another script would
+                        // land on other words.
+                        if self.project.as_ref().is_none_or(|p| p.script != project.script) {
+                            self.undo.clear();
+                            self.redo.clear();
+                        }
+                        self.status = Status::Idle;
+                        self.set_project(*project);
+                        self.screen = Screen::Editor;
+                        if let Some(at) = self.focus_at.take() {
+                            self.selected = self.issue_at(at);
+                        }
+                    }
+                    Err(message) => {
+                        self.focus_at = None;
+                        self.status = Status::Failed(message);
+                    }
+                }
+                None
+            }
+            Msg::Exported(result) => {
+                self.export = match result {
+                    Ok((edited, processed)) => ExportStatus::Done { edited, processed },
+                    Err(message) => ExportStatus::Failed(message),
+                };
+                None
+            }
+            Msg::Notice(message) => {
+                self.notice = Some(message);
+                None
+            }
+            Msg::SaveFailed(message) => {
+                self.notice = Some(format!("Could not save the project: {message}"));
+                None
+            }
+            Msg::Playing(playing) => {
+                self.playing = playing;
+                None
+            }
+            Msg::WindowActive(active) => {
+                self.window_active = active;
+                None
+            }
+            Msg::DragOver(over) => {
+                self.drag_over = over;
+                None
+            }
+            Msg::Settings(settings) => {
+                self.settings = settings;
+                self.refresh_pauses();
+                None
+            }
+
+            Msg::ShowChapters => {
+                if self.is_working() {
+                    return None;
+                }
+                self.screen = Screen::Chapters;
+                Some(Effect::ListChapters)
+            }
+            Msg::OpenChapter(path) => (!self.is_working()).then_some(Effect::Open(path)),
+            Msg::ForgetChapter(path) => {
+                let name = path.to_string_lossy().into_owned();
+                self.chapters.retain(|c| c.recording != name);
+                Some(Effect::Forget(path))
+            }
+            Msg::NewChapter => {
+                if self.is_working() {
+                    return None;
+                }
+                self.recording = None;
+                self.project = None;
+                self.doc = None;
+                self.script.clear();
+                self.envelope.clear();
+                self.status = Status::Idle;
+                self.refresh_edit();
+                self.screen = Screen::Setup;
+                Some(Effect::Stop)
+            }
+            Msg::SetScript(text) => {
+                self.script = text;
+                None
+            }
+            Msg::Analyse => {
+                if self.is_working() {
+                    return None;
+                }
+                let Some(recording) = self.recording.clone() else {
+                    self.notice = Some("Choose the recording first.".into());
+                    return None;
+                };
+                if self.script.trim().is_empty() {
+                    self.notice = Some("Paste the script the recording was read from.".into());
+                    return None;
+                }
+                self.status = Status::Working { phase: Phase::Reading, fraction: 0.0 };
+                // Checking the same script again keeps what was decided;
+                // another script sets it aside, as the saved project would.
+                let decisions = self
+                    .project
+                    .as_ref()
+                    .filter(|p| p.script == self.script)
+                    .map(|p| Box::new(p.decisions.clone()));
+                Some(Effect::Analyse { recording, script: self.script.clone(), decisions })
+            }
+            Msg::EditScript => {
+                // While an analysis runs it stays the one thing happening:
+                // leaving it for the setup screen would let another start, or
+                // another chapter open, under it.
+                if self.is_working() {
+                    return None;
+                }
+                self.screen = Screen::Setup;
+                self.status = Status::Idle;
+                None
+            }
+            Msg::BackToEditor => {
+                if self.project.is_some() {
+                    self.screen = Screen::Editor;
+                }
+                None
+            }
+            Msg::SelectIssue(id) => {
+                self.selected = id;
+                None
+            }
+            Msg::Step { delta, open_only } => {
+                self.step(delta, open_only);
+                None
+            }
+            Msg::Resolve { id, resolution } => self.resolve(&id, resolution),
+            Msg::ResolveAlike { id, resolution } => {
+                let ids = alike(self.project.as_ref()?, self.doc.as_ref()?, &id);
+                if ids.len() < 2 || resolution == Resolution::Cut {
+                    return self.resolve(&id, resolution);
+                }
+                let effect = self.change(|p, _| {
+                    for id in &ids {
+                        p.decisions.resolutions.insert(id.clone(), resolution);
+                    }
+                    true
+                });
+                if effect.is_some() && self.selected.as_ref().is_some_and(|s| ids.contains(s)) {
+                    self.step(1, true);
+                }
+                effect
+            }
+            Msg::MarkRetake(id) => {
+                let project = self.project.as_ref()?;
+                let d = project.analysis.divergences.iter().find(|d| d.id == id && d.kind == Kind::Insertion)?;
+                let at = d.retake_at.unwrap_or(d.start);
+                let mut overrides = project.decisions.overrides.clone();
+                overrides.mark_retake(at);
+                self.reanalyse(overrides, at)
+            }
+            Msg::NotRetake(group) => {
+                let project = self.project.as_ref()?;
+                let a = &project.analysis;
+                let g = a.groups.get(group)?;
+                let mut overrides = project.decisions.overrides.clone();
+                let mut first = f64::INFINITY;
+                // Every later pass's reading of the group, from the words it
+                // added before its first script word to its last word in it.
+                for &k in g.passes.iter().skip(1) {
+                    let p = &a.passes[k];
+                    let lead = p.inserted.iter().filter(|i| i.before <= p.from).map(|i| i.start).fold(p.start, f64::min);
+                    let last = (g.from..g.to).rev().find_map(|w| p.read(w)).map_or(p.end, |r| r.end);
+                    overrides.mark_not_retake(lead, last);
+                    first = first.min(lead);
+                }
+                self.reanalyse(overrides, first)
+            }
+            Msg::ToggleFilter(class) => {
+                if !self.hidden.remove(&class) {
+                    self.hidden.insert(class);
+                }
+                None
+            }
+            Msg::Take { group, member, from, to } => self.with_group(group, |p, g, notice| {
+                *notice = p.decisions.take(&p.analysis.passes, &p.analysis.groups[g], member, from, to);
+                true
+            }),
+            Msg::TakeAll { group, member } => self.with_group(group, |p, g, notice| {
+                let grp = &p.analysis.groups[g];
+                let Some(&k) = grp.passes.get(member) else { return false };
+                let (from, to) = (p.analysis.passes[k].from, p.analysis.passes[k].to.saturating_sub(1));
+                *notice = p.decisions.take(&p.analysis.passes, grp, member, from, to);
+                true
+            }),
+            Msg::Nudge { group, at, direction } => self.with_group(group, |p, g, notice| {
+                match p.decisions.nudge(&p.analysis.passes, &p.analysis.groups[g], at, direction) {
+                    Ok(_) => true,
+                    Err(why) => {
+                        *notice = Some(why);
+                        false
+                    }
+                }
+            }),
+            Msg::ResetGroup(group) => self.with_group(group, |p, g, _| {
+                p.decisions.reset(&p.analysis.groups[g]);
+                true
+            }),
+            Msg::SetGroupStatus { group, status } => {
+                let id = self.project.as_ref()?.analysis.groups.get(group)?.id.clone();
+                let effect = self.with_group(group, |p, g, _| {
+                    let grp = &p.analysis.groups[g];
+                    // Pressing the status it already has takes it back.
+                    let next = if p.decisions.status(grp) == status { GroupStatus::Open } else { status };
+                    p.decisions.set_status(grp, next);
+                    true
+                });
+                if effect.is_some() && self.selected.as_deref() == Some(id.as_str()) {
+                    self.step(1, true);
+                }
+                effect
+            }
+            Msg::Hear(hear) => {
+                self.hear = hear;
+                self.playing.then_some(Effect::Stop)
+            }
+            Msg::Cut { from, to } => {
+                let spans = match self.hear {
+                    Hear::Edit => self.map.sources(from.min(to), from.max(to)),
+                    Hear::Original => vec![(from.min(to), from.max(to))],
+                };
+                if spans.is_empty() {
+                    return None;
+                }
+                self.change(|p, _| {
+                    for &(a, b) in &spans {
+                        p.decisions.cut(a, b);
+                    }
+                    true
+                })
+            }
+            Msg::Restore { from, to } => self.change(|p, notice| {
+                let restored = p.decisions.restore(from.min(to), from.max(to));
+                if !restored {
+                    *notice = Some("Nothing there was cut by hand.".into());
+                }
+                restored
+            }),
+            Msg::Pickup { from, to } => self.change(|p, _| {
+                p.decisions.pickup(from, to);
+                to > from
+            }),
+            Msg::ShortenPause { start, end, keep } => {
+                let asked = keep.is_some();
+                let keep = keep.unwrap_or(self.settings.pauses.shorten_to);
+                self.change(|p, notice| {
+                    if p.decisions.shorten(start, end, keep) {
+                        return true;
+                    }
+                    // Dragged out to its whole length: as it was recorded.
+                    let before = p.decisions.shortened.len();
+                    if asked {
+                        p.decisions.shortened.retain(|s| (s.start - start).abs() > 1e-9 || (s.end - end).abs() > 1e-9);
+                    } else {
+                        *notice = Some(format!("That pause is {:.1} s already.", end - start));
+                    }
+                    p.decisions.shortened.len() != before
+                })
+            }
+            Msg::ShortenAllPauses => {
+                let keep = self.settings.pauses.shorten_to;
+                let long: Vec<(f64, f64)> =
+                    self.pauses.iter().filter(|p| p.shortened.is_none()).map(|p| (p.start, p.end)).collect();
+                self.change(|p, _| {
+                    let mut any = false;
+                    for &(a, b) in &long {
+                        any |= p.decisions.shorten(a, b, keep);
+                    }
+                    any
+                })
+            }
+            Msg::AddPause { at } => {
+                let source = match self.hear {
+                    Hear::Edit => self.map.to_source(at),
+                    Hear::Original => at,
+                };
+                let seconds = self.settings.pauses.add;
+                let project = self.project.as_ref()?;
+                let Some(tone) = edit::room_tone(&project.analysis, &self.envelope, ENVELOPE_SEC) else {
+                    self.notice = Some("The recording has no silence long enough to take room tone from.".into());
+                    return None;
+                };
+                let point = edit::pause_point(&project.analysis, source);
+                self.change(|p, _| p.decisions.add_pause(point, seconds, tone))
+            }
+            Msg::SetPauseSettings(pauses) => {
+                // Lengths a person can hear the point of, whatever is typed.
+                let pauses = PauseSettings {
+                    longer_than: pauses.longer_than.clamp(0.2, 30.0),
+                    shorten_to: pauses.shorten_to.clamp(0.1, 10.0),
+                    add: pauses.add.clamp(0.1, 30.0),
+                };
+                if pauses == self.settings.pauses {
+                    return None;
+                }
+                self.settings.pauses = pauses;
+                self.refresh_pauses();
+                Some(Effect::SaveSettings(self.settings))
+            }
+            Msg::RemoveEdit(id) => self.remove_edit(&id),
+            Msg::Undo => self.step_history(true),
+            Msg::Redo => self.step_history(false),
+            Msg::PlayIssue(id) => self.play_issue(&id),
+            Msg::PlayFrom(t) => {
+                self.project.as_ref()?;
+                Some(Effect::Play(self.playback(t.max(0.0), f64::INFINITY)))
+            }
+            Msg::PlayRange { from, to } => {
+                self.project.as_ref()?;
+                Some(Effect::Play(self.playback(from.min(to).max(0.0), from.max(to))))
+            }
+            Msg::Stop => Some(Effect::Stop),
+            Msg::Export { level } => {
+                if self.is_working() {
+                    return None;
+                }
+                let project = self.project.clone()?;
+                self.export = ExportStatus::Working;
+                Some(Effect::Export { project: Box::new(project), level })
+            }
+            Msg::DismissNotice => {
+                self.notice = None;
+                None
+            }
+        }
+    }
+
+    fn set_project(&mut self, project: Project) {
+        self.doc = Some(project.script_doc());
+        self.project = Some(project);
+        self.selected = None;
+        self.refresh_edit();
+    }
+
+    /// Work the edit out again from the decisions.
+    fn refresh_edit(&mut self) {
+        self.pieces = self.project.as_ref().map(|p| p.decisions.pieces(&p.analysis)).unwrap_or_default();
+        self.map = EditMap::new(&self.pieces);
+        self.refresh_pauses();
+    }
+
+    /// Find the long pauses again. A pause must be longer than the length
+    /// it would be shortened to, whatever the threshold says, or shortening
+    /// it would do nothing.
+    fn refresh_pauses(&mut self) {
+        let Some(p) = self.project.as_ref() else {
+            self.pauses.clear();
+            return;
+        };
+        let rule = self.settings.pauses;
+        let longer_than = rule.longer_than.max(rule.shorten_to + 0.1);
+        let mut pauses = p.decisions.pauses(&p.analysis, longer_than);
+        let loud = speech_level(&p.analysis, &self.envelope) * LOUD_IN_PAUSE;
+        pauses.retain(|x| x.shortened.is_some() || sounds_silent(&self.envelope, loud, x.start, x.end));
+        self.pauses = pauses;
+    }
+
+    /// Change the decisions, keeping what they were for undo, and save if
+    /// anything changed. Corrections to the retakes are not undone this way:
+    /// they run the analysis again, and are taken back from the list of
+    /// edits instead.
+    ///
+    /// Nothing changes while the analysis runs again: it starts from the
+    /// decisions saved when it began, and the project it brings back replaces
+    /// this one, so a decision made meanwhile would be lost without a word.
+    fn change(&mut self, apply: impl FnOnce(&mut Project, &mut Option<String>) -> bool) -> Option<Effect> {
+        if self.analysing() {
+            return None;
+        }
+        let project = self.project.as_mut()?;
+        let before = project.decisions.clone();
+        let mut notice = None;
+        let changed = apply(project, &mut notice);
+        self.notice = notice;
+        if !changed || project.decisions == before {
+            return None;
+        }
+        self.undo.push(before);
+        if self.undo.len() > UNDO_LIMIT {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+        let effect = Effect::Save(Box::new(project.clone()));
+        self.refresh_edit();
+        Some(effect)
+    }
+
+    /// [`Self::change`] for one group's decision.
+    fn with_group(
+        &mut self,
+        group: usize,
+        apply: impl FnOnce(&mut Project, usize, &mut Option<String>) -> bool,
+    ) -> Option<Effect> {
+        if group >= self.project.as_ref()?.analysis.groups.len() {
+            return None;
+        }
+        self.change(|p, notice| apply(p, group, notice))
+    }
+
+    fn step_history(&mut self, back: bool) -> Option<Effect> {
+        if self.analysing() {
+            return None;
+        }
+        let project = self.project.as_mut()?;
+        let (from, to) = if back { (&mut self.undo, &mut self.redo) } else { (&mut self.redo, &mut self.undo) };
+        let Some(mut decisions) = from.pop() else {
+            self.notice = Some(if back { "Nothing to undo." } else { "Nothing to redo." }.into());
+            return None;
+        };
+        decisions.overrides = project.decisions.overrides.clone();
+        to.push(std::mem::replace(&mut project.decisions, decisions));
+        let effect = Effect::Save(Box::new(project.clone()));
+        self.refresh_edit();
+        Some(effect)
+    }
+
+    fn remove_edit(&mut self, id: &str) -> Option<Effect> {
+        let (kind, rest) = id.split_once(':')?;
+        let index = rest.parse::<usize>().ok();
+        match kind {
+            "cut" => self.change(|p, _| {
+                let Some(i) = index.filter(|&i| i < p.decisions.cuts.len()) else { return false };
+                p.decisions.cuts.remove(i);
+                true
+            }),
+            "pickup" => self.change(|p, _| {
+                let Some(i) = index.filter(|&i| i < p.decisions.pickups.len()) else { return false };
+                p.decisions.pickups.remove(i);
+                true
+            }),
+            "pause" => self.change(|p, _| {
+                let Some(i) = index.filter(|&i| i < p.decisions.shortened.len()) else { return false };
+                p.decisions.shortened.remove(i);
+                true
+            }),
+            "added" => self.change(|p, _| {
+                let Some(i) = index.filter(|&i| i < p.decisions.added.len()) else { return false };
+                p.decisions.added.remove(i);
+                true
+            }),
+            "res" => self.change(|p, _| p.decisions.resolutions.remove(rest).is_some()),
+            "group" => self.change(|p, _| p.decisions.groups.remove(rest).is_some()),
+            "retake" | "notRetake" => {
+                let project = self.project.as_ref()?;
+                let mut overrides = project.decisions.overrides.clone();
+                let i = index?;
+                let at = if kind == "retake" {
+                    (i < overrides.retakes.len()).then(|| overrides.retakes.remove(i))?
+                } else {
+                    (i < overrides.not_retakes.len()).then(|| overrides.not_retakes.remove(i).0)?
+                };
+                self.reanalyse(overrides, at)
+            }
+            _ => None,
+        }
+    }
+
+    /// Run the analysis again with new corrections, and select what is at
+    /// `at` once it is back, so the person sees what their correction made.
+    fn reanalyse(&mut self, overrides: Overrides, at: f64) -> Option<Effect> {
+        if self.is_working() {
+            return None;
+        }
+        let recording = self.recording.clone()?;
+        // The open project's script, not the text box: that may hold edits
+        // not checked yet, and checking a correction against them would set
+        // every decision aside.
+        let project = self.project.as_ref()?;
+        let script = project.script.clone();
+        let decisions = Box::new(Decisions { overrides, ..project.decisions.clone() });
+        self.focus_at = Some(at);
+        self.status = Status::Working { phase: Phase::Aligning, fraction: 0.0 };
+        Some(Effect::Analyse { recording, script, decisions: Some(decisions) })
+    }
+
+    fn resolve(&mut self, id: &str, resolution: Resolution) -> Option<Effect> {
+        let d = self.project.as_ref()?.analysis.divergences.iter().find(|d| d.id == id)?;
+        if resolution == Resolution::Cut && d.kind != Kind::Insertion {
+            self.notice = Some("Only added words can be cut; a misreading needs a new recording.".into());
+            return None;
+        }
+        let effect = self.change(|p, _| {
+            if p.decisions.resolution(id) == resolution {
+                p.decisions.resolutions.remove(id);
+            } else {
+                p.decisions.resolutions.insert(id.to_string(), resolution);
+            }
+            true
+        });
+        if effect.is_some() && self.selected.as_deref() == Some(id) {
+            self.step(1, true);
+        }
+        effect
+    }
+
+    /// The suggestion nearest `at`: the retake group around it if there is
+    /// one, otherwise the divergence starting closest to it.
+    fn issue_at(&self, at: f64) -> Option<String> {
+        let a = &self.project.as_ref()?.analysis;
+        let group = a.groups.iter().find(|g| {
+            g.passes.iter().any(|&k| (a.passes[k].start - 1.0..=a.passes[k].end).contains(&at))
+                && g.passes.iter().skip(1).any(|&k| (a.passes[k].start - at).abs() < 1.5)
+        });
+        if let Some(g) = group {
+            return Some(g.id.clone());
+        }
+        a.divergences
+            .iter()
+            .min_by(|x, y| (x.start - at).abs().total_cmp(&(y.start - at).abs()))
+            .filter(|d| (d.start - at).abs() < 2.0)
+            .map(|d| d.id.clone())
+    }
+
+    fn step(&mut self, delta: i32, open_only: bool) {
+        let Some(p) = &self.project else { return };
+        let words = self.doc.as_ref().map_or(0, |d| d.words.len());
+        let order = suggestion_order(p, words, &self.hidden);
+        if order.is_empty() {
+            self.selected = None;
+            return;
+        }
+        let current = self.selected.as_ref().and_then(|id| order.iter().position(|o| &o.0 == id));
+        let n = order.len() as i64;
+        let mut k = current.map_or(if delta > 0 { -1 } else { n }, |c| c as i64);
+        for _ in 0..n {
+            k += i64::from(delta.signum());
+            if k < 0 || k >= n {
+                break;
+            }
+            if !open_only || order[k as usize].2 {
+                self.selected = Some(order[k as usize].0.clone());
+                return;
+            }
+        }
+        // Nothing further that way: the selection stays where it is.
+    }
+
+    /// What plays for `from..to` of the timeline shown.
+    fn playback(&self, from: f64, to: f64) -> Playback {
+        match self.hear {
+            Hear::Original => {
+                let end = self.project.as_ref().map_or(to, |p| to.min(p.analysis.duration));
+                Playback::Range { start: from, end }
+            }
+            Hear::Edit => {
+                let mut pieces = self.map.from(&self.pieces, from);
+                if to.is_finite() {
+                    pieces = until(&pieces, to - from);
+                }
+                Playback::Pieces(pieces)
+            }
+        }
+    }
+
+    /// A suggestion with a little either side of it, as it sounds in the
+    /// timeline shown: in the edit, a retake plays as its comp.
+    fn play_issue(&self, id: &str) -> Option<Effect> {
+        let p = self.project.as_ref()?;
+        let (start, end) = if let Some(d) = p.analysis.divergences.iter().find(|d| d.id == id) {
+            (d.start, d.end)
+        } else {
+            let g = p.analysis.groups.iter().find(|g| g.id == id)?;
+            match self.hear {
+                Hear::Original => edit::group_region(&p.analysis, g)?,
+                // The comp, from where its first word lands to its last.
+                Hear::Edit => {
+                    let owners = p.decisions.owners(&p.analysis, self.doc.as_ref()?.words.len());
+                    let edit = |w: usize| {
+                        let r = owners[w].and_then(|k| p.analysis.passes[k].read(w))?;
+                        Some((self.map.to_edit(r.start)?, self.map.to_edit(r.end)?))
+                    };
+                    let a = (g.from..g.to).find_map(edit)?.0;
+                    let b = (g.from..g.to).rev().find_map(edit)?.1;
+                    let (a, b) = ((a - PRE_ROLL).max(0.0), b + PRE_ROLL);
+                    return Some(Effect::Play(self.playback(a, b)));
+                }
+            }
+        };
+        let (a, b) = match self.hear {
+            Hear::Original => (start, end),
+            // Something the edit removed plays as the place it was removed.
+            Hear::Edit => {
+                let a = edit_time_near(&self.map, start);
+                (a, self.map.to_edit(end).unwrap_or(a).max(a))
+            }
+        };
+        let (a, b) = ((a - PRE_ROLL).max(0.0), b + PRE_ROLL);
+        Some(Effect::Play(self.playback(a, b)))
+    }
+
+    pub fn view(&self) -> View {
+        view::build(self)
+    }
+}
+
+/// A peak this far below the reader's typical one, in a silence, is a breath
+/// or the room. Speech the model did not follow is as loud as the rest.
+const LOUD_IN_PAUSE: f32 = 0.3;
+/// The share of a silence that may be that loud and still be a pause: a
+/// breath, a page turn, a click.
+const LOUD_SHARE: f64 = 0.2;
+
+/// The reader's typical peak: the median of the envelope over every word
+/// heard. Zero without an envelope, which lets every silence through.
+fn speech_level(analysis: &leveller_reader::analysis::Analysis, envelope: &[f32]) -> f32 {
+    if envelope.is_empty() {
+        return 0.0;
+    }
+    let mut peaks: Vec<f32> = analysis
+        .passes
+        .iter()
+        .flat_map(|p| &p.words)
+        .flat_map(|r| {
+            let (a, b) = ((r.start / ENVELOPE_SEC) as usize, ((r.end / ENVELOPE_SEC) as usize).min(envelope.len()));
+            envelope.get(a..b).unwrap_or_default().iter().copied()
+        })
+        .collect();
+    if peaks.is_empty() {
+        return 0.0;
+    }
+    let middle = peaks.len() / 2;
+    *peaks.select_nth_unstable_by(middle, f32::total_cmp).1
+}
+
+/// Whether `start..end` of the recording is quiet enough to be a pause and
+/// not speech the analysis missed, so tightening it cannot cut a word.
+fn sounds_silent(envelope: &[f32], loud: f32, start: f64, end: f64) -> bool {
+    if loud <= 0.0 {
+        return true;
+    }
+    let (a, b) = ((start / ENVELOPE_SEC) as usize, ((end / ENVELOPE_SEC) as usize).min(envelope.len()));
+    let Some(peaks) = envelope.get(a..b).filter(|p| !p.is_empty()) else { return true };
+    let over = peaks.iter().filter(|&&x| x > loud).count();
+    (over as f64) < LOUD_SHARE * peaks.len() as f64
+}
+
+/// Where a moment of the recording is in the edit, or where the edit
+/// carries on after it if the edit removed it.
+pub(crate) fn edit_time_near(map: &EditMap, source: f64) -> f64 {
+    map.to_edit(source).unwrap_or_else(|| {
+        map.placed
+            .iter()
+            .filter(|p| p.start >= source)
+            .min_by(|x, y| x.start.total_cmp(&y.start))
+            .map_or(map.duration(), |p| p.at)
+    })
+}
+
+/// The first `length` seconds of a run of pieces.
+fn until(pieces: &[Piece], length: f64) -> Vec<Piece> {
+    let mut left = length;
+    let mut out = Vec::new();
+    for p in pieces {
+        if left <= 0.0 {
+            break;
+        }
+        let len = p.end - p.start;
+        if len <= left {
+            out.push(*p);
+        } else {
+            out.push(Piece { end: p.start + left, tail: 0.0, ..*p });
+        }
+        left -= len;
+    }
+    out
+}
+
+/// The suggestions as the list shows them: live divergences in the classes
+/// shown, and retake groups, in recording order. `(id, start, open)`.
+pub(crate) fn suggestion_order(p: &Project, words: usize, hidden: &BTreeSet<Class>) -> Vec<(String, f64, bool)> {
+    let owners = p.decisions.owners(&p.analysis, words);
+    let mut out: Vec<(String, f64, bool)> = p
+        .analysis
+        .divergences
+        .iter()
+        .filter(|d| p.decisions.live(&p.analysis, d, &owners) && !hidden.contains(&d.class))
+        .map(|d| (d.id.clone(), d.start, p.decisions.resolution(&d.id) == Resolution::Open))
+        .collect();
+    for g in &p.analysis.groups {
+        let start = edit::group_region(&p.analysis, g).map_or(0.0, |r| r.0);
+        out.push((g.id.clone(), start, p.decisions.status(g) == GroupStatus::Open));
+    }
+    out.sort_by(|a, b| a.1.total_cmp(&b.1));
+    out
+}
+
+#[cfg(test)]
+mod tests;

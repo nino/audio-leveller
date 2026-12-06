@@ -1,0 +1,594 @@
+use std::path::PathBuf;
+
+use leveller_io::reader::{PROJECT_VERSION, Phase, Project};
+use leveller_reader::analysis::Class;
+use leveller_reader::edit::{Decisions, GroupStatus, Resolution};
+use leveller_reader::synthetic::analyse_said;
+
+use super::*;
+
+const SCRIPT: &str = "Nobody has ever found a reliable way to notice it from the inside, which is why the second pass exists at all. \
+                      The cat sat on the mat.";
+const SAID: &str = "nobody has ever found a reliable way to notice it from the inside which is why the second pass exists at all / \
+                    nobody has ever found a dependable way to notice it from the inside which is why the second pass exists at all / \
+                    which is why the secon / \
+                    which is why the second pass exists at all / \
+                    the cat um sat on the mat and so on";
+
+fn project() -> Project {
+    let (_, analysis) = analyse_said(SCRIPT, SAID);
+    Project {
+        version: PROJECT_VERSION,
+        script: SCRIPT.into(),
+        recording: "take.wav".into(),
+        model: "test".into(),
+        heard: Vec::new(),
+        analysis,
+        decisions: Decisions::default(),
+    }
+}
+
+fn opened() -> Model {
+    let mut m = Model::new();
+    m.update(Msg::Opened { recording: PathBuf::from("/tmp/take.wav"), project: Some(Box::new(project())) });
+    m
+}
+
+#[test]
+fn a_new_recording_asks_for_its_script_and_an_old_one_opens_its_project() {
+    let mut m = Model::new();
+    m.update(Msg::Opened { recording: PathBuf::from("/tmp/new.wav"), project: None });
+    assert_eq!(m.view().screen, "setup");
+    assert_eq!(m.update(Msg::Analyse), None, "no script yet");
+    assert!(m.view().notice.is_some());
+    m.update(Msg::SetScript("Hello.".into()));
+    assert!(matches!(m.update(Msg::Analyse), Some(Effect::Analyse { .. })));
+    assert!(m.is_working());
+    m.update(Msg::Progress { phase: Phase::Listening, fraction: 0.5 });
+    assert!(matches!(m.view().status, view::StatusView::Working { fraction, .. } if fraction == 0.5));
+
+    let m = opened();
+    let v = m.view();
+    assert_eq!(v.screen, "editor");
+    assert_eq!(v.script, SCRIPT);
+    assert!(v.editor.is_some());
+}
+
+#[test]
+fn the_issue_list_is_live_divergences_and_groups_in_recording_order() {
+    let m = opened();
+    let editor = m.view().editor.expect("an editor");
+    let kinds: Vec<&str> = editor.issues.iter().map(|i| i.kind).collect();
+    assert_eq!(kinds.first(), Some(&"retake"));
+    // Pass 2's "dependable" is in audio the comp drops, so it is not listed.
+    assert!(editor.issues.iter().all(|i| i.heard != "dependable"), "{:#?}", editor.issues);
+    assert!(editor.issues.iter().any(|i| i.class == Some(Class::Disfluency)));
+    assert!(editor.issues.iter().any(|i| i.class == Some(Class::Aside)));
+    assert!(editor.issues.windows(2).all(|w| w[0].start <= w[1].start));
+}
+
+#[test]
+fn stepping_skips_decided_issues_and_resolving_moves_on() {
+    let mut m = opened();
+    m.update(Msg::Step { delta: 1, open_only: true });
+    let first = m.view().editor.unwrap().selected.expect("a selection");
+    m.update(Msg::Step { delta: 1, open_only: true });
+    let second = m.view().editor.unwrap().selected.expect("a selection");
+    assert_ne!(first, second);
+    let effect = m.update(Msg::Resolve { id: second.clone(), resolution: Resolution::Ignore });
+    assert!(matches!(effect, Some(Effect::Save(_))));
+    let now = m.view().editor.unwrap().selected;
+    assert_ne!(now.as_deref(), Some(second.as_str()), "resolving moves to the next open issue");
+    // Back past the ignored one, open only, lands on the first.
+    m.update(Msg::Step { delta: -1, open_only: true });
+    assert_eq!(m.view().editor.unwrap().selected, Some(first));
+}
+
+#[test]
+fn only_added_words_can_be_cut() {
+    let mut m = opened();
+    let p = m.project().unwrap().clone();
+    let sub = p.analysis.divergences.iter().find(|d| d.kind == leveller_reader::analysis::Kind::Substitution);
+    if let Some(sub) = sub {
+        assert_eq!(m.update(Msg::Resolve { id: sub.id.clone(), resolution: Resolution::Cut }), None);
+    }
+    let ins = p.analysis.divergences.iter().find(|d| d.class == Class::Aside).expect("the aside");
+    assert!(m.update(Msg::Resolve { id: ins.id.clone(), resolution: Resolution::Cut }).is_some());
+    assert_eq!(m.project().unwrap().decisions.resolution(&ins.id), Resolution::Cut);
+    // Pressing it again takes it back.
+    m.update(Msg::Resolve { id: ins.id.clone(), resolution: Resolution::Cut });
+    assert_eq!(m.project().unwrap().decisions.resolution(&ins.id), Resolution::Open);
+}
+
+#[test]
+fn hiding_a_class_hides_its_issues_but_not_its_marks() {
+    let mut m = opened();
+    m.update(Msg::ToggleFilter(Class::Disfluency));
+    let editor = m.view().editor.unwrap();
+    assert!(editor.issues.iter().all(|i| i.class != Some(Class::Disfluency)));
+    assert!(editor.words.iter().any(|w| w.inserted.as_deref() == Some("um")));
+}
+
+#[test]
+fn inputs_arrive_as_json_from_the_webview() {
+    let input: Input = serde_json::from_str(r#"{"kind":"take","group":0,"member":2,"from":3,"to":5}"#).unwrap();
+    assert_eq!(Msg::from(input), Msg::Take { group: 0, member: 2, from: 3, to: 5 });
+    let input: Input = serde_json::from_str(r#"{"kind":"resolve","id":"x","resolution":"keepScript"}"#).unwrap();
+    assert_eq!(Msg::from(input), Msg::Resolve { id: "x".into(), resolution: Resolution::KeepScript });
+    let input: Input = serde_json::from_str(r#"{"kind":"step","delta":1,"openOnly":true}"#).unwrap();
+    assert_eq!(Msg::from(input), Msg::Step { delta: 1, open_only: true });
+    let input: Input = serde_json::from_str(r#"{"kind":"setGroupStatus","group":1,"status":"applied"}"#).unwrap();
+    assert_eq!(Msg::from(input), Msg::SetGroupStatus { group: 1, status: GroupStatus::Applied });
+}
+
+#[test]
+fn added_words_can_be_called_a_retake_and_a_group_can_be_called_one_reading() {
+    let mut m = opened();
+    let p = m.project().unwrap().clone();
+    let aside = p.analysis.divergences.iter().find(|d| d.class == Class::Aside).unwrap();
+    let Some(Effect::Analyse { decisions: Some(d), .. }) = m.update(Msg::MarkRetake(aside.id.clone())) else {
+        panic!("a correction runs the analysis again");
+    };
+    let o = d.overrides;
+    assert_eq!(o.retakes, [aside.retake_at.unwrap_or(aside.start)]);
+    assert!(m.is_working());
+    m.update(Msg::Analysed(Err("stopped".into())));
+
+    let Some(Effect::Analyse { decisions: Some(d), .. }) = m.update(Msg::NotRetake(0)) else {
+        panic!("a correction runs the analysis again");
+    };
+    let o = d.overrides;
+    let g = &p.analysis.groups[0];
+    assert_eq!(o.not_retakes.len(), g.passes.len() - 1);
+    let second = &p.analysis.passes[g.passes[1]];
+    assert!(o.not_retakes[0].0 <= second.start && second.start < o.not_retakes[0].1);
+}
+
+#[test]
+fn the_window_opens_on_the_chapters_and_lists_them_again_on_the_way_back() {
+    let mut m = Model::new();
+    assert_eq!(m.view().screen, "chapters");
+    let mut m2 = opened();
+    assert_eq!(m2.update(Msg::ShowChapters), Some(Effect::ListChapters));
+    assert_eq!(m2.view().screen, "chapters");
+    assert_eq!(m.update(Msg::OpenChapter("/tmp/take.wav".into())), Some(Effect::Open("/tmp/take.wav".into())));
+    assert_eq!(m.update(Msg::NewChapter), Some(Effect::Stop));
+    assert_eq!(m.view().screen, "setup");
+    assert!(m.view().recording.is_none());
+}
+
+#[test]
+fn a_chapter_is_summarised_from_its_project() {
+    let recent = leveller_io::reader::Recent { recording: "/books/chili/02.wav".into(), opened: 7 };
+    let p = project();
+    let c = Chapter::new(&recent, Some(&p), true);
+    assert_eq!((c.name.as_str(), c.folder.as_str()), ("02", "chili"));
+    assert!(c.checked);
+    assert!(c.total > 0 && c.left == c.total, "nothing looked at yet");
+    let unchecked = Chapter::new(&recent, None, false);
+    assert!(!unchecked.checked && !unchecked.exists);
+}
+
+#[test]
+fn retakes_are_comped_from_the_start_and_shown_as_takes_in_the_timeline() {
+    let m = opened();
+    let e = m.view().editor.unwrap();
+    assert!(e.removed_sec > 5.0, "the earlier takes are already out of the edit");
+    assert!((e.edit_duration + e.removed_sec - e.duration).abs() < 1e-6);
+    let folder = &e.takes[0];
+    assert_eq!(folder.lanes.len(), 4);
+    assert_eq!(folder.columns.len(), folder.to - folder.from);
+    // The comp's columns tile the edit, each starting where the last ends.
+    let cols: Vec<(f64, f64)> = folder.columns.iter().flatten().copied().collect();
+    assert!(cols.windows(2).all(|w| (w[0].1 - w[1].0).abs() < 1e-6), "{cols:?}");
+    assert!(!folder.joins.is_empty(), "stitched");
+    assert!(folder.lanes[3].reads.first().unwrap().is_none(), "the last take starts halfway");
+    // The words at the join carry a mark in the text.
+    assert!(e.words.iter().any(|w| w.mark.as_ref().is_some_and(|m| m.kind == "join")));
+}
+
+#[test]
+fn takes_can_be_changed_and_the_change_undone() {
+    let mut m = opened();
+    let before = m.view().editor.unwrap();
+    assert!(matches!(m.update(Msg::TakeAll { group: 0, member: 0 }), Some(Effect::Save(_))));
+    let after = m.view().editor.unwrap();
+    assert_eq!(after.takes[0].owner.iter().flatten().next(), Some(&0));
+    assert!(after.edits.iter().any(|e| e.kind == "takes"), "{:?}", after.edits);
+    assert!(after.can_undo);
+    // Words pass 4 did not read cannot be taken from it.
+    let from = before.takes[0].from;
+    m.update(Msg::Take { group: 0, member: 3, from, to: from });
+    assert!(m.view().notice.is_some_and(|n| n.contains("did not read")));
+
+    m.update(Msg::Undo);
+    assert_eq!(m.view().editor.unwrap().takes[0].owner, before.takes[0].owner);
+    m.update(Msg::Redo);
+    assert_eq!(m.view().editor.unwrap().takes[0].owner, after.takes[0].owner);
+    // Taking it back from the list of edits.
+    m.update(Msg::RemoveEdit("group:".to_string() + &before.takes[0].id));
+    assert_eq!(m.view().editor.unwrap().takes[0].owner, before.takes[0].owner);
+}
+
+#[test]
+fn a_stretch_of_the_edit_can_be_cut_and_put_back() {
+    let mut m = opened();
+    let e = m.view().editor.unwrap();
+    // The word "sat", found on the edit's timeline.
+    let sat = e.words.iter().position(|w| w.raw == "sat").unwrap();
+    let (s, end) = e.words[sat].span.unwrap();
+    let to_edit = |t: f64| e.map.iter().find(|p| t >= p.start && t <= p.end).map(|p| p.at + t - p.start).unwrap();
+    let (a, b) = (to_edit(s), to_edit(end));
+    assert!(matches!(m.update(Msg::Cut { from: a, to: b }), Some(Effect::Save(_))));
+    let cut = m.view().editor.unwrap();
+    assert!((e.edit_duration - cut.edit_duration - (end - s)).abs() < 0.02);
+    assert_eq!(cut.words[sat].state, "cut");
+    let mark = cut.words[sat + 1].mark.as_ref().expect("a mark after the cut");
+    assert_eq!((mark.kind, mark.edit.as_deref()), ("cut", Some("cut:0")));
+    assert_eq!(cut.edits.iter().find(|x| x.id == "cut:0").map(|x| x.label.as_str()), Some("Cut “sat”"));
+    assert_eq!(cut.cuts.len(), 1);
+
+    m.update(Msg::RemoveEdit("cut:0".into()));
+    assert!((m.view().editor.unwrap().edit_duration - e.edit_duration).abs() < 1e-9);
+
+    // On the original, times are the recording's own.
+    m.update(Msg::Hear(Hear::Original));
+    m.update(Msg::Cut { from: s, to: end });
+    assert_eq!(m.view().editor.unwrap().words[sat].state, "cut");
+    m.update(Msg::Restore { from: s, to: s + 0.01 });
+    assert_eq!(m.view().editor.unwrap().words[sat].state, "read");
+}
+
+#[test]
+fn playback_follows_the_timeline_shown() {
+    let mut m = opened();
+    let e = m.view().editor.unwrap();
+    let Some(Effect::Play(Playback::Pieces(pieces))) = m.update(Msg::PlayFrom(1.0)) else { panic!("the edit plays") };
+    assert!((pieces[0].start - e.map[0].start - 1.0).abs() < 1e-9);
+    let total: f64 = pieces.iter().map(|p| p.end - p.start).sum();
+    assert!((total - (e.edit_duration - 1.0)).abs() < 1e-6);
+    let Some(Effect::Play(Playback::Pieces(pieces))) = m.update(Msg::PlayRange { from: 1.0, to: 3.0 }) else { panic!() };
+    let total: f64 = pieces.iter().map(|p| p.end - p.start).sum();
+    assert!((total - 2.0).abs() < 1e-6);
+
+    m.update(Msg::Hear(Hear::Original));
+    assert_eq!(m.update(Msg::PlayRange { from: 3.0, to: 1.0 }), Some(Effect::Play(Playback::Range { start: 1.0, end: 3.0 })));
+}
+
+#[test]
+fn words_can_be_sent_to_the_pickup_list() {
+    let mut m = opened();
+    let e = m.view().editor.unwrap();
+    let cat = e.words.iter().position(|w| w.raw == "cat").unwrap();
+    m.update(Msg::Pickup { from: cat, to: cat + 2 });
+    m.update(Msg::Pickup { from: cat + 1, to: cat + 3 });
+    let e = m.view().editor.unwrap();
+    assert!(e.words[cat].pickup && e.words[cat + 2].pickup);
+    assert_eq!(e.punch_list.iter().filter(|p| p.id.starts_with("pickup")).count(), 1, "merged");
+    assert!(e.edits.iter().any(|x| x.label == "Pick-up “cat sat on”"), "{:?}", e.edits);
+}
+
+/// The names `ui/script-reader/ipc.ts` reads. A rename here that is not
+/// made there would draw an empty window rather than fail to compile.
+#[test]
+fn the_view_serialises_with_the_names_the_webview_reads() {
+    let m = opened();
+    let v = serde_json::to_value(m.view()).unwrap();
+    for key in ["revision", "screen", "recordingName", "modelInstalled", "hasProject", "status", "export", "chapters", "editor"] {
+        assert!(v.get(key).is_some(), "{key}");
+    }
+    for key in [
+        "duration", "editDuration", "hear", "map", "removed", "cuts", "envelope", "words", "issues", "takes", "edits",
+        "canUndo", "canRedo", "punchList", "removedSec",
+    ] {
+        assert!(v["editor"].get(key).is_some(), "editor.{key}");
+    }
+    assert_eq!(v["editor"]["hear"], "edit");
+    for key in ["span", "mark", "insertedCut", "pickup"] {
+        assert!(v["editor"]["words"][0].get(key).is_some(), "word.{key}");
+    }
+    for key in ["columns", "lanes", "owner", "joins", "at"] {
+        assert!(v["editor"]["takes"][0].get(key).is_some(), "takes.{key}");
+    }
+    assert!(v["editor"]["takes"][0]["lanes"][0].get("reads").is_some());
+    let input: Input = serde_json::from_str(r#"{"kind":"hear","hear":"original"}"#).unwrap();
+    assert_eq!(Msg::from(input), Msg::Hear(Hear::Original));
+    let input: Input = serde_json::from_str(r#"{"kind":"openChapter","path":"/a.wav"}"#).unwrap();
+    assert_eq!(Msg::from(input), Msg::OpenChapter("/a.wav".into()));
+}
+
+#[test]
+fn nothing_changes_under_an_analysis_that_is_running() {
+    let mut m = opened();
+    let p = m.project().unwrap().clone();
+    let aside = p.analysis.divergences.iter().find(|d| d.class == Class::Aside).unwrap();
+    assert!(matches!(m.update(Msg::MarkRetake(aside.id.clone())), Some(Effect::Analyse { .. })));
+    // A decision made now would be replaced by the project the analysis
+    // brings back, so none is taken.
+    assert!(m.update(Msg::Cut { from: 0.1, to: 0.2 }).is_none());
+    assert!(m.update(Msg::Undo).is_none());
+    // And the analysis stays the thing happening.
+    m.update(Msg::EditScript);
+    assert!(m.is_working());
+    assert_eq!(m.view().screen, "editor");
+    m.update(Msg::Analysed(Ok(Box::new(p.clone()))));
+    assert!(!m.is_working());
+    // A result nobody is waiting for any more is not installed.
+    let mut other = p;
+    other.decisions.cuts.push((0.1, 0.2));
+    m.update(Msg::Analysed(Ok(Box::new(other))));
+    assert!(m.project().unwrap().decisions.cuts.is_empty());
+}
+
+#[test]
+fn a_correction_is_checked_against_the_chapters_own_script() {
+    let mut m = opened();
+    // Edits to the script that were never checked stay out of it.
+    m.update(Msg::EditScript);
+    m.update(Msg::SetScript("Something else entirely.".into()));
+    m.update(Msg::BackToEditor);
+    let aside = m.project().unwrap().analysis.divergences.iter().find(|d| d.class == Class::Aside).unwrap().id.clone();
+    let Some(Effect::Analyse { script, .. }) = m.update(Msg::MarkRetake(aside)) else {
+        panic!("a correction runs the analysis again");
+    };
+    assert_eq!(script, SCRIPT);
+}
+
+#[test]
+fn another_recording_does_not_inherit_the_last_chapters_script() {
+    let mut m = opened();
+    m.update(Msg::Opened { recording: PathBuf::from("/tmp/next.wav"), project: None });
+    assert_eq!(m.view().screen, "setup");
+    assert!(m.view().script.is_empty());
+    // A script dropped before the recording is kept for it.
+    let mut m = Model::new();
+    m.update(Msg::SetScript(SCRIPT.into()));
+    m.update(Msg::Opened { recording: PathBuf::from("/tmp/next.wav"), project: None });
+    assert_eq!(m.view().script, SCRIPT);
+}
+
+fn long_pauses(m: &Model) -> Vec<(usize, view::PauseView)> {
+    let editor = m.view().editor.expect("an editor");
+    editor.words.into_iter().enumerate().flat_map(|(i, w)| w.pauses.into_iter().map(move |p| (i, p))).collect()
+}
+
+fn loosely(m: &mut Model) {
+    let settings = PauseSettings { longer_than: 0.8, ..PauseSettings::default() };
+    assert_eq!(m.update(Msg::SetPauseSettings(settings)), Some(Effect::SaveSettings(Settings { pauses: settings })));
+}
+
+#[test]
+fn a_long_pause_is_tightened_with_one_press_and_can_be_put_back() {
+    let mut m = opened();
+    loosely(&mut m);
+    let pauses = long_pauses(&m);
+    let (word, pause) = pauses.iter().find(|(_, p)| p.kind == "long").cloned().expect("the pause before “The cat”");
+    assert_eq!(m.view().editor.unwrap().words[word].raw, "The");
+    let before = m.view().editor.unwrap().edit_duration;
+
+    assert!(matches!(
+        m.update(Msg::ShortenPause {
+            start: pause.start,
+            end: pause.end,
+            keep: None
+        }),
+        Some(Effect::Save(_))
+    ));
+    let editor = m.view().editor.unwrap();
+    let now = &editor.words[word].pauses[0];
+    assert_eq!((now.kind, now.seconds), ("shortened", 0.7));
+    assert!(editor.words[word].mark.is_none(), "a tightened pause is not also a cut");
+    let gone = before - editor.edit_duration;
+    assert!((gone - (pause.seconds - 0.7)).abs() < 0.06, "{gone}");
+    let listed = editor.edits.iter().find(|e| e.kind == "pause").expect("in the list");
+    assert!(listed.label.starts_with("Pause "), "{}", listed.label);
+
+    // Dragged to another length, and then out to the whole pause.
+    m.update(Msg::ShortenPause {
+        start: pause.start,
+        end: pause.end,
+        keep: Some(0.4),
+    });
+    assert_eq!(
+        long_pauses(&m)
+            .iter()
+            .find(|(w, _)| *w == word)
+            .unwrap()
+            .1
+            .seconds,
+        0.4
+    );
+    m.update(Msg::ShortenPause {
+        start: pause.start,
+        end: pause.end,
+        keep: Some(pause.seconds),
+    });
+    assert_eq!(
+        long_pauses(&m)
+            .iter()
+            .find(|(w, _)| *w == word)
+            .unwrap()
+            .1
+            .kind,
+        "long"
+    );
+    m.update(Msg::Undo);
+
+    m.update(Msg::RemoveEdit(listed.id.clone()));
+    assert_eq!(m.view().editor.unwrap().edit_duration, before);
+    m.update(Msg::Undo);
+    assert_eq!(long_pauses(&m).iter().find(|(w, _)| *w == word).unwrap().1.kind, "shortened");
+}
+
+#[test]
+fn shorten_all_tightens_every_long_pause_in_one_step() {
+    let mut m = opened();
+    loosely(&mut m);
+    let long = m.view().editor.unwrap().long_pauses;
+    assert!(long >= 1);
+    assert!(matches!(m.update(Msg::ShortenAllPauses), Some(Effect::Save(_))));
+    let editor = m.view().editor.unwrap();
+    assert_eq!(editor.long_pauses, 0);
+    assert_eq!(editor.edits.iter().filter(|e| e.kind == "pause").count(), long);
+    m.update(Msg::Undo);
+    assert_eq!(m.view().editor.unwrap().long_pauses, long, "one undo takes them all back");
+}
+
+#[test]
+fn speech_the_analysis_missed_is_not_offered_as_a_pause() {
+    let mut m = opened();
+    loosely(&mut m);
+    let (_, pause) = long_pauses(&m).into_iter().find(|(_, p)| p.kind == "long").unwrap();
+    let a = &m.project().unwrap().analysis;
+    let mut envelope = vec![0.01f32; (a.duration / ENVELOPE_SEC) as usize + 1];
+    for r in a.passes.iter().flat_map(|p| &p.words) {
+        for e in &mut envelope[(r.start / ENVELOPE_SEC) as usize..(r.end / ENVELOPE_SEC) as usize] {
+            *e = 0.8;
+        }
+    }
+    m.update(Msg::Envelope(envelope.clone()));
+    assert!(long_pauses(&m).iter().any(|(_, p)| p.start == pause.start), "quiet, so still a pause");
+    let middle = ((pause.start + pause.end) / 2.0 / ENVELOPE_SEC) as usize;
+    for e in &mut envelope[middle - 20..middle + 20] {
+        *e = 0.7;
+    }
+    m.update(Msg::Envelope(envelope));
+    assert!(long_pauses(&m).iter().all(|(_, p)| p.start != pause.start), "something was said in it");
+}
+
+#[test]
+fn an_added_pause_lengthens_the_edit_and_is_listed() {
+    let mut m = opened();
+    let editor = m.view().editor.unwrap();
+    let before = editor.edit_duration;
+    let the = editor.words.iter().position(|w| w.raw == "The").unwrap();
+    let span = editor.words[the].span.unwrap();
+    let at = m.map.to_edit(span.0).unwrap();
+
+    assert!(matches!(m.update(Msg::AddPause { at }), Some(Effect::Save(_))));
+    let editor = m.view().editor.unwrap();
+    assert!((editor.edit_duration - before - 2.0).abs() < 1e-6, "{}", editor.edit_duration - before);
+    let added = editor.words[the].pauses.iter().find(|p| p.kind == "added").expect("shown before “The”");
+    assert_eq!(added.seconds, 2.0);
+    assert!(added.start < span.0, "in the silence before the word");
+    assert!(editor.map.iter().any(|p| p.fill.is_some()));
+
+    m.update(Msg::RemoveEdit(added.edit.clone().unwrap()));
+    assert_eq!(m.view().editor.unwrap().edit_duration, before);
+}
+
+fn misheard() -> Model {
+    let script = "So Mahuika came home. Then Mahuika slept, and Mahuika dreamed.";
+    let (_, analysis) = analyse_said(
+        script,
+        "so maheka came home then maheka slept and maheka dreamed",
+    );
+    let project = Project {
+        script: script.into(),
+        analysis,
+        ..project()
+    };
+    let mut m = Model::new();
+    m.update(Msg::Opened {
+        recording: PathBuf::from("/tmp/take.wav"),
+        project: Some(Box::new(project)),
+    });
+    m
+}
+
+#[test]
+fn a_misheard_word_reads_as_written_and_can_be_taken_back() {
+    let mut m = misheard();
+    let editor = m.view().editor.unwrap();
+    let first = editor
+        .issues
+        .iter()
+        .find(|i| i.heard == "maheka")
+        .expect("the mishearing")
+        .clone();
+    assert_eq!(first.alike, 3, "the same name misheard three times");
+    assert!(
+        m.update(Msg::Resolve {
+            id: first.id.clone(),
+            resolution: Resolution::Misheard
+        })
+        .is_some()
+    );
+    let editor = m.view().editor.unwrap();
+    let word = &editor.words[first.from];
+    assert_eq!(
+        (word.heard.as_deref(), word.class, word.state),
+        (None, None, "read"),
+        "shown as read"
+    );
+    assert_eq!(
+        word.issue.as_deref(),
+        Some(first.id.as_str()),
+        "still found by a click"
+    );
+    let edit = editor
+        .edits
+        .iter()
+        .find(|e| e.id == format!("res:{}", first.id))
+        .expect("listed among the edits");
+    assert_eq!(edit.label, "Read right: “Mahuika”");
+    // The others are still open, and say so.
+    let rest: Vec<_> = editor
+        .issues
+        .iter()
+        .filter(|i| i.heard == "maheka" && i.id != first.id)
+        .collect();
+    assert_eq!(rest.len(), 2);
+    assert!(
+        rest.iter()
+            .all(|i| i.alike == 2 && i.resolution == Resolution::Open)
+    );
+    // The script and the edit are as they were.
+    let p = m.project().unwrap();
+    let doc = leveller_reader::script::ScriptDoc::parse(&p.script);
+    assert_eq!(p.decisions.revised_script(&doc, &p.analysis), p.script);
+    assert!(edit::punch_list(&doc, &p.analysis, &p.decisions).is_empty());
+    m.update(Msg::RemoveEdit(format!("res:{}", first.id)));
+    assert_eq!(
+        m.project().unwrap().decisions.resolution(&first.id),
+        Resolution::Open
+    );
+}
+
+#[test]
+fn one_decision_settles_every_like_mishearing_but_not_one_already_decided() {
+    let mut m = misheard();
+    let ids: Vec<String> = m
+        .view()
+        .editor
+        .unwrap()
+        .issues
+        .iter()
+        .filter(|i| i.heard == "maheka")
+        .map(|i| i.id.clone())
+        .collect();
+    assert_eq!(ids.len(), 3);
+    m.update(Msg::Resolve {
+        id: ids[2].clone(),
+        resolution: Resolution::KeepScript,
+    });
+    assert!(
+        m.update(Msg::ResolveAlike {
+            id: ids[0].clone(),
+            resolution: Resolution::Misheard
+        })
+        .is_some()
+    );
+    let d = &m.project().unwrap().decisions;
+    assert_eq!(d.resolution(&ids[0]), Resolution::Misheard);
+    assert_eq!(d.resolution(&ids[1]), Resolution::Misheard);
+    assert_eq!(
+        d.resolution(&ids[2]),
+        Resolution::KeepScript,
+        "a decision made by hand stands"
+    );
+    // One step back undoes all of them.
+    m.update(Msg::Undo);
+    let d = &m.project().unwrap().decisions;
+    assert_eq!(d.resolution(&ids[1]), Resolution::Open);
+}
