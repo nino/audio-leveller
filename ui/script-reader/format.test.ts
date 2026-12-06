@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { formatDuration, formatTime, passHue, span, wordAt } from "./format";
+import { columnAt, formatDuration, formatOpened, formatTime, passHue } from "./format";
 
 describe("formatTime", () => {
   test("keeps tenths under an hour and drops them over it", () => {
@@ -21,21 +21,19 @@ test("a pass keeps its colour by number", () => {
   expect(passHue(2)).not.toBe(passHue(1));
 });
 
-describe("wordAt", () => {
-  const edges = [0, 25, 60, 100];
-  test("finds the column a point falls in", () => {
-    expect(wordAt(edges, 0)).toBe(0);
-    expect(wordAt(edges, 24.9)).toBe(0);
-    expect(wordAt(edges, 25)).toBe(1);
-    expect(wordAt(edges, 99)).toBe(2);
-  });
-  test("clamps outside the card", () => {
-    expect(wordAt(edges, -10)).toBe(0);
-    expect(wordAt(edges, 140)).toBe(2);
-    expect(wordAt([0], 50)).toBe(0);
-  });
+test("a chapter's last opening reads as a day", () => {
+  const now = new Date(2026, 11, 6, 15, 0).getTime() / 1000;
+  const at = (d: number, h = 10) => new Date(2026, 11, d, h, 0).getTime() / 1000;
+  expect(formatOpened(at(6), now)).toBe("today");
+  expect(formatOpened(at(5, 23), now)).toBe("yesterday");
+  expect(formatOpened(at(2), now)).toBe("Wednesday");
+  expect(formatOpened(new Date(2026, 10, 20).getTime() / 1000, now)).toBe("20 Nov 2026");
 });
 
-test("span covers words from..to", () => {
-  expect(span([0, 25, 60, 100], 1, 3)).toEqual({ left: "25%", width: "75%" });
+test("columnAt finds the take column under a time", () => {
+  const columns: ([number, number] | null)[] = [[1, 2], null, [2, 3.5]];
+  expect(columnAt(columns, 1.5)).toBe(0);
+  expect(columnAt(columns, 2)).toBe(2);
+  expect(columnAt(columns, 3.5)).toBe(null);
+  expect(columnAt(columns, 0.5)).toBe(null);
 });

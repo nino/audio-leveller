@@ -1,6 +1,6 @@
 /**
- * The Script Reader window: the title strip, the toolbar, and one of three
- * screens (setup, the script editor, the retake comper).
+ * The Script Reader window: the title strip, and one of three screens (the
+ * chapters, setting up a new one, the editor).
  *
  * Like the leveller window it holds no state of its own beyond the latest
  * `View` and what is local to a gesture in progress. Every decision is an
@@ -11,9 +11,9 @@
 import { useCallback, useEffect, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { shell, type Input, type View } from "./ipc";
+import { Chapters } from "./Chapters";
 import { Setup } from "./Setup";
 import { Editor } from "./Editor";
-import { Retakes } from "./Retakes";
 
 export type Send = (input: Input) => void;
 
@@ -70,9 +70,9 @@ export function App() {
       <TitleBar name={view?.recordingName ?? null} />
       {view && (
         <>
+          {view.screen === "chapters" && <Chapters view={view} send={send} choose={choose} />}
           {view.screen === "setup" && <Setup view={view} send={send} choose={choose} />}
-          {view.screen === "editor" && view.editor && <Editor view={view} editor={view.editor} send={send} choose={choose} />}
-          {view.screen === "retakes" && view.retakes && <Retakes view={view} retakes={view.retakes} send={send} />}
+          {view.screen === "editor" && view.editor && <Editor view={view} editor={view.editor} send={send} />}
           <Notice text={view.notice} send={send} />
         </>
       )}

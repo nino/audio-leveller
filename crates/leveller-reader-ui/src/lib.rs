@@ -4,28 +4,47 @@
 //! the effects that fall out, which the shell runs (an analysis on a worker
 //! thread, a save, something to play). The frontend draws the [`View`] and
 //! sends [`Input`]s back; everything that decides what an input means — which
-//! issue comes next, whether a pass read the words being taken from it, where
-//! a join can move — is here, where it is tested.
+//! suggestion comes next, whether a pass read the words being taken from it,
+//! where in the recording a stretch of the edit came from — is here, where it
+//! is tested.
+//!
+//! The editor works on the edit, not on the recording. Retakes are comped
+//! from the start, so what plays and what the timeline draws is the chapter
+//! as it would be exported; the recording as it was is one switch away
+//! ([`Hear::Original`]). Times that cross the boundary are in the axis the
+//! person is looking at, and the model maps them back to the recording.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use leveller_io::reader::{Phase, Project};
+use leveller_io::reader::{Phase, Project, Recent};
 use leveller_reader::analysis::{Class, Kind, Overrides};
-use leveller_reader::edit::{self, GroupStatus, Piece, Resolution};
+use leveller_reader::edit::{self, Decisions, EditMap, GroupStatus, Piece, Resolution};
 use leveller_reader::script::ScriptDoc;
+use serde::Serialize;
 
 mod view;
 pub use view::{Input, View};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Screen {
+    /// The chapters opened before, and a way to start a new one.
+    Chapters,
     /// Paste a script, choose a recording.
     Setup,
-    /// The script as a document, with what happened to it.
+    /// The script, the edit, and what the analysis suggests.
     Editor,
-    /// One retake group at a time, as take comping.
-    Retakes,
+}
+
+/// Which timeline the editor shows and plays.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Hear {
+    /// The chapter as it would be exported.
+    #[default]
+    Edit,
+    /// The recording as it was, with what the edit removes marked on it.
+    Original,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -62,6 +81,63 @@ pub enum Effect {
     Play(Playback),
     Stop,
     Export { project: Box<Project>, level: bool },
+    /// Open a recording, or the `.reader` folder of one.
+    Open(PathBuf),
+    /// Read the list of chapters and what each one's project says.
+    ListChapters,
+    /// Take a chapter off the list (the files stay where they are).
+    Forget(PathBuf),
+}
+
+/// A chapter on the chapters screen, summarised from its project.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Chapter {
+    pub recording: String,
+    pub name: String,
+    pub folder: String,
+    /// Seconds since 1970.
+    pub opened: u64,
+    /// The recording is still where it was.
+    pub exists: bool,
+    /// It has been checked against its script.
+    pub checked: bool,
+    pub duration: f64,
+    /// Suggestions not yet looked at, of `total`.
+    pub left: usize,
+    pub total: usize,
+    pub edits: usize,
+}
+
+impl Chapter {
+    pub fn new(recent: &Recent, project: Option<&Project>, exists: bool) -> Self {
+        let path = &recent.recording;
+        let name = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let folder = path
+            .parent()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let project = project.filter(|p| p.is_current());
+        let (left, total, edits) = project.map_or((0, 0, 0), |p| {
+            let doc = p.script_doc();
+            let order = suggestion_order(p, doc.words.len(), &default_hidden());
+            let left = order.iter().filter(|o| o.2).count();
+            (left, order.len(), view::edits(p, &doc).len())
+        });
+        Self {
+            recording: path.to_string_lossy().into_owned(),
+            name,
+            folder,
+            opened: recent.opened,
+            exists,
+            checked: project.is_some(),
+            duration: project.map_or(0.0, |p| p.analysis.duration),
+            left,
+            total,
+            edits,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -73,6 +149,7 @@ pub enum Msg {
     /// The recording's level envelope, once it has been read: the peak of
     /// every [`ENVELOPE_SEC`] of audio, for drawing waveforms.
     Envelope(Vec<f32>),
+    Chapters(Vec<Chapter>),
     ModelInstalled(bool),
     Progress { phase: Phase, fraction: f64 },
     Analysed(Result<Box<Project>, String>),
@@ -85,12 +162,16 @@ pub enum Msg {
     DragOver(bool),
 
     // From the person.
+    ShowChapters,
+    OpenChapter(PathBuf),
+    ForgetChapter(PathBuf),
+    NewChapter,
     SetScript(String),
     Analyse,
     EditScript,
-    Show(Screen),
+    BackToEditor,
     SelectIssue(Option<String>),
-    /// Next or previous issue; `open_only` skips what is decided.
+    /// Next or previous suggestion; `open_only` skips what is decided.
     Step { delta: i32, open_only: bool },
     Resolve { id: String, resolution: Resolution },
     /// Added words were a retake: go back where they start reading the
@@ -99,19 +180,27 @@ pub enum Msg {
     /// A retake group was read once: the later passes are added words.
     NotRetake(usize),
     ToggleFilter(Class),
-    SelectGroup(usize),
-    StepGroup(i32),
     Take { group: usize, member: usize, from: usize, to: usize },
     TakeAll { group: usize, member: usize },
     Nudge { group: usize, at: usize, direction: i32 },
     ResetGroup(usize),
     SetGroupStatus { group: usize, status: GroupStatus },
-    BulkApply,
-    SetFloor(f32),
+    Hear(Hear),
+    /// Cut `from..to` of the timeline shown.
+    Cut { from: f64, to: f64 },
+    /// Put back the hand cuts in `from..to` of the recording.
+    Restore { from: f64, to: f64 },
+    /// Script words `from..to` to record again.
+    Pickup { from: usize, to: usize },
+    /// Take back one of the edits the list shows, by its id.
+    RemoveEdit(String),
+    Undo,
+    Redo,
     PlayIssue(String),
+    /// Play the timeline shown from `seconds` on.
     PlayFrom(f64),
-    PlayComp(usize),
-    PlayJoin { group: usize, at: usize },
+    /// Play `from..to` of the timeline shown.
+    PlayRange { from: f64, to: f64 },
     Stop,
     Export { level: bool },
     DismissNotice,
@@ -119,25 +208,38 @@ pub enum Msg {
 
 /// Resolution of the level envelope the shell sends.
 pub const ENVELOPE_SEC: f64 = 0.01;
-/// Context either side of an issue when it is played.
+/// Context either side of a suggestion when it is played.
 const PRE_ROLL: f64 = 1.5;
+/// How many steps of undo are kept: a session's worth.
+const UNDO_LIMIT: usize = 200;
+
+/// Minor differences are the noise of any reading; the default view is the
+/// work list.
+fn default_hidden() -> BTreeSet<Class> {
+    [Class::Minor].into_iter().collect()
+}
 
 pub struct Model {
     revision: u64,
     screen: Screen,
+    chapters: Vec<Chapter>,
     recording: Option<PathBuf>,
     script: String,
     model_installed: bool,
     status: Status,
     project: Option<Project>,
     doc: Option<ScriptDoc>,
+    /// The edit as it stands, kept beside the decisions it comes from.
+    pieces: Vec<Piece>,
+    map: EditMap,
     envelope: Vec<f32>,
+    hear: Hear,
     selected: Option<String>,
     /// Where a correction was made, to select what it became.
     focus_at: Option<f64>,
     hidden: BTreeSet<Class>,
-    group: usize,
-    floor: f32,
+    undo: Vec<Decisions>,
+    redo: Vec<Decisions>,
     notice: Option<String>,
     export: ExportStatus,
     playing: bool,
@@ -155,21 +257,23 @@ impl Model {
     pub fn new() -> Self {
         Self {
             revision: 0,
-            screen: Screen::Setup,
+            screen: Screen::Chapters,
+            chapters: Vec::new(),
             recording: None,
             script: String::new(),
             model_installed: false,
             status: Status::Idle,
             project: None,
             doc: None,
+            pieces: Vec::new(),
+            map: EditMap::default(),
             envelope: Vec::new(),
+            hear: Hear::Edit,
             selected: None,
             focus_at: None,
-            // Minor differences and fillers are the noise of any reading; the
-            // default view is the work list.
-            hidden: [Class::Minor].into_iter().collect(),
-            group: 0,
-            floor: 0.9,
+            hidden: default_hidden(),
+            undo: Vec::new(),
+            redo: Vec::new(),
             notice: None,
             export: ExportStatus::Idle,
             playing: false,
@@ -188,6 +292,11 @@ impl Model {
 
     pub fn project(&self) -> Option<&Project> {
         self.project.as_ref()
+    }
+
+    /// The recording's peaks, for the webview to draw at any zoom.
+    pub fn envelope(&self) -> &[f32] {
+        &self.envelope
     }
 
     /// The script as it was actually read, where the person accepted the
@@ -216,12 +325,16 @@ impl Model {
                 if self.is_working() {
                     return None;
                 }
+                if self.recording.as_ref() != Some(&recording) {
+                    self.envelope.clear();
+                }
                 self.recording = Some(recording);
-                self.envelope.clear();
                 self.export = ExportStatus::Idle;
                 self.status = Status::Idle;
                 self.selected = None;
-                self.group = 0;
+                self.hear = Hear::Edit;
+                self.undo.clear();
+                self.redo.clear();
                 match project {
                     Some(p) => {
                         self.script = p.script.clone();
@@ -231,6 +344,7 @@ impl Model {
                     None => {
                         self.project = None;
                         self.doc = None;
+                        self.refresh_edit();
                         self.screen = Screen::Setup;
                     }
                 }
@@ -238,6 +352,10 @@ impl Model {
             }
             Msg::Envelope(envelope) => {
                 self.envelope = envelope;
+                None
+            }
+            Msg::Chapters(chapters) => {
+                self.chapters = chapters;
                 None
             }
             Msg::ModelInstalled(installed) => {
@@ -296,6 +414,33 @@ impl Model {
                 None
             }
 
+            Msg::ShowChapters => {
+                if self.is_working() {
+                    return None;
+                }
+                self.screen = Screen::Chapters;
+                Some(Effect::ListChapters)
+            }
+            Msg::OpenChapter(path) => (!self.is_working()).then_some(Effect::Open(path)),
+            Msg::ForgetChapter(path) => {
+                let name = path.to_string_lossy().into_owned();
+                self.chapters.retain(|c| c.recording != name);
+                Some(Effect::Forget(path))
+            }
+            Msg::NewChapter => {
+                if self.is_working() {
+                    return None;
+                }
+                self.recording = None;
+                self.project = None;
+                self.doc = None;
+                self.script.clear();
+                self.envelope.clear();
+                self.status = Status::Idle;
+                self.refresh_edit();
+                self.screen = Screen::Setup;
+                Some(Effect::Stop)
+            }
             Msg::SetScript(text) => {
                 self.script = text;
                 None
@@ -320,9 +465,9 @@ impl Model {
                 self.status = Status::Idle;
                 None
             }
-            Msg::Show(screen) => {
-                if screen == Screen::Setup || self.project.is_some() {
-                    self.screen = screen;
+            Msg::BackToEditor => {
+                if self.project.is_some() {
+                    self.screen = Screen::Editor;
                 }
                 None
             }
@@ -366,20 +511,6 @@ impl Model {
                 }
                 None
             }
-            Msg::SelectGroup(g) => {
-                if self.project.as_ref().is_some_and(|p| g < p.analysis.groups.len()) {
-                    self.group = g;
-                    self.screen = Screen::Retakes;
-                }
-                None
-            }
-            Msg::StepGroup(delta) => {
-                let count = self.groups_len();
-                if count > 0 {
-                    self.group = (self.group as i64 + i64::from(delta)).rem_euclid(count as i64) as usize;
-                }
-                None
-            }
             Msg::Take { group, member, from, to } => self.with_group(group, |p, g, notice| {
                 *notice = p.decisions.take(&p.analysis.passes, &p.analysis.groups[g], member, from, to);
                 true
@@ -405,32 +536,61 @@ impl Model {
                 true
             }),
             Msg::SetGroupStatus { group, status } => {
+                let id = self.project.as_ref()?.analysis.groups.get(group)?.id.clone();
                 let effect = self.with_group(group, |p, g, _| {
-                    p.decisions.set_status(&p.analysis.groups[g], status);
+                    let grp = &p.analysis.groups[g];
+                    // Pressing the status it already has takes it back.
+                    let next = if p.decisions.status(grp) == status { GroupStatus::Open } else { status };
+                    p.decisions.set_status(grp, next);
                     true
                 });
-                if status != GroupStatus::Open {
-                    self.next_open_group();
+                if self.selected.as_deref() == Some(id.as_str()) {
+                    self.step(1, true);
                 }
                 effect
             }
-            Msg::BulkApply => self.bulk_apply(),
-            Msg::SetFloor(floor) => {
-                self.floor = floor.clamp(0.5, 1.0);
-                None
+            Msg::Hear(hear) => {
+                self.hear = hear;
+                self.playing.then_some(Effect::Stop)
             }
+            Msg::Cut { from, to } => {
+                let spans = match self.hear {
+                    Hear::Edit => self.map.sources(from.min(to), from.max(to)),
+                    Hear::Original => vec![(from.min(to), from.max(to))],
+                };
+                if spans.is_empty() {
+                    return None;
+                }
+                self.change(|p, _| {
+                    for &(a, b) in &spans {
+                        p.decisions.cut(a, b);
+                    }
+                    true
+                })
+            }
+            Msg::Restore { from, to } => self.change(|p, notice| {
+                let restored = p.decisions.restore(from.min(to), from.max(to));
+                if !restored {
+                    *notice = Some("Nothing there was cut by hand.".into());
+                }
+                restored
+            }),
+            Msg::Pickup { from, to } => self.change(|p, _| {
+                p.decisions.pickup(from, to);
+                to > from
+            }),
+            Msg::RemoveEdit(id) => self.remove_edit(&id),
+            Msg::Undo => self.step_history(true),
+            Msg::Redo => self.step_history(false),
             Msg::PlayIssue(id) => self.play_issue(&id),
             Msg::PlayFrom(t) => {
-                let end = self.project.as_ref().map_or(t, |p| p.analysis.duration);
-                Some(Effect::Play(Playback::Range { start: t.max(0.0), end }))
+                self.project.as_ref()?;
+                Some(Effect::Play(self.playback(t.max(0.0), f64::INFINITY)))
             }
-            Msg::PlayComp(group) => {
-                let p = self.project.as_ref()?;
-                let g = p.analysis.groups.get(group)?;
-                let pieces = edit::comp_pieces(&p.analysis, g, &p.decisions.owner(g));
-                Some(Effect::Play(Playback::Pieces(pieces)))
+            Msg::PlayRange { from, to } => {
+                self.project.as_ref()?;
+                Some(Effect::Play(self.playback(from.min(to).max(0.0), from.max(to))))
             }
-            Msg::PlayJoin { group, at } => self.play_join(group, at),
             Msg::Stop => Some(Effect::Stop),
             Msg::Export { level } => {
                 if self.is_working() {
@@ -450,41 +610,93 @@ impl Model {
     fn set_project(&mut self, project: Project) {
         self.doc = Some(project.script_doc());
         self.project = Some(project);
-        self.group = 0;
         self.selected = None;
+        self.refresh_edit();
     }
 
-    fn groups_len(&self) -> usize {
-        self.project.as_ref().map_or(0, |p| p.analysis.groups.len())
+    /// Work the edit out again from the decisions.
+    fn refresh_edit(&mut self) {
+        self.pieces = self.project.as_ref().map(|p| p.decisions.pieces(&p.analysis)).unwrap_or_default();
+        self.map = EditMap::new(&self.pieces);
     }
 
-    /// Apply a change to one group's decision, keep the person's note, and
-    /// save if anything changed.
+    /// Change the decisions, keeping what they were for undo, and save if
+    /// anything changed. Corrections to the retakes are not undone this way:
+    /// they run the analysis again, and are taken back from the list of
+    /// edits instead.
+    fn change(&mut self, apply: impl FnOnce(&mut Project, &mut Option<String>) -> bool) -> Option<Effect> {
+        let project = self.project.as_mut()?;
+        let before = project.decisions.clone();
+        let mut notice = None;
+        let changed = apply(project, &mut notice);
+        self.notice = notice;
+        if !changed || project.decisions == before {
+            return None;
+        }
+        self.undo.push(before);
+        if self.undo.len() > UNDO_LIMIT {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+        let effect = Effect::Save(Box::new(project.clone()));
+        self.refresh_edit();
+        Some(effect)
+    }
+
+    /// [`Self::change`] for one group's decision.
     fn with_group(
         &mut self,
         group: usize,
-        change: impl FnOnce(&mut Project, usize, &mut Option<String>) -> bool,
+        apply: impl FnOnce(&mut Project, usize, &mut Option<String>) -> bool,
     ) -> Option<Effect> {
-        let project = self.project.as_mut()?;
-        if group >= project.analysis.groups.len() {
+        if group >= self.project.as_ref()?.analysis.groups.len() {
             return None;
         }
-        self.group = group;
-        let mut notice = None;
-        let changed = change(project, group, &mut notice);
-        self.notice = notice;
-        changed.then(|| Effect::Save(Box::new(project.clone())))
+        self.change(|p, notice| apply(p, group, notice))
     }
 
-    fn next_open_group(&mut self) {
-        let Some(p) = &self.project else { return };
-        let groups = &p.analysis.groups;
-        let n = groups.len();
-        if let Some(k) = (1..=n)
-            .map(|d| (self.group + d) % n)
-            .find(|&k| p.decisions.status(&groups[k]) == GroupStatus::Open)
-        {
-            self.group = k;
+    fn step_history(&mut self, back: bool) -> Option<Effect> {
+        let project = self.project.as_mut()?;
+        let (from, to) = if back { (&mut self.undo, &mut self.redo) } else { (&mut self.redo, &mut self.undo) };
+        let Some(mut decisions) = from.pop() else {
+            self.notice = Some(if back { "Nothing to undo." } else { "Nothing to redo." }.into());
+            return None;
+        };
+        decisions.overrides = project.decisions.overrides.clone();
+        to.push(std::mem::replace(&mut project.decisions, decisions));
+        let effect = Effect::Save(Box::new(project.clone()));
+        self.refresh_edit();
+        Some(effect)
+    }
+
+    fn remove_edit(&mut self, id: &str) -> Option<Effect> {
+        let (kind, rest) = id.split_once(':')?;
+        let index = rest.parse::<usize>().ok();
+        match kind {
+            "cut" => self.change(|p, _| {
+                let Some(i) = index.filter(|&i| i < p.decisions.cuts.len()) else { return false };
+                p.decisions.cuts.remove(i);
+                true
+            }),
+            "pickup" => self.change(|p, _| {
+                let Some(i) = index.filter(|&i| i < p.decisions.pickups.len()) else { return false };
+                p.decisions.pickups.remove(i);
+                true
+            }),
+            "res" => self.change(|p, _| p.decisions.resolutions.remove(rest).is_some()),
+            "group" => self.change(|p, _| p.decisions.groups.remove(rest).is_some()),
+            "retake" | "notRetake" => {
+                let project = self.project.as_ref()?;
+                let mut overrides = project.decisions.overrides.clone();
+                let i = index?;
+                let at = if kind == "retake" {
+                    (i < overrides.retakes.len()).then(|| overrides.retakes.remove(i))?
+                } else {
+                    (i < overrides.not_retakes.len()).then(|| overrides.not_retakes.remove(i).0)?
+                };
+                self.reanalyse(overrides, at)
+            }
+            _ => None,
         }
     }
 
@@ -501,26 +713,27 @@ impl Model {
     }
 
     fn resolve(&mut self, id: &str, resolution: Resolution) -> Option<Effect> {
-        let project = self.project.as_mut()?;
-        let d = project.analysis.divergences.iter().find(|d| d.id == id)?;
+        let d = self.project.as_ref()?.analysis.divergences.iter().find(|d| d.id == id)?;
         if resolution == Resolution::Cut && d.kind != Kind::Insertion {
             self.notice = Some("Only added words can be cut; a misreading needs a new recording.".into());
             return None;
         }
-        if project.decisions.resolution(id) == resolution {
-            project.decisions.resolutions.remove(id);
-        } else {
-            project.decisions.resolutions.insert(id.to_string(), resolution);
-        }
-        let effect = Effect::Save(Box::new(project.clone()));
+        let effect = self.change(|p, _| {
+            if p.decisions.resolution(id) == resolution {
+                p.decisions.resolutions.remove(id);
+            } else {
+                p.decisions.resolutions.insert(id.to_string(), resolution);
+            }
+            true
+        });
         if self.selected.as_deref() == Some(id) {
             self.step(1, true);
         }
-        Some(effect)
+        effect
     }
 
-    /// The issue nearest `at`: the retake group around it if there is one,
-    /// otherwise the divergence starting closest to it.
+    /// The suggestion nearest `at`: the retake group around it if there is
+    /// one, otherwise the divergence starting closest to it.
     fn issue_at(&self, at: f64) -> Option<String> {
         let a = &self.project.as_ref()?.analysis;
         let group = a.groups.iter().find(|g| {
@@ -537,29 +750,10 @@ impl Model {
             .map(|d| d.id.clone())
     }
 
-    /// The issues as the list shows them: live divergences in the classes
-    /// shown, and retake groups, in recording order. `(id, start, open)`.
-    pub(crate) fn issue_order(&self) -> Vec<(String, f64, bool)> {
-        let Some(p) = &self.project else { return Vec::new() };
-        let words = self.doc.as_ref().map_or(0, |d| d.words.len());
-        let owners = p.decisions.owners(&p.analysis, words);
-        let mut out: Vec<(String, f64, bool)> = p
-            .analysis
-            .divergences
-            .iter()
-            .filter(|d| p.decisions.live(d, &owners) && !self.hidden.contains(&d.class))
-            .map(|d| (d.id.clone(), d.start, p.decisions.resolution(&d.id) == Resolution::Open))
-            .collect();
-        for g in &p.analysis.groups {
-            let start = edit::group_region(&p.analysis, g).map_or(0.0, |r| r.0);
-            out.push((g.id.clone(), start, p.decisions.status(g) == GroupStatus::Open));
-        }
-        out.sort_by(|a, b| a.1.total_cmp(&b.1));
-        out
-    }
-
     fn step(&mut self, delta: i32, open_only: bool) {
-        let order = self.issue_order();
+        let Some(p) = &self.project else { return };
+        let words = self.doc.as_ref().map_or(0, |d| d.words.len());
+        let order = suggestion_order(p, words, &self.hidden);
         if order.is_empty() {
             self.selected = None;
             return;
@@ -580,72 +774,112 @@ impl Model {
         // Nothing further that way: the selection stays where it is.
     }
 
-    fn bulk_apply(&mut self) -> Option<Effect> {
-        let floor = self.floor;
-        let project = self.project.as_mut()?;
-        let mut applied = 0;
-        let mut stitched = 0;
-        for g in &project.analysis.groups {
-            if project.decisions.status(g) != GroupStatus::Open || g.confidence < floor || g.doubtful {
-                continue;
+    /// What plays for `from..to` of the timeline shown.
+    fn playback(&self, from: f64, to: f64) -> Playback {
+        match self.hear {
+            Hear::Original => {
+                let end = self.project.as_ref().map_or(to, |p| to.min(p.analysis.duration));
+                Playback::Range { start: from, end }
             }
-            let owner = project.decisions.owner(g);
-            if edit::segments(&owner, g.from).len() > 1 {
-                // Stitched comps stay below any floor until listening tests
-                // show their joins hold up.
-                stitched += 1;
-                continue;
+            Hear::Edit => {
+                let mut pieces = self.map.from(&self.pieces, from);
+                if to.is_finite() {
+                    pieces = until(&pieces, to - from);
+                }
+                Playback::Pieces(pieces)
             }
-            project.decisions.set_status(g, GroupStatus::Applied);
-            applied += 1;
         }
-        self.notice = Some(format!(
-            "Applied {applied} single-take group{}.{}",
-            if applied == 1 { "" } else { "s" },
-            if stitched > 0 {
-                format!(" {stitched} stitched comp{} need{} listening to first.", if stitched == 1 { "" } else { "s" }, if stitched == 1 { "s" } else { "" })
-            } else {
-                String::new()
-            }
-        ));
-        self.next_open_group();
-        (applied > 0).then(|| Effect::Save(Box::new(self.project.clone().expect("a project"))))
     }
 
-    fn play_issue(&mut self, id: &str) -> Option<Effect> {
+    /// A suggestion with a little either side of it, as it sounds in the
+    /// timeline shown: in the edit, a retake plays as its comp.
+    fn play_issue(&self, id: &str) -> Option<Effect> {
         let p = self.project.as_ref()?;
         let (start, end) = if let Some(d) = p.analysis.divergences.iter().find(|d| d.id == id) {
             (d.start, d.end)
         } else {
             let g = p.analysis.groups.iter().find(|g| g.id == id)?;
-            edit::group_region(&p.analysis, g)?
+            match self.hear {
+                Hear::Original => edit::group_region(&p.analysis, g)?,
+                // The comp, from where its first word lands to its last.
+                Hear::Edit => {
+                    let owners = p.decisions.owners(&p.analysis, self.doc.as_ref()?.words.len());
+                    let edit = |w: usize| {
+                        let r = owners[w].and_then(|k| p.analysis.passes[k].read(w))?;
+                        Some((self.map.to_edit(r.start)?, self.map.to_edit(r.end)?))
+                    };
+                    let a = (g.from..g.to).find_map(edit)?.0;
+                    let b = (g.from..g.to).rev().find_map(edit)?.1;
+                    let (a, b) = ((a - PRE_ROLL).max(0.0), b + PRE_ROLL);
+                    return Some(Effect::Play(self.playback(a, b)));
+                }
+            }
         };
-        Some(Effect::Play(Playback::Range {
-            start: (start - PRE_ROLL).max(0.0),
-            end: (end + PRE_ROLL).min(p.analysis.duration),
-        }))
-    }
-
-    /// About three seconds around a join: judging a cut means hearing the
-    /// cut, not the take.
-    fn play_join(&mut self, group: usize, at: usize) -> Option<Effect> {
-        let p = self.project.as_ref()?;
-        let g = p.analysis.groups.get(group)?;
-        let owner = p.decisions.owner(g);
-        let i = at.checked_sub(g.from).filter(|&i| i > 0 && i < owner.len())?;
-        let (left, right) = (owner[i - 1]?, owner[i]?);
-        let lp = &p.analysis.passes[g.passes[left]];
-        let rp = &p.analysis.passes[g.passes[right]];
-        let (l, r) = (lp.read(at - 1)?, rp.read(at)?);
-        Some(Effect::Play(Playback::Pieces(vec![
-            Piece { start: (l.end - PRE_ROLL).max(lp.start.min(l.start)), end: l.end, lead: 0.0, tail: l.gap_after.min(0.4) },
-            Piece { start: r.start, end: (r.start + PRE_ROLL).min(rp.end.max(r.end)), lead: r.gap_before.min(0.4), tail: 0.0 },
-        ])))
+        let (a, b) = match self.hear {
+            Hear::Original => (start, end),
+            // Something the edit removed plays as the place it was removed.
+            Hear::Edit => {
+                let a = edit_time_near(&self.map, start);
+                (a, self.map.to_edit(end).unwrap_or(a).max(a))
+            }
+        };
+        let (a, b) = ((a - PRE_ROLL).max(0.0), b + PRE_ROLL);
+        Some(Effect::Play(self.playback(a, b)))
     }
 
     pub fn view(&self) -> View {
         view::build(self)
     }
+}
+
+/// Where a moment of the recording is in the edit, or where the edit
+/// carries on after it if the edit removed it.
+pub(crate) fn edit_time_near(map: &EditMap, source: f64) -> f64 {
+    map.to_edit(source).unwrap_or_else(|| {
+        map.placed
+            .iter()
+            .filter(|p| p.start >= source)
+            .min_by(|x, y| x.start.total_cmp(&y.start))
+            .map_or(map.duration(), |p| p.at)
+    })
+}
+
+/// The first `length` seconds of a run of pieces.
+fn until(pieces: &[Piece], length: f64) -> Vec<Piece> {
+    let mut left = length;
+    let mut out = Vec::new();
+    for p in pieces {
+        if left <= 0.0 {
+            break;
+        }
+        let len = p.end - p.start;
+        if len <= left {
+            out.push(*p);
+        } else {
+            out.push(Piece { end: p.start + left, tail: 0.0, ..*p });
+        }
+        left -= len;
+    }
+    out
+}
+
+/// The suggestions as the list shows them: live divergences in the classes
+/// shown, and retake groups, in recording order. `(id, start, open)`.
+pub(crate) fn suggestion_order(p: &Project, words: usize, hidden: &BTreeSet<Class>) -> Vec<(String, f64, bool)> {
+    let owners = p.decisions.owners(&p.analysis, words);
+    let mut out: Vec<(String, f64, bool)> = p
+        .analysis
+        .divergences
+        .iter()
+        .filter(|d| p.decisions.live(d, &owners) && !hidden.contains(&d.class))
+        .map(|d| (d.id.clone(), d.start, p.decisions.resolution(&d.id) == Resolution::Open))
+        .collect();
+    for g in &p.analysis.groups {
+        let start = edit::group_region(&p.analysis, g).map_or(0.0, |r| r.0);
+        out.push((g.id.clone(), start, p.decisions.status(g) == GroupStatus::Open));
+    }
+    out.sort_by(|a, b| a.1.total_cmp(&b.1));
+    out
 }
 
 #[cfg(test)]

@@ -1,37 +1,178 @@
 /**
- * The script editor: the author's text as a document, marked with what the
- * reading did to it, the recording underneath on one timeline, and the list
- * of things to decide down the side.
+ * The editor: the script as a document marked with what the reading and the
+ * edit did to it, what the analysis suggests down the side with the edits
+ * made so far, and the timeline underneath.
  *
- * Keys: ⇥ / ⇧⇥ next and previous open issue, j / k next and previous issue,
- * space plays the selected issue (or stops), a accepts the reading, s keeps
- * the script (records it again), i ignores, x cuts added words, ⏎ opens a
- * retake group.
+ * The text and the timeline share one cursor and one selection. A click puts
+ * the cursor down and plays nothing; space plays from the cursor (or the
+ * selection), on whichever timeline is shown: the edit, or the recording as
+ * it was. Any stretch can be cut; what the analysis noticed is a list of
+ * suggestions, not a list of chores.
+ *
+ * Keys: space play or stop, ← → word by word, ⌫ cut the selection, p send it
+ * to the pick-up list, o hear the original or the edit, ⌘Z ⇧⌘Z undo and redo,
+ * ⇥ ⇧⇥ next and previous open suggestion, j k next and previous suggestion,
+ * and on a suggestion a, s, i, x, k, r, n as its buttons say.
  */
 
-import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
-import { shell, type EditorView, type IssueView, type Resolution, type View, type WordView } from "./ipc";
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
+import {
+  shell,
+  type EditorView,
+  type EditView,
+  type IssueView,
+  type Resolution,
+  type View,
+  type WordView,
+} from "./ipc";
 import { typingIn, usePlayhead, type Send } from "./App";
-import { classColor, formatDuration, formatTime, passHue, pluralize } from "./format";
+import { classColor, formatDuration, formatTime, pluralize } from "./format";
+import { axisOf, nearestOnAxis, wordAt, wordPositions, wordsRange } from "./geometry";
+import { folderSpan, Timeline, type Reveal, type Selection } from "./Timeline";
 
 interface Props {
   view: View;
   editor: EditorView;
   send: Send;
-  choose: (script: boolean) => void;
+}
+
+/** The recording's peaks, fetched again whenever the shell has new ones. */
+function useEnvelope(recording: string | null, count: number): Uint8Array | null {
+  const [envelope, setEnvelope] = useState<Uint8Array | null>(null);
+  useEffect(() => {
+    if (count === 0) {
+      setEnvelope(null);
+      return;
+    }
+    let live = true;
+    shell
+      .envelope()
+      .then((bytes) => live && setEnvelope(bytes))
+      .catch((error: unknown) => console.error(error));
+    return () => {
+      live = false;
+    };
+  }, [recording, count]);
+  return envelope;
 }
 
 export function Editor({ view, editor, send }: Props) {
+  const axis = useMemo(() => axisOf(editor), [editor.hear, editor.map, editor.duration, editor.editDuration]);
+  const positions = useMemo(() => wordPositions(editor.words, axis), [editor.words, axis]);
+  const envelope = useEnvelope(view.recording, editor.envelope);
+  const source = usePlayhead();
+  const playhead = source === null ? null : axis.toAxis(source);
+
+  // The cursor is kept as a time in the recording, so it stays on the same
+  // word when the timeline switches between the edit and the original.
+  const [cursorSource, setCursorSource] = useState(0);
+  const cursor = nearestOnAxis(axis, editor.map, cursorSource);
+  const setCursor = useCallback((t: number) => setCursorSource(axis.toSource(t)), [axis]);
+  const [selection, setSelection] = useState<Selection | null>(null);
+  const [focusEdit, setFocusEdit] = useState<string | null>(null);
+  const [showExport, setShowExport] = useState(false);
+  const [reveal, setReveal] = useState<Reveal | null>(null);
+  const revealAt = useCallback(
+    (t: number, until?: number) => setReveal((r) => ({ t, until, key: (r?.key ?? 0) + 1 })),
+    [],
+  );
+
+  // A selection is on one timeline; switching drops it, and brings the
+  // cursor into view on the other.
+  useEffect(() => {
+    setSelection(null);
+    revealAt(nearestOnAxis(axis, editor.map, cursorSource));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editor.hear]);
+
   const selected = editor.issues.find((i) => i.id === editor.selected) ?? null;
-  const playhead = usePlayhead();
+  // Choosing a suggestion moves the cursor to it, so space plays it.
+  useEffect(() => {
+    if (!selected) return;
+    // A retake opens out its takes in the timeline.
+    const folder = selected.group != null ? editor.takes[selected.group] : undefined;
+    const range = axis.edit && folder ? folderSpan(folder) : null;
+    const t = range ? range[0] : nearestOnAxis(axis, editor.map, selected.start);
+    setCursorSource(axis.toSource(t));
+    revealAt(t, range?.[1]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editor.selected]);
+
+  const play = useCallback(() => {
+    if (view.playing) send({ kind: "stop" });
+    else if (selection && selection.to > selection.from) send({ kind: "playRange", from: selection.from, to: selection.to });
+    else send({ kind: "playFrom", seconds: cursor });
+  }, [view.playing, selection, cursor, send]);
+
+  const cut = useCallback(() => {
+    if (!selection || selection.to - selection.from < 0.01) return;
+    send({ kind: "cut", from: selection.from, to: selection.to });
+    setCursor(selection.from);
+    setSelection(null);
+  }, [selection, send, setCursor]);
+
+  const pickup = useCallback(() => {
+    if (!selection?.words) return;
+    const [a, b] = selection.words;
+    send({ kind: "pickup", from: Math.min(a, b), to: Math.max(a, b) + 1 });
+  }, [selection, send]);
+
+  // On the original, a selection over hand cuts can put them back.
+  const restorable =
+    !axis.edit && selection !== null && editor.cuts.some(([a, b]) => a < selection.to && b > selection.from);
+
+  const moveWord = (delta: number) => {
+    const here = wordAt(positions, cursor + 1e-3);
+    let i = here ?? (delta > 0 ? -1 : positions.length);
+    do i += delta;
+    while (i >= 0 && i < positions.length && !positions[i]);
+    const p = positions[i];
+    if (p) {
+      setSelection(null);
+      setCursor(p[0]);
+      revealAt(p[0]);
+    }
+  };
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (typingIn(e.target) || e.metaKey || e.ctrlKey) return;
+      if (typingIn(e.target)) return;
+      if (e.metaKey || e.ctrlKey) {
+        if (e.key.toLowerCase() === "z") {
+          send({ kind: e.shiftKey ? "redo" : "undo" });
+          e.preventDefault();
+        }
+        return;
+      }
       const resolve = (resolution: Resolution) => {
         if (selected?.kind === "divergence") send({ kind: "resolve", id: selected.id, resolution });
       };
+      const group = selected?.kind === "retake" ? selected.group : null;
       switch (e.key) {
+        case " ":
+          play();
+          break;
+        case "ArrowLeft":
+          moveWord(-1);
+          break;
+        case "ArrowRight":
+          moveWord(1);
+          break;
+        case "Home":
+          setSelection(null);
+          setCursor(0);
+          revealAt(0);
+          break;
+        case "Backspace":
+        case "Delete":
+          cut();
+          break;
+        case "p":
+          pickup();
+          break;
+        case "o":
+          send({ kind: "hear", hear: axis.edit ? "original" : "edit" });
+          break;
         case "Tab":
           send({ kind: "step", delta: e.shiftKey ? -1 : 1, openOnly: true });
           break;
@@ -40,15 +181,15 @@ export function Editor({ view, editor, send }: Props) {
           send({ kind: "step", delta: 1, openOnly: false });
           break;
         case "k":
+          if (group != null) send({ kind: "setGroupStatus", group, status: "rejected" });
+          else send({ kind: "step", delta: -1, openOnly: false });
+          break;
         case "ArrowUp":
           send({ kind: "step", delta: -1, openOnly: false });
           break;
-        case " ":
-          if (view.playing) send({ kind: "stop" });
-          else if (selected) send({ kind: "playIssue", id: selected.id });
-          break;
         case "a":
-          resolve("acceptRead");
+          if (group != null) send({ kind: "setGroupStatus", group, status: "applied" });
+          else resolve("acceptRead");
           break;
         case "s":
           resolve("keepScript");
@@ -63,13 +204,12 @@ export function Editor({ view, editor, send }: Props) {
           if (selected?.canRetake) send({ kind: "markRetake", id: selected.id });
           break;
         case "n":
-          if (selected?.kind === "retake" && selected.group != null) send({ kind: "notRetake", group: selected.group });
-          break;
-        case "Enter":
-          if (selected?.group != null) send({ kind: "selectGroup", group: selected.group });
+          if (group != null) send({ kind: "notRetake", group });
           break;
         case "Escape":
-          send(view.playing ? { kind: "stop" } : { kind: "selectIssue", id: null });
+          if (view.playing) send({ kind: "stop" });
+          else if (selection) setSelection(null);
+          else send({ kind: "selectIssue", id: null });
           break;
         default:
           return;
@@ -78,95 +218,281 @@ export function Editor({ view, editor, send }: Props) {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [selected, view.playing, send]);
+  });
 
-  const groups = editor.issues.filter((i) => i.kind === "retake");
-  const openGroups = groups.filter((g) => g.status === "open").length;
+  const shownTime = playhead ?? cursor;
 
   return (
     <>
       <div className="toolbar">
-        <button className="aqua-button small" onClick={() => send({ kind: "editScript" })}>
-          ← Script
+        <button className="aqua-button small" onClick={() => send({ kind: "showChapters" })}>
+          ‹ Chapters
         </button>
-        <div className="segmented">
-          <button className="seg on">Script</button>
+        <b className="chapter-name">{view.recordingName?.replace(/\.wav$/i, "")}</b>
+        <div className="transport-buttons">
           <button
-            className="seg"
-            disabled={groups.length === 0}
-            onClick={() => send({ kind: "show", screen: "retakes" })}
+            className="aqua-button small"
+            aria-label="Back to the start"
+            title="Back to the start (Home)"
+            onClick={() => {
+              setSelection(null);
+              setCursor(0);
+              revealAt(0);
+            }}
           >
-            Retakes{openGroups ? ` (${openGroups})` : ""}
+            ⏮
+          </button>
+          <button className="aqua-button play" aria-label={view.playing ? "Stop" : "Play"} title="Play from the cursor (space)" onClick={play}>
+            {view.playing ? "■" : "▶"}
+          </button>
+        </div>
+        <span className="timecode">
+          {formatTime(shownTime)}
+          <span className="dim"> / {formatTime(axis.duration)}</span>
+        </span>
+        <div className="segmented" title="Hear the edit, or the recording as it was (o)">
+          <button className={`seg ${axis.edit ? "on" : ""}`} onClick={() => send({ kind: "hear", hear: "edit" })}>
+            Edit
+          </button>
+          <button className={`seg ${axis.edit ? "" : "on"}`} onClick={() => send({ kind: "hear", hear: "original" })}>
+            Original
           </button>
         </div>
         <span className="spacer" />
-        <span className="hint small">
-          {pluralize(editor.open, "open issue")} · {pluralize(editor.resolved, "decided", "decided")}
-        </span>
-        <button
-          className="aqua-button small"
-          onClick={() => send(view.playing ? { kind: "stop" } : { kind: "playFrom", seconds: playhead ?? 0 })}
-        >
-          {view.playing ? "■ Stop" : "▶ Play"}
+        <button className="aqua-button small" disabled={!editor.canUndo} title="Undo (⌘Z)" onClick={() => send({ kind: "undo" })}>
+          ↶ Undo
         </button>
+        <button className="aqua-button small" disabled={!editor.canRedo} title="Redo (⇧⌘Z)" onClick={() => send({ kind: "redo" })}>
+          ↷ Redo
+        </button>
+        <button className="aqua-button small" onClick={() => send({ kind: "editScript" })}>
+          Script…
+        </button>
+        <button className={`aqua-button small ${showExport ? "pressed" : ""}`} onClick={() => setShowExport((s) => !s)}>
+          Export…
+        </button>
+        {showExport && <Export view={view} editor={editor} send={send} onClose={() => setShowExport(false)} />}
       </div>
-      <div className="content editor">
-        <div className="cols">
-          <div className="main-col">
-            <Script editor={editor} send={send} />
-            <Transport editor={editor} playhead={playhead} send={send} />
-          </div>
-          <div className="rail">
-            <Issues editor={editor} send={send} />
-            {selected && <Detail issue={selected} playing={view.playing} send={send} />}
-            <Export view={view} editor={editor} send={send} />
-          </div>
+      <div className="editor-body">
+        <div className="text-col">
+          <SelectionBar
+            selection={selection}
+            restorable={restorable}
+            playing={view.playing}
+            onPlay={play}
+            onCut={cut}
+            onPickup={pickup}
+            onRestore={() => {
+              if (selection) send({ kind: "restore", from: selection.from, to: selection.to });
+            }}
+            onClear={() => setSelection(null)}
+          />
+          <Script
+            editor={editor}
+            positions={positions}
+            cursor={cursor}
+            playhead={playhead}
+            selection={selection}
+            onCursor={(t) => {
+              setSelection(null);
+              setCursor(t);
+              revealAt(t);
+            }}
+            onSelect={(s) => {
+              setSelection(s);
+              if (s) revealAt(s.from);
+            }}
+            onMark={setFocusEdit}
+            send={send}
+          />
+        </div>
+        <div className="side">
+          <Suggestions editor={editor} selected={selected} playing={view.playing} send={send} />
+          <Edits
+            edits={editor.edits}
+            focus={focusEdit}
+            onGo={(edit) => {
+              setFocusEdit(edit.id);
+              const t = nearestOnAxis(axis, editor.map, edit.at);
+              setSelection(null);
+              setCursor(t);
+              revealAt(t);
+            }}
+            send={send}
+          />
         </div>
       </div>
+      <Timeline
+        editor={editor}
+        axis={axis}
+        envelope={envelope}
+        positions={positions}
+        cursor={cursor}
+        playhead={playhead}
+        selection={selection}
+        reveal={reveal}
+        onCursor={setCursor}
+        onSelect={setSelection}
+        send={send}
+      />
     </>
   );
 }
 
-/** The script as the author wrote it, marked. */
-function Script({ editor, send }: { editor: EditorView; send: Send }) {
-  const box = useRef<HTMLDivElement>(null);
-  // Keep the selected issue in view as the keys walk through them.
-  useEffect(() => {
-    const el = box.current?.querySelector(".w.sel");
-    el?.scrollIntoView({ block: "nearest", behavior: "smooth" });
-  }, [editor.selected]);
+function SelectionBar(props: {
+  selection: Selection | null;
+  restorable: boolean;
+  playing: boolean;
+  onPlay: () => void;
+  onCut: () => void;
+  onPickup: () => void;
+  onRestore: () => void;
+  onClear: () => void;
+}) {
+  const s = props.selection;
+  return (
+    <div className="selbar">
+      {s ? (
+        <>
+          <span className="mono">
+            {formatTime(s.from)}–{formatTime(s.to)}
+            <span className="dim"> ({formatDuration(s.to - s.from)})</span>
+          </span>
+          <button className="aqua-button small" onClick={props.onPlay}>
+            {props.playing ? "■" : "▶"} <kbd>space</kbd>
+          </button>
+          <button className="aqua-button small" onClick={props.onCut}>
+            Cut <kbd>⌫</kbd>
+          </button>
+          {s.words && (
+            <button className="aqua-button small" onClick={props.onPickup} title="Record these words again">
+              Pick-up <kbd>p</kbd>
+            </button>
+          )}
+          {props.restorable && (
+            <button className="aqua-button small" onClick={props.onRestore}>
+              Put back what was cut here
+            </button>
+          )}
+          <button className="aqua-button small" onClick={props.onClear}>
+            ✕
+          </button>
+        </>
+      ) : null}
+    </div>
+  );
+}
 
-  const onClick = (word: WordView) => (e: MouseEvent) => {
-    e.stopPropagation();
+/** The script as the author wrote it, marked. */
+function Script(props: {
+  editor: EditorView;
+  positions: ([number, number] | null)[];
+  cursor: number;
+  playhead: number | null;
+  selection: Selection | null;
+  onCursor: (t: number) => void;
+  onSelect: (s: Selection | null) => void;
+  onMark: (edit: string | null) => void;
+  send: Send;
+}) {
+  const { editor, positions, selection, send } = props;
+  const box = useRef<HTMLDivElement>(null);
+  const cursorWord = wordAt(positions, props.cursor + 1e-3);
+  const playingWord = props.playhead === null ? null : wordAt(positions, props.playhead);
+  const drag = useRef<{ anchor: number; moved: boolean } | null>(null);
+
+  // Keep the word being played, or the selected suggestion, in view.
+  useEffect(() => {
+    box.current?.querySelector(".w.play")?.scrollIntoView({ block: "nearest" });
+  }, [playingWord]);
+  useEffect(() => {
+    box.current?.querySelector(".w.sel, .ins.sel")?.scrollIntoView({ block: "center", behavior: "smooth" });
+  }, [editor.selected]);
+  useEffect(() => {
+    const up = () => (drag.current = null);
+    window.addEventListener("mouseup", up);
+    return () => window.removeEventListener("mouseup", up);
+  }, []);
+
+  const selectWords = (a: number, b: number) => {
+    const range = wordsRange(positions, a, b);
+    props.onSelect(range ? { from: range[0], to: range[1], words: [Math.min(a, b), Math.max(a, b)] } : { from: 0, to: 0, words: [Math.min(a, b), Math.max(a, b)] });
+  };
+
+  const onDown = (i: number) => (e: MouseEvent) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    if (e.shiftKey && (selection?.words || cursorWord !== null)) {
+      const anchor = selection?.words ? selection.words[0] : (cursorWord ?? i);
+      selectWords(anchor, i);
+      drag.current = { anchor, moved: true };
+      return;
+    }
+    drag.current = { anchor: i, moved: false };
+  };
+  const onEnter = (i: number) => () => {
+    const d = drag.current;
+    if (!d || (!d.moved && d.anchor === i)) return;
+    d.moved = true;
+    selectWords(d.anchor, i);
+  };
+  const onUp = (word: WordView, i: number) => () => {
+    const d = drag.current;
+    if (!d || d.moved) return;
+    drag.current = null;
+    const p = positions[i];
+    if (p) props.onCursor(p[0]);
+    else props.onSelect(null);
     if (word.issue) send({ kind: "selectIssue", id: word.issue });
-    else if (word.group != null) send({ kind: "selectGroup", group: word.group });
-    else if (word.at != null) send({ kind: "playFrom", seconds: word.at });
+    else if (word.group != null) {
+      const folder = editor.takes[word.group];
+      if (folder) send({ kind: "selectIssue", id: folder.id });
+    }
+  };
+
+  const inSelection = (i: number) => {
+    const w = selection?.words;
+    return w ? i >= w[0] && i <= w[1] : false;
   };
 
   return (
     <div className="script" ref={box}>
       {editor.words.map((word, i) => {
-        // States and classes are prefixed: bare names like "issue" are taken by
-        // the rail's own rows.
         const classes = ["w", `s-${word.state}`];
         if (word.class) classes.push(`c-${word.class}`);
-        // A word that only has added words before it carries their issue, so a
-        // click on it finds them, but only the added words light up.
         if (word.issue && word.issue === editor.selected && word.class !== null) classes.push("sel");
         if (word.wildcard) classes.push("wild");
+        if (word.pickup) classes.push("pickup");
+        if (inSelection(i)) classes.push("chosen");
+        if (i === playingWord) classes.push("play");
+        if (i === cursorWord && props.playhead === null && !selection) classes.push("cur");
         return (
           <span key={i}>
             {word.before}
+            {word.mark && <Mark mark={word.mark} onMark={props.onMark} />}
             {word.inserted && (
               <span
-                className={`ins ${word.issue === editor.selected ? "sel" : ""}`}
-                title={`Added: “${word.inserted}”`}
-                onClick={onClick(word)}
+                className={`ins ${word.issue === editor.selected ? "sel" : ""} ${word.insertedCut ? "gone" : ""}`}
+                title={word.insertedCut ? `Cut: “${word.inserted}”` : `Added: “${word.inserted}”`}
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  if (word.issue) send({ kind: "selectIssue", id: word.issue });
+                }}
               >
                 {word.inserted}
               </span>
             )}
-            <span className={classes.join(" ")} onClick={onClick(word)} title={word.heard ? `Heard “${word.heard}”` : undefined}>
+            <span
+              className={classes.join(" ")}
+              onMouseDown={onDown(i)}
+              onMouseEnter={onEnter(i)}
+              onMouseUp={onUp(word, i)}
+              onDoubleClick={() => {
+                const p = positions[i];
+                if (p) send({ kind: "playFrom", seconds: p[0] });
+              }}
+              title={word.heard ? `Heard “${word.heard}”` : word.state === "cut" ? "Cut from the edit" : undefined}
+            >
               {word.heard !== null && <span className="ghost">{word.heard || "—"}</span>}
               {word.raw}
             </span>
@@ -178,118 +504,57 @@ function Script({ editor, send }: { editor: EditorView; send: Send }) {
   );
 }
 
-/**
- * The whole recording: the waveform, with the problems on it, and above it
- * the ribbon, which plots where in the script each pass was against time.
- * A retake shows as the ribbon stepping back; a skip as it jumping forward.
- */
-function Transport({ editor, playhead, send }: { editor: EditorView; playhead: number | null; send: Send }) {
-  const duration = Math.max(editor.duration, 1e-6);
-  const x = useMemo(() => (t: number) => (t / duration) * 1000, [duration]);
-  const wave = useMemo(() => {
-    const n = editor.overview.length;
-    if (n === 0) return "";
-    return editor.overview
-      .map(([lo, hi], i) => {
-        const px = ((i + 0.5) / n) * 1000;
-        return `M${px.toFixed(1)},${(40 - hi * 38).toFixed(1)}V${(40 - lo * 38).toFixed(1)}`;
-      })
-      .join("");
-  }, [editor.overview]);
-  const ribbon = useMemo(() => {
-    const words = Math.max(1, editor.wordCount);
-    return editor.ribbon.map((points) =>
-      points.map(([t, w]) => `${x(t).toFixed(1)},${(92 - (w / words) * 86).toFixed(1)}`).join(" "),
-    );
-  }, [editor.ribbon, editor.wordCount, x]);
+const MARK_TITLES: Record<string, string> = {
+  cut: "Cut here",
+  added: "Added words cut here",
+  retake: "Earlier takes cut here",
+  join: "Two takes joined here",
+};
 
-  const seek = (e: MouseEvent<SVGSVGElement>) => {
-    const rect = e.currentTarget.getBoundingClientRect();
-    const t = ((e.clientX - rect.left) / rect.width) * duration;
-    send({ kind: "playFrom", seconds: Math.max(0, t) });
-  };
-
+/** Where the edit takes something out of the text: a seam to listen to. */
+function Mark({ mark, onMark }: { mark: NonNullable<WordView["mark"]>; onMark: (edit: string | null) => void }) {
+  const label = mark.kind === "join" ? "⋮" : `✂ ${mark.seconds < 10 ? mark.seconds.toFixed(1) : Math.round(mark.seconds)}s`;
   return (
-    <div className="transport">
-      <div className="ribbonwrap">
-        <svg className="ribbon" viewBox="0 0 1000 96" preserveAspectRatio="none" onClick={seek}>
-          {ribbon.map((points, k) => (
-            <polyline
-              key={k}
-              points={points}
-              fill="none"
-              stroke={passHue(k + 1)}
-              strokeWidth="2"
-              vectorEffect="non-scaling-stroke"
-            />
-          ))}
-          {playhead !== null && <line x1={x(playhead)} x2={x(playhead)} y1="0" y2="96" className="playhead-line" />}
-        </svg>
-        <svg className="wave" viewBox="0 0 1000 80" preserveAspectRatio="none" onClick={seek}>
-          <path d={wave} stroke="#41618f" strokeWidth="1" vectorEffect="non-scaling-stroke" opacity="0.85" />
-          {editor.issues.map((issue) => (
-            <rect
-              key={issue.id}
-              x={x(issue.start)}
-              width={Math.max(1.5, x(issue.end) - x(issue.start))}
-              y={issue.id === editor.selected ? 0 : 66}
-              height={issue.id === editor.selected ? 80 : 14}
-              fill={classColor(issue.kind === "retake" ? "retake" : issue.class)}
-              opacity={issue.id === editor.selected ? 0.35 : 0.85}
-            />
-          ))}
-          {playhead !== null && <line x1={x(playhead)} x2={x(playhead)} y1="0" y2="80" className="playhead-line" />}
-        </svg>
-      </div>
-      <div className="tcontrols">
-        <span className="time">
-          {formatTime(playhead ?? 0)} / {formatTime(editor.duration)}
-        </span>
-        <span className="hint small">
-          {editor.ribbon.length > 1 ? `${editor.ribbon.length} passes` : "one pass"} · heard{" "}
-          {Math.round(editor.clarity * 100)}% clearly
-          {editor.unreadWords > 0 && ` · ${pluralize(editor.unreadWords, "word")} never read`}
-        </span>
-        <span className="legend">
-          {(["misreading", "disfluency", "minor", "retake"] as const).map((k) => (
-            <span key={k}>
-              <span className="sw" style={{ background: classColor(k) }} />
-              {k}
-            </span>
-          ))}
-        </span>
-      </div>
-    </div>
+    <span
+      className={`mark m-${mark.kind}`}
+      title={`${MARK_TITLES[mark.kind] ?? ""}${mark.seconds > 0 ? `: ${formatDuration(mark.seconds)}` : ""}`}
+      onMouseDown={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        onMark(mark.edit);
+      }}
+    >
+      {label}
+    </span>
   );
 }
 
-function Issues({ editor, send }: { editor: EditorView; send: Send }) {
+function Suggestions({ editor, selected, playing, send }: { editor: EditorView; selected: IssueView | null; playing: boolean; send: Send }) {
   const list = useRef<HTMLUListElement>(null);
   useEffect(() => {
     list.current?.querySelector(".issue.sel")?.scrollIntoView({ block: "nearest" });
   }, [editor.selected]);
   return (
-    <section className="panel metal-inset">
-      <h2>To decide</h2>
+    <section className="panel metal-inset suggestions">
+      <div className="row-between">
+        <h2>Suggestions</h2>
+        <span className="hint small">{editor.open ? `${editor.open} to look at` : "all looked at"}</span>
+      </div>
       <div className="filters">
         {editor.filters
           .filter((f) => f.count > 0)
           .map((f) => (
-            <button
-              key={f.class}
-              className={`chip ${f.shown ? "on" : ""}`}
-              onClick={() => send({ kind: "toggleFilter", class: f.class })}
-            >
+            <button key={f.class} className={`chip ${f.shown ? "on" : ""}`} onClick={() => send({ kind: "toggleFilter", class: f.class })}>
               {f.label} {f.count}
             </button>
           ))}
       </div>
       {editor.issues.length === 0 ? (
-        <p className="hint">Nothing to decide: the recording reads the script as written.</p>
+        <p className="hint">The recording reads the script as written.</p>
       ) : (
         <ul className="issues" ref={list}>
           {editor.issues.map((issue) => (
-            <IssueRow key={issue.id} issue={issue} selected={issue.id === editor.selected} send={send} />
+            <IssueRow key={issue.id} issue={issue} open={issue.id === selected?.id} playing={playing} send={send} />
           ))}
         </ul>
       )}
@@ -301,24 +566,6 @@ function decided(issue: IssueView): boolean {
   return issue.status ? issue.status !== "open" : issue.resolution !== "open";
 }
 
-function IssueRow({ issue, selected, send }: { issue: IssueView; selected: boolean; send: Send }) {
-  const color = classColor(issue.kind === "retake" ? "retake" : issue.class);
-  return (
-    <li
-      className={`issue ${selected ? "sel" : ""} ${decided(issue) ? "resolved" : ""}`}
-      onClick={() => send({ kind: "selectIssue", id: issue.id })}
-      onDoubleClick={() => send({ kind: "playIssue", id: issue.id })}
-    >
-      <span className="at">{formatTime(issue.start)}</span>
-      <span className="what">
-        <span className="kindbar" style={{ background: color }} />
-        <b>{issue.label}</b> {summary(issue)}
-      </span>
-      <span className="conf">{Math.round(issue.confidence * 100)}</span>
-    </li>
-  );
-}
-
 function summary(issue: IssueView): string {
   if (issue.kind === "retake") return `“${issue.expected.slice(0, 40)}${issue.expected.length > 40 ? "…" : ""}”`;
   if (!issue.expected) return `“${issue.heard}”`;
@@ -326,119 +573,149 @@ function summary(issue: IssueView): string {
   return `“${issue.expected}” → “${issue.heard}”`;
 }
 
-const RESOLUTIONS: { resolution: Resolution; label: string; key: string; title: string }[] = [
-  { resolution: "acceptRead", label: "Keep the reading", key: "a", title: "The reading is fine: change the script to match it" },
-  { resolution: "keepScript", label: "Record again", key: "s", title: "The script is right: add this to the list of pick-ups" },
-  { resolution: "ignore", label: "Ignore", key: "i", title: "Not a problem: leave both as they are" },
-];
-
-function Detail({ issue, playing, send }: { issue: IssueView; playing: boolean; send: Send }) {
-  if (issue.kind === "retake") {
-    return (
-      <section className="panel glass detail">
-        <h2>Retake</h2>
-        <p className="quote">“{issue.expected}”</p>
-        <p className="hint small">{issue.why}</p>
-        <div className="row">
-          <span>status</span>
-          <span className={`badge ${issue.status ?? ""}`}>{issue.status}</span>
-        </div>
-        <div className="acts">
-          <button className="aqua-button small" onClick={() => send(playing ? { kind: "stop" } : { kind: "playIssue", id: issue.id })}>
-            {playing ? "■" : "▶"} <kbd>space</kbd>
-          </button>
-          <button
-            className="aqua-button small primary"
-            onClick={() => issue.group != null && send({ kind: "selectGroup", group: issue.group })}
-          >
-            Compare the passes <kbd>⏎</kbd>
-          </button>
-          <button
-            title="These were read once: treat the later reading as added words"
-            className="aqua-button small"
-            onClick={() => issue.group != null && send({ kind: "notRetake", group: issue.group })}
-          >
-            Not a retake <kbd>n</kbd>
-          </button>
-        </div>
-      </section>
-    );
-  }
+function IssueRow({ issue, open, playing, send }: { issue: IssueView; open: boolean; playing: boolean; send: Send }) {
+  const color = classColor(issue.kind === "retake" ? "retake" : issue.class);
   return (
-    <section className="panel glass detail">
-      <h2>{issue.label}</h2>
-      <div className="heard">
-        {issue.expected && <span className="a">{issue.expected}</span>} {issue.heard && <span className="b">{issue.heard}</span>}
-        {!issue.heard && <span className="dim"> (not read)</span>}
-      </div>
-      <p className="hint small">{issue.why}</p>
-      <div className="row">
-        <span>at</span>
-        <span className="mono">
-          {formatTime(issue.start)}–{formatTime(issue.end)}
+    <li className={`issue ${open ? "sel" : ""} ${decided(issue) ? "resolved" : ""}`}>
+      <div className="issue-line" onClick={() => send({ kind: "selectIssue", id: open ? null : issue.id })}>
+        <span className="at">{formatTime(issue.start)}</span>
+        <span className="what">
+          <span className="kindbar" style={{ background: color }} />
+          <b>{issue.label}</b> {summary(issue)}
         </span>
       </div>
-      <div className="row">
-        <span>confidence</span>
-        <span className="mono">{Math.round(issue.confidence * 100)}%</span>
-      </div>
+      {open && <IssueActions issue={issue} playing={playing} send={send} />}
+    </li>
+  );
+}
+
+interface Action {
+  label: string;
+  key: string;
+  pressed: boolean;
+  input: Parameters<Send>[0];
+  title?: string;
+}
+
+function actionsFor(issue: IssueView): Action[] {
+  if (issue.kind === "retake" && issue.group != null) {
+    const group = issue.group;
+    return [
+      { label: "Sounds right", key: "a", pressed: issue.status === "applied", input: { kind: "setGroupStatus", group, status: "applied" } },
+      {
+        label: "Keep every take",
+        key: "k",
+        pressed: issue.status === "rejected",
+        input: { kind: "setGroupStatus", group, status: "rejected" },
+        title: "A deliberate repetition: leave all the takes in",
+      },
+      { label: "Not a retake", key: "n", pressed: false, input: { kind: "notRetake", group }, title: "The words were read once; the later reading is added words" },
+    ];
+  }
+  const resolve = (resolution: Resolution, label: string, key: string, title?: string): Action => ({
+    label,
+    key,
+    pressed: issue.resolution === resolution,
+    input: { kind: "resolve", id: issue.id, resolution },
+    title,
+  });
+  if (issue.canCut) {
+    const out = [
+      resolve("cut", "Cut", "x"),
+      resolve("ignore", "Keep", "i"),
+      resolve("acceptRead", "Add to the script", "a", "The reading is right: the script gains these words"),
+    ];
+    if (issue.canRetake) {
+      out.push({ label: "It's a retake", key: "r", pressed: false, input: { kind: "markRetake", id: issue.id }, title: "The reader went back here" });
+    }
+    return out;
+  }
+  return [
+    resolve("acceptRead", "Accept as read", "a", "The reading is fine: the script changes to match it"),
+    resolve("keepScript", "Pick-up", "s", "Record it again"),
+    resolve("ignore", "Dismiss", "i"),
+  ];
+}
+
+function IssueActions({ issue, playing, send }: { issue: IssueView; playing: boolean; send: Send }) {
+  return (
+    <div className="issue-detail">
+      {issue.why && <p className="hint small">{issue.why}</p>}
       <div className="acts">
         <button className="aqua-button small" onClick={() => send(playing ? { kind: "stop" } : { kind: "playIssue", id: issue.id })}>
-          {playing ? "■" : "▶"} <kbd>space</kbd>
+          {playing ? "■" : "▶"}
         </button>
-        {RESOLUTIONS.map((r) => (
-          <button
-            key={r.resolution}
-            title={r.title}
-            className={`aqua-button small ${issue.resolution === r.resolution ? "pressed" : ""}`}
-            onClick={() => send({ kind: "resolve", id: issue.id, resolution: r.resolution })}
-          >
-            {r.label} <kbd>{r.key}</kbd>
+        {actionsFor(issue).map((a) => (
+          <button key={a.label} title={a.title} className={`aqua-button small ${a.pressed ? "pressed" : ""}`} onClick={() => send(a.input)}>
+            {a.label} <kbd>{a.key}</kbd>
           </button>
         ))}
-        {issue.canCut && (
-          <button
-            title="Take these words out of the edit"
-            className={`aqua-button small ${issue.resolution === "cut" ? "pressed" : ""}`}
-            onClick={() => send({ kind: "resolve", id: issue.id, resolution: "cut" })}
-          >
-            Cut <kbd>x</kbd>
-          </button>
-        )}
-        {issue.canRetake && (
-          <button
-            title="The reader went back here: compare this reading with the one before it"
-            className="aqua-button small"
-            onClick={() => send({ kind: "markRetake", id: issue.id })}
-          >
-            It's a retake <kbd>r</kbd>
-          </button>
-        )}
       </div>
+    </div>
+  );
+}
+
+function Edits({ edits, focus, onGo, send }: { edits: EditView[]; focus: string | null; onGo: (edit: EditView) => void; send: Send }) {
+  const list = useRef<HTMLUListElement>(null);
+  useEffect(() => {
+    list.current?.querySelector(".edit.focus")?.scrollIntoView({ block: "nearest" });
+  }, [focus]);
+  return (
+    <section className="panel metal-inset edits">
+      <h2>Your edits</h2>
+      {edits.length === 0 ? (
+        <p className="hint small">None yet.</p>
+      ) : (
+        <ul className="edit-list" ref={list}>
+          {edits.map((e) => (
+            <li key={e.id} className={`edit k-${e.kind} ${e.id === focus ? "focus" : ""}`} onClick={() => onGo(e)}>
+              <span className="at">{formatTime(e.at)}</span>
+              <span className="what">{e.label}</span>
+              <button
+                className="undo-edit"
+                title="Take this edit back"
+                onClick={(ev) => {
+                  ev.stopPropagation();
+                  send({ kind: "removeEdit", id: e.id });
+                }}
+              >
+                ✕
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
     </section>
   );
 }
 
 /** Writing the edit, and what to do about everything it cannot fix. */
-function Export({ view, editor, send }: { view: View; editor: EditorView; send: Send }) {
+function Export({ view, editor, send, onClose }: { view: View; editor: EditorView; send: Send; onClose: () => void }) {
   const [copied, setCopied] = useState<string | null>(null);
   const copy = async (what: "script" | "pickups") => {
     const notes = await shell.notes();
     const text =
-      what === "script"
-        ? (notes.revisedScript ?? "")
-        : notes.punchList.map((p) => `${formatTime(p.start)}  ${p.text}`).join("\n\n");
+      what === "script" ? (notes.revisedScript ?? "") : notes.punchList.map((p) => `${formatTime(p.start)}  ${p.text}`).join("\n\n");
     await navigator.clipboard.writeText(text);
     setCopied(what);
     setTimeout(() => setCopied(null), 1500);
   };
   const ex = view.export;
   return (
-    <section className="panel metal-inset export">
-      <h2>The edit</h2>
+    <section className="panel glass export-pop" onKeyDown={(e) => e.key === "Escape" && onClose()}>
+      <div className="row-between">
+        <h2>Export</h2>
+        <button className="aqua-button small" onClick={onClose}>
+          ✕
+        </button>
+      </div>
       <div className="row">
         <span>cut from the recording</span>
         <span className="mono">{formatDuration(editor.removedSec)}</span>
+      </div>
+      <div className="row">
+        <span>the edit runs</span>
+        <span className="mono">{formatTime(editor.editDuration)}</span>
       </div>
       <div className="row">
         <span>script changed to match the reading</span>
@@ -464,14 +741,16 @@ function Export({ view, editor, send }: { view: View; editor: EditorView; send: 
       {ex.kind === "failed" && <p className="status error">{ex.message}</p>}
       {ex.kind === "done" && (
         <div className="written">
-          {[ex.edited, ex.processed].filter((p): p is string => !!p).map((path) => (
-            <div key={path} className="row">
-              <span className="mono path">{path.split(/[\\/]/).pop()}</span>
-              <button className="aqua-button small" onClick={() => void shell.reveal(path)}>
-                Show
-              </button>
-            </div>
-          ))}
+          {[ex.edited, ex.processed]
+            .filter((p): p is string => !!p)
+            .map((path) => (
+              <div key={path} className="row">
+                <span className="mono path">{path.split(/[\\/]/).pop()}</span>
+                <button className="aqua-button small" onClick={() => void shell.reveal(path)}>
+                  Show
+                </button>
+              </div>
+            ))}
         </div>
       )}
       <div className="acts">
@@ -485,12 +764,13 @@ function Export({ view, editor, send }: { view: View; editor: EditorView; send: 
       {editor.punchList.length > 0 && (
         <ol className="pickups">
           {editor.punchList.map((p) => (
-            <li key={p.id} onClick={() => send({ kind: "selectIssue", id: p.id })}>
+            <li key={p.id}>
               <span className="mono">{formatTime(p.start)}</span> {p.text}
             </li>
           ))}
         </ol>
       )}
+      {editor.unreadWords > 0 && <p className="hint small">{pluralize(editor.unreadWords, "word")} of the script never read.</p>}
     </section>
   );
 }

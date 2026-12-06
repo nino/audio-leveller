@@ -101,70 +101,6 @@ fn only_added_words_can_be_cut() {
 }
 
 #[test]
-fn the_retakes_card_shows_lanes_on_a_shared_word_axis() {
-    let mut m = opened();
-    m.update(Msg::SelectGroup(0));
-    let v = m.view();
-    assert_eq!(v.screen, "retakes");
-    let card = v.retakes.expect("retakes").card.expect("a card");
-    assert_eq!(card.x.len(), card.words.len() + 1);
-    assert!((card.x.last().unwrap() - 100.0).abs() < 1e-6);
-    assert_eq!(card.lanes.len(), 4);
-    assert!(card.lanes[3].from > 0, "the last pass starts halfway across");
-    assert!(card.lanes[2].truncated);
-    assert!(card.segments.len() >= 2, "stitched");
-    assert_eq!(card.joins.len(), card.segments.len() - 1);
-    assert!(!card.why.is_empty());
-}
-
-#[test]
-fn taking_applying_and_bulk_apply_respect_stitching() {
-    let mut m = opened();
-    let card = {
-        m.update(Msg::SelectGroup(0));
-        m.view().retakes.unwrap().card.unwrap()
-    };
-    // Take the whole of pass 1. The word after the retake was only read by
-    // the last pass, so there is still one join, into it.
-    let effect = m.update(Msg::TakeAll { group: 0, member: 0 });
-    assert!(matches!(effect, Some(Effect::Save(_))));
-    let after = m.view().retakes.unwrap().card.unwrap();
-    assert_eq!(after.segments.len(), 2);
-    assert!(after.segments[0].manual);
-    assert_eq!(after.segments[0].member, 0);
-    assert_eq!(after.joins[0].at, after.words.len() - 1);
-    // Words pass 4 did not read cannot be taken from it.
-    m.update(Msg::Take { group: 0, member: 3, from: card.from, to: card.from });
-    assert!(m.view().notice.is_some_and(|n| n.contains("did not read")));
-
-    // Back to the suggestion, which is stitched: bulk apply leaves it.
-    m.update(Msg::ResetGroup(0));
-    m.update(Msg::SetFloor(0.5));
-    m.update(Msg::BulkApply);
-    assert_eq!(m.project().unwrap().decisions.status(&m.project().unwrap().analysis.groups[0]), GroupStatus::Open);
-    assert!(m.view().notice.is_some_and(|n| n.contains("stitched")));
-
-    m.update(Msg::SetGroupStatus { group: 0, status: GroupStatus::Applied });
-    let v = m.view();
-    assert!(v.retakes.unwrap().removed_sec > 5.0);
-}
-
-#[test]
-fn a_join_plays_both_sides_of_the_cut() {
-    let mut m = opened();
-    m.update(Msg::SelectGroup(0));
-    let card = m.view().retakes.unwrap().card.unwrap();
-    let at = card.from + card.joins[0].at;
-    match m.update(Msg::PlayJoin { group: 0, at }) {
-        Some(Effect::Play(Playback::Pieces(pieces))) => {
-            assert_eq!(pieces.len(), 2);
-            assert!(pieces[0].end <= pieces[1].start, "the earlier pass, then the later one");
-        }
-        other => panic!("{other:?}"),
-    }
-}
-
-#[test]
 fn hiding_a_class_hides_its_issues_but_not_its_marks() {
     let mut m = opened();
     m.update(Msg::ToggleFilter(Class::Disfluency));
@@ -183,27 +119,6 @@ fn inputs_arrive_as_json_from_the_webview() {
     assert_eq!(Msg::from(input), Msg::Step { delta: 1, open_only: true });
     let input: Input = serde_json::from_str(r#"{"kind":"setGroupStatus","group":1,"status":"applied"}"#).unwrap();
     assert_eq!(Msg::from(input), Msg::SetGroupStatus { group: 1, status: GroupStatus::Applied });
-}
-
-/// The names `ui/script-reader/ipc.ts` reads. A rename here that is not
-/// made there would draw an empty window rather than fail to compile.
-#[test]
-fn the_view_serialises_with_the_names_the_webview_reads() {
-    let mut m = opened();
-    let editor = serde_json::to_value(m.view()).unwrap();
-    for key in ["revision", "screen", "recordingName", "modelInstalled", "hasProject", "status", "export", "editor"] {
-        assert!(editor.get(key).is_some(), "{key}");
-    }
-    for key in ["wordCount", "words", "overview", "ribbon", "issues", "punchList", "removedSec", "unreadWords"] {
-        assert!(editor["editor"].get(key).is_some(), "editor.{key}");
-    }
-    assert_eq!(editor["status"]["kind"], "idle");
-    m.update(Msg::SelectGroup(0));
-    let retakes = serde_json::to_value(m.view()).unwrap();
-    for key in ["x", "lanes", "owner", "segments", "joins", "why"] {
-        assert!(retakes["retakes"]["card"].get(key).is_some(), "card.{key}");
-    }
-    assert!(retakes["retakes"]["card"]["lanes"][0].get("levelOffsetDb").is_some());
 }
 
 #[test]
@@ -225,4 +140,157 @@ fn added_words_can_be_called_a_retake_and_a_group_can_be_called_one_reading() {
     assert_eq!(o.not_retakes.len(), g.passes.len() - 1);
     let second = &p.analysis.passes[g.passes[1]];
     assert!(o.not_retakes[0].0 <= second.start && second.start < o.not_retakes[0].1);
+}
+
+#[test]
+fn the_window_opens_on_the_chapters_and_lists_them_again_on_the_way_back() {
+    let mut m = Model::new();
+    assert_eq!(m.view().screen, "chapters");
+    let mut m2 = opened();
+    assert_eq!(m2.update(Msg::ShowChapters), Some(Effect::ListChapters));
+    assert_eq!(m2.view().screen, "chapters");
+    assert_eq!(m.update(Msg::OpenChapter("/tmp/take.wav".into())), Some(Effect::Open("/tmp/take.wav".into())));
+    assert_eq!(m.update(Msg::NewChapter), Some(Effect::Stop));
+    assert_eq!(m.view().screen, "setup");
+    assert!(m.view().recording.is_none());
+}
+
+#[test]
+fn a_chapter_is_summarised_from_its_project() {
+    let recent = leveller_io::reader::Recent { recording: "/books/chili/02.wav".into(), opened: 7 };
+    let p = project();
+    let c = Chapter::new(&recent, Some(&p), true);
+    assert_eq!((c.name.as_str(), c.folder.as_str()), ("02", "chili"));
+    assert!(c.checked);
+    assert!(c.total > 0 && c.left == c.total, "nothing looked at yet");
+    let unchecked = Chapter::new(&recent, None, false);
+    assert!(!unchecked.checked && !unchecked.exists);
+}
+
+#[test]
+fn retakes_are_comped_from_the_start_and_shown_as_takes_in_the_timeline() {
+    let m = opened();
+    let e = m.view().editor.unwrap();
+    assert!(e.removed_sec > 5.0, "the earlier takes are already out of the edit");
+    assert!((e.edit_duration + e.removed_sec - e.duration).abs() < 1e-6);
+    let folder = &e.takes[0];
+    assert_eq!(folder.lanes.len(), 4);
+    assert_eq!(folder.columns.len(), folder.to - folder.from);
+    // The comp's columns tile the edit, each starting where the last ends.
+    let cols: Vec<(f64, f64)> = folder.columns.iter().flatten().copied().collect();
+    assert!(cols.windows(2).all(|w| (w[0].1 - w[1].0).abs() < 1e-6), "{cols:?}");
+    assert!(!folder.joins.is_empty(), "stitched");
+    assert!(folder.lanes[3].reads.first().unwrap().is_none(), "the last take starts halfway");
+    // The words at the join carry a mark in the text.
+    assert!(e.words.iter().any(|w| w.mark.as_ref().is_some_and(|m| m.kind == "join")));
+}
+
+#[test]
+fn takes_can_be_changed_and_the_change_undone() {
+    let mut m = opened();
+    let before = m.view().editor.unwrap();
+    assert!(matches!(m.update(Msg::TakeAll { group: 0, member: 0 }), Some(Effect::Save(_))));
+    let after = m.view().editor.unwrap();
+    assert_eq!(after.takes[0].owner.iter().flatten().next(), Some(&0));
+    assert!(after.edits.iter().any(|e| e.kind == "takes"), "{:?}", after.edits);
+    assert!(after.can_undo);
+    // Words pass 4 did not read cannot be taken from it.
+    let from = before.takes[0].from;
+    m.update(Msg::Take { group: 0, member: 3, from, to: from });
+    assert!(m.view().notice.is_some_and(|n| n.contains("did not read")));
+
+    m.update(Msg::Undo);
+    assert_eq!(m.view().editor.unwrap().takes[0].owner, before.takes[0].owner);
+    m.update(Msg::Redo);
+    assert_eq!(m.view().editor.unwrap().takes[0].owner, after.takes[0].owner);
+    // Taking it back from the list of edits.
+    m.update(Msg::RemoveEdit("group:".to_string() + &before.takes[0].id));
+    assert_eq!(m.view().editor.unwrap().takes[0].owner, before.takes[0].owner);
+}
+
+#[test]
+fn a_stretch_of_the_edit_can_be_cut_and_put_back() {
+    let mut m = opened();
+    let e = m.view().editor.unwrap();
+    // The word "sat", found on the edit's timeline.
+    let sat = e.words.iter().position(|w| w.raw == "sat").unwrap();
+    let (s, end) = e.words[sat].span.unwrap();
+    let to_edit = |t: f64| e.map.iter().find(|p| t >= p.start && t <= p.end).map(|p| p.at + t - p.start).unwrap();
+    let (a, b) = (to_edit(s), to_edit(end));
+    assert!(matches!(m.update(Msg::Cut { from: a, to: b }), Some(Effect::Save(_))));
+    let cut = m.view().editor.unwrap();
+    assert!((e.edit_duration - cut.edit_duration - (end - s)).abs() < 0.02);
+    assert_eq!(cut.words[sat].state, "cut");
+    let mark = cut.words[sat + 1].mark.as_ref().expect("a mark after the cut");
+    assert_eq!((mark.kind, mark.edit.as_deref()), ("cut", Some("cut:0")));
+    assert_eq!(cut.edits.iter().find(|x| x.id == "cut:0").map(|x| x.label.as_str()), Some("Cut “sat”"));
+    assert_eq!(cut.cuts.len(), 1);
+
+    m.update(Msg::RemoveEdit("cut:0".into()));
+    assert!((m.view().editor.unwrap().edit_duration - e.edit_duration).abs() < 1e-9);
+
+    // On the original, times are the recording's own.
+    m.update(Msg::Hear(Hear::Original));
+    m.update(Msg::Cut { from: s, to: end });
+    assert_eq!(m.view().editor.unwrap().words[sat].state, "cut");
+    m.update(Msg::Restore { from: s, to: s + 0.01 });
+    assert_eq!(m.view().editor.unwrap().words[sat].state, "read");
+}
+
+#[test]
+fn playback_follows_the_timeline_shown() {
+    let mut m = opened();
+    let e = m.view().editor.unwrap();
+    let Some(Effect::Play(Playback::Pieces(pieces))) = m.update(Msg::PlayFrom(1.0)) else { panic!("the edit plays") };
+    assert!((pieces[0].start - e.map[0].start - 1.0).abs() < 1e-9);
+    let total: f64 = pieces.iter().map(|p| p.end - p.start).sum();
+    assert!((total - (e.edit_duration - 1.0)).abs() < 1e-6);
+    let Some(Effect::Play(Playback::Pieces(pieces))) = m.update(Msg::PlayRange { from: 1.0, to: 3.0 }) else { panic!() };
+    let total: f64 = pieces.iter().map(|p| p.end - p.start).sum();
+    assert!((total - 2.0).abs() < 1e-6);
+
+    m.update(Msg::Hear(Hear::Original));
+    assert_eq!(m.update(Msg::PlayRange { from: 3.0, to: 1.0 }), Some(Effect::Play(Playback::Range { start: 1.0, end: 3.0 })));
+}
+
+#[test]
+fn words_can_be_sent_to_the_pickup_list() {
+    let mut m = opened();
+    let e = m.view().editor.unwrap();
+    let cat = e.words.iter().position(|w| w.raw == "cat").unwrap();
+    m.update(Msg::Pickup { from: cat, to: cat + 2 });
+    m.update(Msg::Pickup { from: cat + 1, to: cat + 3 });
+    let e = m.view().editor.unwrap();
+    assert!(e.words[cat].pickup && e.words[cat + 2].pickup);
+    assert_eq!(e.punch_list.iter().filter(|p| p.id.starts_with("pickup")).count(), 1, "merged");
+    assert!(e.edits.iter().any(|x| x.label == "Pick-up “cat sat on”"), "{:?}", e.edits);
+}
+
+/// The names `ui/script-reader/ipc.ts` reads. A rename here that is not
+/// made there would draw an empty window rather than fail to compile.
+#[test]
+fn the_view_serialises_with_the_names_the_webview_reads() {
+    let m = opened();
+    let v = serde_json::to_value(m.view()).unwrap();
+    for key in ["revision", "screen", "recordingName", "modelInstalled", "hasProject", "status", "export", "chapters", "editor"] {
+        assert!(v.get(key).is_some(), "{key}");
+    }
+    for key in [
+        "duration", "editDuration", "hear", "map", "removed", "cuts", "envelope", "words", "issues", "takes", "edits",
+        "canUndo", "canRedo", "punchList", "removedSec",
+    ] {
+        assert!(v["editor"].get(key).is_some(), "editor.{key}");
+    }
+    assert_eq!(v["editor"]["hear"], "edit");
+    for key in ["span", "mark", "insertedCut", "pickup"] {
+        assert!(v["editor"]["words"][0].get(key).is_some(), "word.{key}");
+    }
+    for key in ["columns", "lanes", "owner", "joins", "at"] {
+        assert!(v["editor"]["takes"][0].get(key).is_some(), "takes.{key}");
+    }
+    assert!(v["editor"]["takes"][0]["lanes"][0].get("reads").is_some());
+    let input: Input = serde_json::from_str(r#"{"kind":"hear","hear":"original"}"#).unwrap();
+    assert_eq!(Msg::from(input), Msg::Hear(Hear::Original));
+    let input: Input = serde_json::from_str(r#"{"kind":"openChapter","path":"/a.wav"}"#).unwrap();
+    assert_eq!(Msg::from(input), Msg::OpenChapter("/a.wav".into()));
 }

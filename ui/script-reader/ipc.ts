@@ -25,16 +25,37 @@ export type ExportView =
   | { kind: "done"; edited: string; processed: string | null }
   | { kind: "failed"; message: string };
 
+export type Hear = "edit" | "original";
+
+/** A piece of the edit: `start..end` of the recording plays from `at`. */
+export interface Placed {
+  start: number;
+  end: number;
+  at: number;
+}
+
+export interface MarkView {
+  /** What the edit took out just before a word. */
+  kind: "cut" | "added" | "retake" | "join";
+  seconds: number;
+  /** The id of the edit in the list that made it. */
+  edit: string | null;
+}
+
 export interface WordView {
   raw: string;
   before: string;
-  state: "read" | "unread" | "issue" | "resolved" | "retake";
+  state: "read" | "unread" | "cut" | "issue" | "resolved" | "retake";
   class: Class | null;
   heard: string | null;
   inserted: string | null;
+  insertedCut: boolean;
   issue: string | null;
   group: number | null;
-  at: number | null;
+  /** The reading the edit keeps, in seconds of the recording. */
+  span: [number, number] | null;
+  pickup: boolean;
+  mark: MarkView | null;
   wildcard: boolean;
 }
 
@@ -76,19 +97,69 @@ export interface PunchItem {
   class: Class;
 }
 
+export interface TakeLane {
+  member: number;
+  number: number;
+  /** Per word of the folder, the stretch of the recording this take spent on it. */
+  reads: ([number, number] | null)[];
+  /** Script indices of words this take misread or skipped. */
+  misread: number[];
+  truncated: boolean;
+  levelOffsetDb: number;
+}
+
+export interface TakeFolder {
+  group: number;
+  id: string;
+  status: GroupStatus;
+  label: string;
+  /** Script words `from..to`. */
+  from: number;
+  to: number;
+  /** Where the group starts in the edit. */
+  at: number;
+  /** Per word, the stretch of the edit it fills. */
+  columns: ([number, number] | null)[];
+  lanes: TakeLane[];
+  owner: (number | null)[];
+  suggested: (number | null)[];
+  /** Script indices of the first word after each change of take. */
+  joins: number[];
+  doubtful: boolean;
+}
+
+export interface EditView {
+  id: string;
+  kind: "cut" | "script" | "pickup" | "takes" | "retake";
+  label: string;
+  /** In seconds of the recording. */
+  at: number;
+}
+
 export interface EditorView {
   duration: number;
+  editDuration: number;
+  hear: Hear;
+  map: Placed[];
+  /** Stretches of the recording the edit leaves out. */
+  removed: [number, number][];
+  /** Of those, the ones cut by hand. */
+  cuts: [number, number][];
+  /** How many peaks the shell holds; fetch them again when it changes. */
+  envelope: number;
   model: string;
   wordCount: number;
   words: WordView[];
   after: string;
-  overview: [number, number][];
-  ribbon: [number, number][][];
   issues: IssueView[];
   selected: string | null;
   filters: FilterView[];
   open: number;
   resolved: number;
+  takes: TakeFolder[];
+  edits: EditView[];
+  canUndo: boolean;
+  canRedo: boolean;
   punchList: PunchItem[];
   scriptEdits: number;
   removedSec: number;
@@ -96,85 +167,24 @@ export interface EditorView {
   clarity: number;
 }
 
-export interface GroupSummary {
-  index: number;
-  label: string;
-  status: GroupStatus;
-  stitched: boolean;
-  confidence: number;
-}
-
-export interface LaneView {
-  member: number;
-  number: number;
-  /** Card-local words this pass read, `from..to`. */
-  from: number;
-  to: number;
-  start: number;
+export interface Chapter {
+  recording: string;
+  name: string;
+  folder: string;
+  /** Seconds since 1970. */
+  opened: number;
+  exists: boolean;
+  checked: boolean;
   duration: number;
-  truncated: boolean;
-  levelOffsetDb: number;
-  divergences: [number, string][];
-  fillers: [number, string][];
-  /** Per card-local word, the peaks of its audio; empty where not read. */
-  peaks: number[][];
-}
-
-export interface SegmentView {
-  member: number;
-  from: number;
-  to: number;
-  manual: boolean;
-}
-
-export interface JoinView {
-  /** Card-local index of the first word after the join. */
-  at: number;
-  restart: boolean;
-}
-
-export interface WhyLine {
-  tone: string;
-  text: string;
-}
-
-export interface CardView {
-  index: number;
-  id: string;
-  /** Script words `from..to` are on the card; everything else is card-local. */
-  from: number;
-  to: number;
-  words: string[];
-  /** Column edges in percent, one more than the words. */
-  x: number[];
-  lanes: LaneView[];
-  owner: (number | null)[];
-  suggested: (number | null)[];
-  segments: SegmentView[];
-  joins: JoinView[];
-  why: WhyLine[];
-  notes: string[];
-  status: GroupStatus;
-  confidence: number;
-  doubtful: boolean;
-  start: number;
-  end: number;
-}
-
-export interface RetakesView {
-  groups: GroupSummary[];
-  active: number;
-  card: CardView | null;
-  floor: number;
-  open: number;
-  joins: number;
-  removedSec: number;
+  left: number;
+  total: number;
+  edits: number;
 }
 
 export interface View {
   /** Counts the messages the model has applied; a higher one is newer. */
   revision: number;
-  screen: "setup" | "editor" | "retakes";
+  screen: "chapters" | "setup" | "editor";
   recording: string | null;
   recordingName: string | null;
   script: string;
@@ -186,39 +196,45 @@ export interface View {
   playing: boolean;
   windowActive: boolean;
   dragOver: boolean;
+  chapters: Chapter[];
   editor: EditorView | null;
-  retakes: RetakesView | null;
 }
 
 /**
- * What a click or a key can ask for. Mirrors `Input` in `view.rs`. Word
- * indices in the comp inputs are script indices, and `take`'s `to` is the
- * last word taken, not one past it.
+ * What a click or a key can ask for. Mirrors `Input` in `view.rs`. Times are
+ * on the timeline shown; word indices are script indices, and `take`'s `to`
+ * is the last word taken, not one past it.
  */
 export type Input =
+  | { kind: "showChapters" }
+  | { kind: "openChapter"; path: string }
+  | { kind: "forgetChapter"; path: string }
+  | { kind: "newChapter" }
   | { kind: "setScript"; text: string }
   | { kind: "analyse" }
   | { kind: "editScript" }
-  | { kind: "show"; screen: "setup" | "editor" | "retakes" }
+  | { kind: "backToEditor" }
   | { kind: "selectIssue"; id: string | null }
   | { kind: "step"; delta: number; openOnly: boolean }
   | { kind: "resolve"; id: string; resolution: Resolution }
   | { kind: "markRetake"; id: string }
   | { kind: "notRetake"; group: number }
   | { kind: "toggleFilter"; class: Class }
-  | { kind: "selectGroup"; group: number }
-  | { kind: "stepGroup"; delta: number }
   | { kind: "take"; group: number; member: number; from: number; to: number }
   | { kind: "takeAll"; group: number; member: number }
   | { kind: "nudge"; group: number; at: number; direction: number }
   | { kind: "resetGroup"; group: number }
   | { kind: "setGroupStatus"; group: number; status: GroupStatus }
-  | { kind: "bulkApply" }
-  | { kind: "setFloor"; floor: number }
+  | { kind: "hear"; hear: Hear }
+  | { kind: "cut"; from: number; to: number }
+  | { kind: "restore"; from: number; to: number }
+  | { kind: "pickup"; from: number; to: number }
+  | { kind: "removeEdit"; id: string }
+  | { kind: "undo" }
+  | { kind: "redo" }
   | { kind: "playIssue"; id: string }
   | { kind: "playFrom"; seconds: number }
-  | { kind: "playComp"; group: number }
-  | { kind: "playJoin"; group: number; at: number }
+  | { kind: "playRange"; from: number; to: number }
   | { kind: "stop" }
   | { kind: "export"; level: boolean }
   | { kind: "dismissNotice" };
@@ -234,6 +250,8 @@ export const shell = {
   /** The open panel, for the recording or for a script file. */
   chooseFile: (script: boolean): Promise<View> => invoke("choose_file", { script }),
   notes: (): Promise<Notes> => invoke("notes"),
+  /** The recording's peaks, a byte each, scaled so the loudest is 255. */
+  envelope: async (): Promise<Uint8Array> => new Uint8Array(await invoke<ArrayBuffer>("envelope_bytes")),
   reveal: (path: string): Promise<void> => invoke("reveal", { path }),
   onView: (callback: (view: View) => void): Promise<UnlistenFn> =>
     listen<View>("view", (event) => callback(event.payload)),

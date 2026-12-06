@@ -65,22 +65,28 @@ export function classColor(kind: Class | "retake" | null): string {
 }
 
 /**
- * Which card-local word a point across a lane falls on, given the column
- * edges in percent. Points outside the card clamp to its first or last word.
+ * When a chapter was last opened, the way a person says it: "today",
+ * "yesterday", a weekday within the week, a date before that. `now` and
+ * `opened` are seconds since 1970.
  */
-export function wordAt(edges: number[], percent: number): number {
-  const words = edges.length - 1;
-  if (words <= 0) return 0;
-  for (let i = 0; i < words; i++) {
-    const right = edges[i + 1] ?? 100;
-    if (percent < right) return i;
-  }
-  return words - 1;
+export function formatOpened(opened: number, now: number): string {
+  const day = (seconds: number) => {
+    const d = new Date(seconds * 1000);
+    return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  };
+  const days = Math.round((day(now) - day(opened)) / 86_400_000);
+  const date = new Date(opened * 1000);
+  if (days <= 0) return "today";
+  if (days === 1) return "yesterday";
+  if (days < 7) return date.toLocaleDateString("en-GB", { weekday: "long" });
+  return date.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" });
 }
 
-/** `left: a%; width: b%` for card-local words `from..to`. */
-export function span(edges: number[], from: number, to: number): { left: string; width: string } {
-  const a = edges[from] ?? 0;
-  const b = edges[to] ?? 100;
-  return { left: `${a}%`, width: `${Math.max(0, b - a)}%` };
+/** Which column of a take folder a point falls in, or null between and beside them. */
+export function columnAt(columns: ([number, number] | null)[], t: number): number | null {
+  for (let i = 0; i < columns.length; i++) {
+    const c = columns[i];
+    if (c && t >= c[0] && t < c[1]) return i;
+  }
+  return null;
 }

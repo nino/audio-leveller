@@ -129,7 +129,7 @@ impl EditMap {
             .filter_map(|p| {
                 let a = from.max(p.at);
                 let b = to.min(p.at + p.end - p.start);
-                (b > a + 1e-6).then(|| (p.start + a - p.at, p.start + b - p.at))
+                (b > a + 1e-6).then_some((p.start + a - p.at, p.start + b - p.at))
             })
             .collect()
     }
@@ -387,6 +387,25 @@ impl Decisions {
         });
         self.cuts.push((a, b));
         self.cuts.sort_by(|x, y| x.0.total_cmp(&y.0));
+    }
+
+    /// Send script words `from..to` to be recorded again, merged with any
+    /// pick-up they touch so the list never asks for the same words twice.
+    pub fn pickup(&mut self, from: usize, to: usize) {
+        if to <= from {
+            return;
+        }
+        let (mut a, mut b) = (from, to);
+        self.pickups.retain(|&(x, y)| {
+            let touches = x <= b && y >= a;
+            if touches {
+                a = a.min(x);
+                b = b.max(y);
+            }
+            !touches
+        });
+        self.pickups.push((a, b));
+        self.pickups.sort_unstable();
     }
 
     /// Put back whatever hand cuts overlap `start..end` of the recording.
@@ -768,7 +787,7 @@ pub fn punch_list(script: &ScriptDoc, analysis: &Analysis, decisions: &Decisions
         })
         .collect();
     out.extend(picked);
-    out.sort_by(|a, b| a.from.cmp(&b.from));
+    out.sort_by_key(|p| p.from);
     out
 }
 

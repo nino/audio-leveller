@@ -15,7 +15,7 @@ use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use leveller_audio::{Clip, Player};
 use leveller_io::reader::{self, Phase};
@@ -23,7 +23,7 @@ use leveller_model::wav2vec2::{self, WAV2VEC2};
 use leveller_reader::analysis::Overrides;
 use leveller_reader::edit::{Piece, PunchItem};
 use leveller_reader::render;
-use leveller_reader_ui::{ENVELOPE_SEC, Effect, Input, Model, Msg, Playback, View};
+use leveller_reader_ui::{Chapter, ENVELOPE_SEC, Effect, Input, Model, Msg, Playback, View};
 use leveller_stages::{ChainOptions, build_chain};
 use leveller_wav::Audio;
 use serde::Serialize;
@@ -112,6 +112,18 @@ fn run(app: &AppHandle, effect: Effect) {
             let _ = app.state::<Shell>().player.send(Sound::Stop);
         }
         Effect::Export { project, level } => export(app.clone(), *project, level),
+        Effect::Open(path) => {
+            // From a thread: opening publishes views of its own, and this
+            // runs inside a `dispatch` that has one to return first.
+            let app = app.clone();
+            std::thread::spawn(move || open(&app, path));
+        }
+        Effect::ListChapters => list_chapters(app.clone()),
+        Effect::Forget(path) => {
+            if let Err(e) = reader::forget(&reader::recents_file(), &path) {
+                eprintln!("reader: {e}");
+            }
+        }
     }
 }
 
@@ -130,8 +142,40 @@ fn is_script(path: &Path) -> bool {
     extension_is(path, &["txt", "md", "markdown"])
 }
 
+/// A chapter's `.reader` folder, which opens as the recording it belongs to.
+fn is_reader_folder(path: &Path) -> bool {
+    extension_is(path, &["reader"]) && path.is_dir()
+}
+
+/// The chapters opened before, each summarised from its project. Read on a
+/// thread: a project holds the whole analysis, and there may be dozens.
+fn list_chapters(app: AppHandle) {
+    std::thread::spawn(move || {
+        let chapters = reader::load_recents(&reader::recents_file())
+            .iter()
+            .map(|recent| {
+                let exists = recent.recording.is_file();
+                let project = if exists { reader::load_project(&recent.recording).ok().flatten() } else { None };
+                Chapter::new(recent, project.as_ref(), exists)
+            })
+            .collect();
+        publish(&app, Msg::Chapters(chapters));
+    });
+}
+
 /// A recording to open, with its project if it has one, or a script to use.
 fn open(app: &AppHandle, path: PathBuf) {
+    let path = if is_reader_folder(&path) {
+        match reader::recording_for(&path) {
+            Some(recording) => recording,
+            None => {
+                publish(app, Msg::SaveFailed(format!("{} has no project in it", path.display())));
+                return;
+            }
+        }
+    } else {
+        path
+    };
     if is_script(&path) {
         match std::fs::read_to_string(&path) {
             Ok(text) => publish(app, Msg::SetScript(text)),
@@ -160,6 +204,10 @@ fn open(app: &AppHandle, path: PathBuf) {
         other => (other, None),
     };
     publish(app, Msg::Opened { recording: path.clone(), project });
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    if let Err(e) = reader::remember(&reader::recents_file(), &path, now) {
+        eprintln!("reader: {e}");
+    }
     if let Some(script) = stale_script {
         publish(app, Msg::SetScript(script));
     }
@@ -420,6 +468,25 @@ fn notes(app: AppHandle) -> Notes {
     }
 }
 
+/// The recording's peaks, a byte each, scaled so the loudest is 255: the
+/// webview draws the waveform from them at any zoom, and asks once per
+/// recording rather than receiving them with every view. As raw bytes, an
+/// hour is 360 kB instead of several megabytes of JSON numbers.
+#[tauri::command]
+fn envelope_bytes(app: AppHandle) -> tauri::ipc::Response {
+    let shell = app.state::<Shell>();
+    let model = shell.model.lock().expect("the model lock");
+    tauri::ipc::Response::new(quantise(model.envelope()))
+}
+
+fn quantise(envelope: &[f32]) -> Vec<u8> {
+    let peak = envelope.iter().copied().fold(0.0f32, f32::max);
+    if peak <= 0.0 {
+        return vec![0; envelope.len()];
+    }
+    envelope.iter().map(|&x| (x / peak * 255.0).round().clamp(0.0, 255.0) as u8).collect()
+}
+
 /// Show a written file in Finder.
 #[tauri::command]
 fn reveal(path: String) {
@@ -440,7 +507,7 @@ fn main() {
             audio: Mutex::new(None),
             player,
         })
-        .invoke_handler(tauri::generate_handler![view, send, choose_file, notes, reveal])
+        .invoke_handler(tauri::generate_handler![view, send, choose_file, notes, reveal, envelope_bytes])
         .setup(move |app| {
             #[cfg(target_os = "macos")]
             if let Some(window) = app.get_webview_window("main") {
@@ -449,6 +516,7 @@ fn main() {
             let handle = app.handle().clone();
             std::thread::spawn(move || audio_thread(handle, commands));
             publish(app.handle(), Msg::ModelInstalled(wav2vec2::installed(&WAV2VEC2)));
+            publish(app.handle(), Msg::ShowChapters);
             // A file named on the command line, which is also how Windows and
             // Linux hand over a file opened from the file manager.
             for path in std::env::args_os().skip(1).map(PathBuf::from) {
@@ -460,13 +528,13 @@ fn main() {
             let app = window.app_handle();
             match event {
                 WindowEvent::DragDrop(DragDropEvent::Enter { paths, .. }) => {
-                    let useful = paths.iter().any(|p| is_wav(p) || is_script(p));
+                    let useful = paths.iter().any(|p| is_wav(p) || is_script(p) || is_reader_folder(p));
                     publish(app, Msg::DragOver(useful && !is_working(app)));
                 }
                 WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. }) => {
                     publish(app, Msg::DragOver(false));
                     // A recording and its script can be dropped together.
-                    for path in paths.iter().filter(|p| is_wav(p) || is_script(p)) {
+                    for path in paths.iter().filter(|p| is_wav(p) || is_script(p) || is_reader_folder(p)) {
                         open(app, path.clone());
                     }
                 }
@@ -511,6 +579,12 @@ mod tests {
         assert!(is_script(Path::new("/tmp/chapter.md")));
         assert!(!is_wav(Path::new("/tmp/chapter.txt")));
         assert!(!is_script(Path::new("/tmp/chapter")));
+    }
+
+    #[test]
+    fn the_envelope_is_sent_as_bytes_scaled_to_its_peak() {
+        assert_eq!(quantise(&[0.0, 0.25, 0.5]), [0, 128, 255]);
+        assert_eq!(quantise(&[0.0, 0.0]), [0, 0]);
     }
 
     #[test]

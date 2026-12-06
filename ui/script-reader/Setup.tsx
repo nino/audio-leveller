@@ -41,6 +41,13 @@ export function Setup({ view, send, choose }: { view: View; send: Send; choose: 
   };
 
   return (
+    <>
+    <div className="toolbar">
+      <button className="aqua-button small" disabled={working} onClick={() => send({ kind: "showChapters" })}>
+        ‹ Chapters
+      </button>
+      <b>{view.hasProject ? "The script" : "New chapter"}</b>
+    </div>
     <div className="content setup">
       <div className="setup-grid">
         <section className="panel metal-inset">
@@ -100,7 +107,7 @@ export function Setup({ view, send, choose }: { view: View; send: Send; choose: 
         <Status view={view} />
         <div className="acts">
           {view.hasProject && !working && (
-            <button className="aqua-button" onClick={() => send({ kind: "show", screen: "editor" })}>
+            <button className="aqua-button" onClick={() => send({ kind: "backToEditor" })}>
               Back to the editor
             </button>
           )}
@@ -115,6 +122,7 @@ export function Setup({ view, send, choose }: { view: View; send: Send; choose: 
         </div>
       </section>
     </div>
+    </>
   );
 }
 
