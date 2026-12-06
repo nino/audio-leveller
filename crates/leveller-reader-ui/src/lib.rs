@@ -73,9 +73,10 @@ pub enum Playback {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
-    /// `overrides`, when given, replace the project's corrections to the
-    /// retakes before it is analysed again.
-    Analyse { recording: PathBuf, script: String, overrides: Option<Overrides> },
+    /// `decisions`, when given, are the ones to keep: the model's own, which
+    /// may be newer than the saved project's, with any new corrections to
+    /// the retakes in them. None keeps the saved project's.
+    Analyse { recording: PathBuf, script: String, decisions: Option<Box<Decisions>> },
     /// Write the project (the person's decisions changed).
     Save(Box<Project>),
     Play(Playback),
@@ -488,7 +489,14 @@ impl Model {
                     return None;
                 }
                 self.status = Status::Working { phase: Phase::Reading, fraction: 0.0 };
-                Some(Effect::Analyse { recording, script: self.script.clone(), overrides: None })
+                // Checking the same script again keeps what was decided;
+                // another script sets it aside, as the saved project would.
+                let decisions = self
+                    .project
+                    .as_ref()
+                    .filter(|p| p.script == self.script)
+                    .map(|p| Box::new(p.decisions.clone()));
+                Some(Effect::Analyse { recording, script: self.script.clone(), decisions })
             }
             Msg::EditScript => {
                 // While an analysis runs it stays the one thing happening:
@@ -756,10 +764,12 @@ impl Model {
         // The open project's script, not the text box: that may hold edits
         // not checked yet, and checking a correction against them would set
         // every decision aside.
-        let script = self.project.as_ref()?.script.clone();
+        let project = self.project.as_ref()?;
+        let script = project.script.clone();
+        let decisions = Box::new(Decisions { overrides, ..project.decisions.clone() });
         self.focus_at = Some(at);
         self.status = Status::Working { phase: Phase::Aligning, fraction: 0.0 };
-        Some(Effect::Analyse { recording, script, overrides: Some(overrides) })
+        Some(Effect::Analyse { recording, script, decisions: Some(decisions) })
     }
 
     fn resolve(&mut self, id: &str, resolution: Resolution) -> Option<Effect> {

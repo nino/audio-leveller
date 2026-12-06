@@ -12,7 +12,7 @@
 use std::path::{Path, PathBuf};
 
 use leveller_model::wav2vec2::{self, FRAME_SAMPLES, FRAME_SEC, SYMBOLS, WAV2VEC2, Wav2Vec2};
-use leveller_reader::analysis::{Analysis, Levels, Overrides, analyse_with};
+use leveller_reader::analysis::{Analysis, Levels, analyse_with};
 use leveller_reader::ctc::{self, Emissions, Heard};
 use leveller_reader::edit::Decisions;
 use leveller_reader::render;
@@ -245,13 +245,16 @@ pub fn emissions(
     Ok(e)
 }
 
-/// Analyse a recording against a script, and keep whatever decisions an
-/// earlier project for it holds. `overrides`, when given, replace the
-/// earlier project's corrections to the retakes.
+/// Analyse a recording against a script, keeping the person's decisions.
+///
+/// `decisions`, when given, are the ones to keep: the app passes what it
+/// holds, which is newer than the saved project whenever a save is still on
+/// its way to the disk, and a correction to the retakes is passed in them.
+/// Without them, the saved project's are kept.
 pub fn analyse_recording(
     recording: &Path,
     script: &str,
-    overrides: Option<Overrides>,
+    decisions: Option<Decisions>,
     progress: &(dyn Fn(Phase, f64) + Sync),
 ) -> Result<(Project, Audio), ReaderError> {
     if script.trim().is_empty() {
@@ -282,13 +285,11 @@ pub fn analyse_recording(
             None
         }
     };
-    let mut decisions = old
-        .filter(|old| old.version == PROJECT_VERSION && old.script == script)
-        .map(|p| p.decisions)
-        .unwrap_or_default();
-    if let Some(overrides) = overrides {
-        decisions.overrides = overrides;
-    }
+    let decisions = decisions.unwrap_or_else(|| {
+        old.filter(|old| old.version == PROJECT_VERSION && old.script == script)
+            .map(|p| p.decisions)
+            .unwrap_or_default()
+    });
     let analysis = analyse_with(&doc, &e, &heard, &Levels { frame_db: &levels }, &decisions.overrides);
     // The analysis is a timeline, so it ends where the recording does, to
     // the sample: the model's frames round it, and an edit that cut nothing

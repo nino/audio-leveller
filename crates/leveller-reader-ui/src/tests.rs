@@ -126,16 +126,18 @@ fn added_words_can_be_called_a_retake_and_a_group_can_be_called_one_reading() {
     let mut m = opened();
     let p = m.project().unwrap().clone();
     let aside = p.analysis.divergences.iter().find(|d| d.class == Class::Aside).unwrap();
-    let Some(Effect::Analyse { overrides: Some(o), .. }) = m.update(Msg::MarkRetake(aside.id.clone())) else {
+    let Some(Effect::Analyse { decisions: Some(d), .. }) = m.update(Msg::MarkRetake(aside.id.clone())) else {
         panic!("a correction runs the analysis again");
     };
+    let o = d.overrides;
     assert_eq!(o.retakes, [aside.retake_at.unwrap_or(aside.start)]);
     assert!(m.is_working());
     m.update(Msg::Analysed(Err("stopped".into())));
 
-    let Some(Effect::Analyse { overrides: Some(o), .. }) = m.update(Msg::NotRetake(0)) else {
+    let Some(Effect::Analyse { decisions: Some(d), .. }) = m.update(Msg::NotRetake(0)) else {
         panic!("a correction runs the analysis again");
     };
+    let o = d.overrides;
     let g = &p.analysis.groups[0];
     assert_eq!(o.not_retakes.len(), g.passes.len() - 1);
     let second = &p.analysis.passes[g.passes[1]];

@@ -18,10 +18,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use leveller_audio::{Clip, Player};
-use leveller_io::reader::{self, Phase};
+use leveller_io::reader::{self, Phase, Project};
 use leveller_model::wav2vec2::{self, WAV2VEC2};
-use leveller_reader::analysis::Overrides;
-use leveller_reader::edit::PunchItem;
+use leveller_reader::edit::{Decisions, PunchItem};
 use leveller_reader::render;
 use leveller_reader_ui::{Chapter, ENVELOPE_SEC, Effect, Input, Model, Msg, Playback, View};
 use leveller_stages::{ChainOptions, build_chain};
@@ -49,6 +48,8 @@ struct Shell {
     model: Mutex<Model>,
     audio: Mutex<Option<Open>>,
     player: Sender<Sound>,
+    /// Projects to write, in order, on a thread of their own (`write_projects`).
+    saver: Sender<(PathBuf, Box<Project>)>,
     /// Counts the plays and stops asked for. A play is rendered on a thread
     /// of its own and only sent to the player if nothing was asked for since,
     /// so a stop, or a later play, is never overtaken by an earlier play that
@@ -108,16 +109,11 @@ fn is_working(app: &AppHandle) -> bool {
 
 fn run(app: &AppHandle, effect: Effect) {
     match effect {
-        Effect::Analyse { recording, script, overrides } => analyse(app.clone(), recording, script, overrides),
+        Effect::Analyse { recording, script, decisions } => analyse(app.clone(), recording, script, decisions.map(|d| *d)),
         Effect::Save(project) => {
             let recording = app.state::<Shell>().model.lock().expect("the model lock").recording().cloned();
-            if let Some(recording) = recording
-                && let Err(e) = reader::save_project(&recording, &project)
-            {
-                // From a thread, so the notice arrives as a view of its own
-                // after the one this `dispatch` is about to return.
-                let app = app.clone();
-                std::thread::spawn(move || publish(&app, Msg::SaveFailed(e.to_string())));
+            if let Some(recording) = recording {
+                let _ = app.state::<Shell>().saver.send((recording, project));
             }
         }
         Effect::Play(playback) => play(app, playback),
@@ -266,7 +262,7 @@ fn audio(app: &AppHandle) -> Option<Arc<Audio>> {
     app.state::<Shell>().audio.lock().expect("the audio lock").as_ref().map(|o| o.audio.clone())
 }
 
-fn analyse(app: AppHandle, recording: PathBuf, script: String, overrides: Option<Overrides>) {
+fn analyse(app: AppHandle, recording: PathBuf, script: String, decisions: Option<Decisions>) {
     std::thread::spawn(move || {
         let last: Mutex<Option<Instant>> = Mutex::new(None);
         let progress = |phase: Phase, fraction: f64| {
@@ -283,7 +279,7 @@ fn analyse(app: AppHandle, recording: PathBuf, script: String, overrides: Option
         // A panic must still end the run, or the window would show it
         // working for good and refuse every file after it.
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            reader::analyse_recording(&recording, &script, overrides.clone(), &progress).map_err(|e| e.to_string())
+            reader::analyse_recording(&recording, &script, decisions.clone(), &progress).map_err(|e| e.to_string())
         }))
         .unwrap_or_else(|panic| Err(panic_message(panic.as_ref())));
         match result {
@@ -355,6 +351,27 @@ fn source_time(spans: &[Span], position: f64) -> Option<f64> {
 /// The audio thread. It owns the player because the device stream is not
 /// `Send` on every platform, and it is the one place that knows when
 /// playback ran off the end.
+/// The writer thread. A project is half a megabyte of JSON on a long
+/// chapter, and writing it inside the call that answered a click held the
+/// click's reply for the time the disk took. Here the writes keep their
+/// order, and a run of decisions made faster than the disk is written once,
+/// as the last of them.
+fn write_projects(app: AppHandle, saves: mpsc::Receiver<(PathBuf, Box<Project>)>) {
+    while let Ok(first) = saves.recv() {
+        let mut pending = vec![first];
+        while let Ok(next) = saves.try_recv() {
+            // Only the newest of each recording's projects is worth writing.
+            pending.retain(|(recording, _)| *recording != next.0);
+            pending.push(next);
+        }
+        for (recording, project) in pending {
+            if let Err(e) = reader::save_project(&recording, &project) {
+                publish(&app, Msg::SaveFailed(e.to_string()));
+            }
+        }
+    }
+}
+
 fn audio_thread(app: AppHandle, commands: mpsc::Receiver<Sound>) {
     let mut playing: Option<(Player, Vec<Span>)> = None;
     let stop = |app: &AppHandle, playing: &mut Option<(Player, Vec<Span>)>| {
@@ -520,12 +537,14 @@ fn reveal(path: String) {
 
 fn main() {
     let (player, commands) = mpsc::channel();
+    let (saver, saves) = mpsc::channel();
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(Shell {
             model: Mutex::new(Model::new()),
             audio: Mutex::new(None),
             player,
+            saver,
             asked: Mutex::new(0),
         })
         .invoke_handler(tauri::generate_handler![view, send, choose_file, notes, reveal, envelope_bytes])
@@ -536,6 +555,8 @@ fn main() {
             }
             let handle = app.handle().clone();
             std::thread::spawn(move || audio_thread(handle, commands));
+            let handle = app.handle().clone();
+            std::thread::spawn(move || write_projects(handle, saves));
             publish(app.handle(), Msg::ModelInstalled(wav2vec2::installed(&WAV2VEC2)));
             publish(app.handle(), Msg::ShowChapters);
             // A file named on the command line, which is also how Windows and
