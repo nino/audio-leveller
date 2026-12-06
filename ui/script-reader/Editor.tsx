@@ -10,7 +10,7 @@
  * suggestions, not a list of chores.
  *
  * Keys: space play or stop, ← → word by word, ⌫ cut the selection, p send it
- * to the pick-up list, o hear the original or the edit, ⌘Z ⇧⌘Z undo and redo,
+ * to the re-record list, o hear the original or the edit, ⌘Z ⇧⌘Z undo and redo,
  * ⇥ ⇧⇥ next and previous open suggestion, j k next and previous suggestion,
  * and on a suggestion a, s, i, x, k, r, n as its buttons say.
  */
@@ -374,7 +374,7 @@ function SelectionBar(props: {
           </button>
           {s.words && (
             <button className="aqua-button small" onClick={props.onPickup} title="Record these words again">
-              Pick-up <kbd>p</kbd>
+              Re-record <kbd>p</kbd>
             </button>
           )}
           {props.restorable && (
@@ -629,7 +629,7 @@ function Script(props: {
           },
         },
         ...(sel.words
-          ? [{ label: "Pick-up: record these again", run: () => send({ kind: "pickup", from: sel.words![0], to: sel.words![1] + 1 }) }]
+          ? [{ label: "Re-record these words", run: () => send({ kind: "pickup", from: sel.words![0], to: sel.words![1] + 1 }) }]
           : []),
       ]);
       return out;
@@ -638,7 +638,12 @@ function Script(props: {
 
     const issueId = inserted ? span?.dataset.issue : (word.issue ?? null);
     const issue = editor.issues.find((x) => x.id === issueId) ?? editor.hiddenIssues.find((x) => x.id === issueId);
+    // A divergence offers its own re-record of these words, so the word's
+    // own would be the same item twice. Asked of the action, not its label,
+    // so renaming the button cannot bring the double back.
+    let rerecords = false;
     if (issue?.kind === "divergence") {
+      rerecords = actionsFor(issue).some((a) => a.input.kind === "resolve" && a.input.resolution === "keepScript");
       const items: MenuEntries = actionsFor(issue).map((a) => ({ label: a.label, checked: a.pressed, run: () => send(a.input) }));
       if (issue.alike > 1 && issue.resolution === "open")
         items.splice(items.findIndex((x) => x?.label === "Recording is correct") + 1, 0, {
@@ -658,10 +663,9 @@ function Script(props: {
       group([
         { label: "Play from here", run: () => send({ kind: "playFrom", seconds: a }) },
         { label: `Cut ${quote(word.raw)}`, disabled: word.state === "cut", run: () => send({ kind: "cut", from: a, to: b }) },
-        // A divergence offers its own pick-up, which is this one.
-        ...(out.some((x) => x?.label === "Pick-up")
+        ...(rerecords
           ? []
-          : [{ label: `Pick-up ${quote(word.raw)}`, run: () => send({ kind: "pickup", from: i, to: i + 1 }) }]),
+          : [{ label: `Re-record ${quote(word.raw)}`, run: () => send({ kind: "pickup", from: i, to: i + 1 }) }]),
         { label: `Add a pause before ${quote(word.raw)}`, run: () => send({ kind: "addPause", at: a }) },
       ]);
     }
@@ -1094,7 +1098,7 @@ function actionsFor(issue: IssueView): Action[] {
   return [
     misheard,
     resolve("acceptRead", "Accept as read", "a", "The reading is fine: the script changes to match it"),
-    resolve("keepScript", "Pick-up", "s", "Record it again"),
+    resolve("keepScript", "Re-record", "s", "Record it again"),
     resolve("ignore", "Dismiss", "i"),
   ];
 }
@@ -1220,7 +1224,7 @@ function Export({ view, editor, send, onClose }: { view: View; editor: EditorVie
           {copied === "script" ? "Copied" : "Copy the revised script"}
         </button>
         <button className="aqua-button small" disabled={editor.punchList.length === 0} onClick={() => void copy("pickups")}>
-          {copied === "pickups" ? "Copied" : "Copy the pick-up list"}
+          {copied === "pickups" ? "Copied" : "Copy the re-record list"}
         </button>
       </div>
       {editor.punchList.length > 0 && (

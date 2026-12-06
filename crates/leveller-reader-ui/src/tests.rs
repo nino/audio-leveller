@@ -273,7 +273,7 @@ fn words_can_be_sent_to_the_pickup_list() {
     let e = m.view().editor.unwrap();
     assert!(e.words[cat].pickup && e.words[cat + 2].pickup);
     assert_eq!(e.punch_list.iter().filter(|p| p.id.starts_with("pickup")).count(), 1, "merged");
-    assert!(e.edits.iter().any(|x| x.label == "Pick-up “cat sat on”"), "{:?}", e.edits);
+    assert!(e.edits.iter().any(|x| x.label == "Re-record “cat sat on”"), "{:?}", e.edits);
 }
 
 /// The names `ui/script-reader/ipc.ts` reads. A rename here that is not
@@ -588,6 +588,8 @@ fn one_decision_settles_every_like_mishearing_but_not_one_already_decided() {
         id: ids[2].clone(),
         resolution: Resolution::KeepScript,
     });
+    let edits = m.view().editor.unwrap().edits;
+    assert!(edits.iter().any(|x| x.kind == "pickup" && x.label.starts_with("Re-record “Mahuika")), "{edits:?}");
     assert!(
         m.update(Msg::ResolveAlike {
             id: ids[0].clone(),
