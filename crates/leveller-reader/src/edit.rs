@@ -27,6 +27,12 @@ pub enum Resolution {
     Ignore,
     /// Remove the audio. Only for added words.
     Cut,
+    /// The recording reads the script and the transcript misheard it, as an
+    /// aligner will with a name it has never seen. The words show as read
+    /// and nothing changes in the edit or the script. Unlike `Ignore`, which
+    /// leaves the flag standing for someone to come back to, this settles
+    /// what was said.
+    Misheard,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -157,11 +163,16 @@ impl EditMap {
     /// Where a moment of the recording is in the edit, if the edit keeps it.
     /// Room tone is not where its stretch of the recording is: that plays
     /// where the recording put it, if the edit keeps it there.
+    ///
+    /// A pause added where the edit took the recording out (in the middle of
+    /// a shortened pause, say) is the one place that moment still has: its
+    /// start.
     pub fn to_edit(&self, source: f64) -> Option<f64> {
         self.placed
             .iter()
             .find(|p| p.fill.is_none() && source >= p.start - 1e-6 && source <= p.end + 1e-6)
             .map(|p| p.at + (source - p.start).clamp(0.0, p.end - p.start))
+            .or_else(|| self.placed.iter().find(|p| p.fill.is_some_and(|f| (f - source).abs() < 1e-9)).map(|p| p.at))
     }
 
     /// Where a moment of the edit comes from in the recording. In an added
@@ -429,7 +440,10 @@ impl Decisions {
     /// What to keep of the recording, in order, before any pause is changed:
     /// the comps, and the cuts.
     fn kept(&self, analysis: &Analysis) -> Vec<Piece> {
-        let mut replacements: Vec<(f64, f64, Vec<Piece>)> = Vec::new();
+        // Each replacement: the stretch it takes out, what plays instead,
+        // and how much of the pause before and after the stretch the kept
+        // audio either side may search for its cut.
+        let mut replacements: Vec<(f64, f64, Vec<Piece>, f64, f64)> = Vec::new();
         for g in &analysis.groups {
             if self.status(g) == GroupStatus::Rejected {
                 continue;
@@ -438,7 +452,23 @@ impl Decisions {
             // other stretches are cut and the audio between them is kept.
             let mut comp = Some(comp_pieces(analysis, g, &self.owner(g)));
             for (r0, r1) in group_cuts(analysis, g) {
-                replacements.push((r0, r1, comp.take().unwrap_or_default()));
+                let mut pieces = comp.take().unwrap_or_default();
+                // Where the comp carries straight on from the audio beside
+                // the stretch (it starts with the take recorded there) there
+                // is no cut; elsewhere both sides of the join get room to
+                // settle into the pause beside their word, as every other
+                // join of a comp does.
+                let starts_there = pieces.first().is_some_and(|p| (p.start - r0).abs() < 1e-9);
+                let ends_there = pieces.last().is_some_and(|p| (p.end - r1).abs() < 1e-9);
+                if let Some(first) = pieces.first_mut().filter(|_| !starts_there) {
+                    first.lead = gap_at(analysis, g, first.start, true);
+                }
+                if let Some(last) = pieces.last_mut().filter(|_| !ends_there) {
+                    last.tail = gap_at(analysis, g, last.end, false);
+                }
+                let pre = if starts_there { 0.0 } else { gap_at(analysis, g, r0, true) };
+                let post = if ends_there { 0.0 } else { gap_at(analysis, g, r1, false) };
+                replacements.push((r0, r1, pieces, pre, post));
             }
         }
         for d in &analysis.divergences {
@@ -455,12 +485,14 @@ impl Decisions {
                     Piece { tail: (d.start - before).min(MAX_WINDOW), ..Piece::span(before, before) },
                     Piece { lead: (after - d.end).min(MAX_WINDOW), ..Piece::span(after, after) },
                 ],
+                0.0,
+                0.0,
             ));
         }
         replacements.sort_by(|a, b| a.0.total_cmp(&b.0));
         // An insertion cut inside an applied group's region is part of that
         // group's decision; drop overlapping replacements after the first.
-        let mut kept: Vec<(f64, f64, Vec<Piece>)> = Vec::new();
+        let mut kept: Vec<(f64, f64, Vec<Piece>, f64, f64)> = Vec::new();
         for r in replacements {
             if kept.last().is_some_and(|k| r.0 < k.1) {
                 continue;
@@ -470,12 +502,20 @@ impl Decisions {
 
         let mut out: Vec<Piece> = Vec::new();
         let mut cursor = 0.0;
-        for (r0, r1, pieces) in kept {
-            out.push(Piece::span(cursor, r0));
-            out.extend(pieces);
-            cursor = r1;
+        let mut lead = 0.0;
+        for (k, (r0, r1, pieces, pre, post)) in kept.iter().enumerate() {
+            // The audio before the stretch stops short of its first word by
+            // the pause before it, free to settle anywhere in that pause; the
+            // audio after starts the same way past its last word. Never into
+            // the audio the neighbouring replacements take.
+            let end = (r0 - pre).max(cursor);
+            out.push(Piece { lead, tail: r0 - end, ..Piece::span(cursor, end) });
+            out.extend(pieces.iter().copied());
+            let next = kept.get(k + 1).map_or(analysis.duration, |n| n.0);
+            cursor = (r1 + post).min(next).max(*r1);
+            lead = cursor - r1;
         }
-        out.push(Piece::span(cursor, analysis.duration));
+        out.push(Piece { lead, ..Piece::span(cursor, analysis.duration) });
         merge(subtract(merge(out), &self.cuts, CUT_WINDOW))
     }
 
@@ -605,9 +645,17 @@ impl Decisions {
                 }
                 Kind::Deletion => {
                     let (a, b) = (&script.words[d.from], &script.words[d.to - 1]);
-                    // Take the space before the run with it.
-                    let start = a.from - a.before.len();
-                    edits.push((start, b.to, String::new()));
+                    // Take the spaces before the run with it, but not a
+                    // paragraph break or a dash: at the start of a paragraph
+                    // the spaces after the run go instead.
+                    let spaces = a.before.len() - a.before.trim_end_matches([' ', '\t']).len();
+                    let (start, end) = if spaces > 0 {
+                        (a.from - spaces, b.to)
+                    } else {
+                        let after = &script.text[b.to..];
+                        (a.from, b.to + after.len() - after.trim_start_matches([' ', '\t']).len())
+                    };
+                    edits.push((start, end, String::new()));
                 }
                 Kind::Insertion => {
                     let at = script.words.get(d.from).map_or(script.text.len(), |w| w.from);
@@ -694,6 +742,18 @@ pub fn segments(owner: &[Option<usize>], from: usize) -> Vec<Segment> {
         }
     }
     out
+}
+
+/// The pause beside a member's reading of a group's words that starts
+/// (`before`) or ends at `t`, as far as a cut may wander into it.
+fn gap_at(analysis: &Analysis, group: &RetakeGroup, t: f64, before: bool) -> f64 {
+    group
+        .passes
+        .iter()
+        .flat_map(|&p| &analysis.passes[p].words)
+        .find(|r| if before { (r.start - t).abs() < 1e-9 } else { (r.end - t).abs() < 1e-9 })
+        .map_or(0.0, |r| if before { r.gap_before } else { r.gap_after })
+        .min(MAX_WINDOW)
 }
 
 /// The pieces a comp keeps, joins given room to move into the pauses beside
@@ -796,12 +856,23 @@ fn add_pauses(pieces: Vec<Piece>, added: &[AddedPause]) -> Vec<Piece> {
             fill.push(Piece { fill: Some(pause.at), ..Piece::span(t0, t0 + take) });
             left -= take;
         }
-        let k = out.iter().position(|p| p.fill.is_none() && p.end > pause.at + 1e-6).unwrap_or(out.len());
-        if let Some(&p) = out.get(k).filter(|p| p.start < pause.at - 1e-6) {
+        // The piece the moment is in; or, where the edit removed it, the
+        // piece that carries on after it in the recording. Not the first
+        // piece that ends after it: a comp can take a pick-up recorded at the
+        // end of the session early in the edit.
+        let inside = out.iter().position(|p| p.fill.is_none() && p.start < pause.at - 1e-6 && p.end > pause.at + 1e-6);
+        if let Some(k) = inside {
+            let p = out[k];
             out[k] = Piece { end: pause.at, tail: 0.0, ..p };
             out.insert(k + 1, Piece { start: pause.at, lead: 0.0, ..p });
             out.splice(k + 1..k + 1, fill);
         } else {
+            let k = out
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.fill.is_none() && p.start >= pause.at - 1e-6)
+                .min_by(|x, y| x.1.start.total_cmp(&y.1.start))
+                .map_or(out.len(), |(k, _)| k);
             out.splice(k..k, fill);
         }
     }
@@ -819,6 +890,9 @@ fn subtract(pieces: Vec<Piece>, cuts: &[(f64, f64)], window: f64) -> Vec<Piece> 
             if b <= r.start || a >= r.end {
                 continue;
             }
+            // Half the cut each at most, so the two edges cannot cross and
+            // play the same audio twice.
+            let window = window.min((b - a) / 2.0);
             if a > r.start {
                 out.push(Piece { end: a, tail: window, ..r });
             }
@@ -1224,6 +1298,58 @@ mod tests {
         assert!(d.add_pause(at, 1.0, tone), "a second press at the same place lengthens it");
         assert_eq!(d.added.len(), 1);
         assert!((d.added[0].seconds - (length * 2.5 + 1.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn every_join_of_an_applied_comp_has_room_to_settle() {
+        let (_, a) = analyse_said(SENTENCE, SAID);
+        let pieces = Decisions::default().pieces(&a);
+        for w in pieces.windows(2) {
+            if (w[0].end - w[1].start).abs() > 1e-9 {
+                assert!(w[0].tail > 0.0 || w[1].lead > 0.0, "a hard cut at the word's edge: {w:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_short_cut_cannot_play_its_edges_twice() {
+        let (_, a) = analyse_said("The cat sat on the mat.", "the cat sat on the mat");
+        let mut d = Decisions::default();
+        d.cut(1.0, 1.015);
+        let pieces = d.pieces(&a);
+        assert_eq!(pieces.len(), 2);
+        assert!(pieces[0].end + pieces[0].tail <= pieces[1].start - pieces[1].lead + 1e-9, "{pieces:?}");
+    }
+
+    #[test]
+    fn a_pause_goes_where_it_was_added_even_after_a_pick_up_in_the_edit() {
+        // A pick-up from the end of the session plays early in the edit.
+        let pieces = vec![Piece::span(0.0, 100.0), Piece::span(3600.0, 3610.0), Piece::span(110.0, 3600.0), Piece::span(3610.0, 4000.0)];
+        let out = add_pauses(pieces, &[AddedPause { at: 500.0, seconds: 1.0, tone: (10.0, 11.0) }]);
+        let k = out.iter().position(|p| p.fill.is_some()).unwrap();
+        assert_eq!((out[k - 1].start, out[k - 1].end, out[k + 1].start), (110.0, 500.0, 500.0), "{out:?}");
+    }
+
+    #[test]
+    fn a_pause_added_inside_a_shortened_one_still_has_a_place_in_the_edit() {
+        let (_, a) = analyse_said("The cat sat. It slept on the mat.", "the cat sat / / it slept on the mat");
+        let mut d = Decisions::default();
+        let Pause { start, end, .. } = d.pauses(&a, 1.0)[0];
+        d.shorten(start, end, 0.5);
+        let at = pause_point(&a, end);
+        d.add_pause(at, 2.0, room_tone(&a, &[], 0.01).unwrap());
+        let map = EditMap::new(&d.pieces(&a));
+        let t = map.to_edit(at).expect("the pause's own moment");
+        assert!((map.to_source(t + 1.0) - at).abs() < 1e-9);
+    }
+
+    #[test]
+    fn accepting_a_skipped_first_word_keeps_the_paragraph_break() {
+        let (doc, a) = analyse_said("It ended.\n\nThen she left.", "it ended she left");
+        let skip = a.divergences.iter().find(|d| d.kind == Kind::Deletion).expect("“Then” skipped");
+        let mut d = Decisions::default();
+        d.resolutions.insert(skip.id.clone(), Resolution::AcceptRead);
+        assert_eq!(d.revised_script(&doc, &a), "It ended.\n\nshe left.");
     }
 
     #[test]

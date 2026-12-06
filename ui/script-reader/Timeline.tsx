@@ -192,7 +192,6 @@ export function Timeline(props: Props) {
   return (
     <div className="timeline">
       <div className="tl-head">
-        <span className="tl-title">{axis.edit ? "The edit" : "The recording as it was"}</span>
         <span className="mono dim">
           {formatTime(l)} – {formatTime(Math.min(duration, l + span))}
         </span>

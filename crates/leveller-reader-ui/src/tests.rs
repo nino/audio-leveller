@@ -366,7 +366,14 @@ fn a_long_pause_is_tightened_with_one_press_and_can_be_put_back() {
     assert_eq!(m.view().editor.unwrap().words[word].raw, "The");
     let before = m.view().editor.unwrap().edit_duration;
 
-    assert!(matches!(m.update(Msg::ShortenPause { start: pause.start, end: pause.end }), Some(Effect::Save(_))));
+    assert!(matches!(
+        m.update(Msg::ShortenPause {
+            start: pause.start,
+            end: pause.end,
+            keep: None
+        }),
+        Some(Effect::Save(_))
+    ));
     let editor = m.view().editor.unwrap();
     let now = &editor.words[word].pauses[0];
     assert_eq!((now.kind, now.seconds), ("shortened", 0.7));
@@ -375,6 +382,37 @@ fn a_long_pause_is_tightened_with_one_press_and_can_be_put_back() {
     assert!((gone - (pause.seconds - 0.7)).abs() < 0.06, "{gone}");
     let listed = editor.edits.iter().find(|e| e.kind == "pause").expect("in the list");
     assert!(listed.label.starts_with("Pause "), "{}", listed.label);
+
+    // Dragged to another length, and then out to the whole pause.
+    m.update(Msg::ShortenPause {
+        start: pause.start,
+        end: pause.end,
+        keep: Some(0.4),
+    });
+    assert_eq!(
+        long_pauses(&m)
+            .iter()
+            .find(|(w, _)| *w == word)
+            .unwrap()
+            .1
+            .seconds,
+        0.4
+    );
+    m.update(Msg::ShortenPause {
+        start: pause.start,
+        end: pause.end,
+        keep: Some(pause.seconds),
+    });
+    assert_eq!(
+        long_pauses(&m)
+            .iter()
+            .find(|(w, _)| *w == word)
+            .unwrap()
+            .1
+            .kind,
+        "long"
+    );
+    m.update(Msg::Undo);
 
     m.update(Msg::RemoveEdit(listed.id.clone()));
     assert_eq!(m.view().editor.unwrap().edit_duration, before);
@@ -437,4 +475,120 @@ fn an_added_pause_lengthens_the_edit_and_is_listed() {
 
     m.update(Msg::RemoveEdit(added.edit.clone().unwrap()));
     assert_eq!(m.view().editor.unwrap().edit_duration, before);
+}
+
+fn misheard() -> Model {
+    let script = "So Mahuika came home. Then Mahuika slept, and Mahuika dreamed.";
+    let (_, analysis) = analyse_said(
+        script,
+        "so maheka came home then maheka slept and maheka dreamed",
+    );
+    let project = Project {
+        script: script.into(),
+        analysis,
+        ..project()
+    };
+    let mut m = Model::new();
+    m.update(Msg::Opened {
+        recording: PathBuf::from("/tmp/take.wav"),
+        project: Some(Box::new(project)),
+    });
+    m
+}
+
+#[test]
+fn a_misheard_word_reads_as_written_and_can_be_taken_back() {
+    let mut m = misheard();
+    let editor = m.view().editor.unwrap();
+    let first = editor
+        .issues
+        .iter()
+        .find(|i| i.heard == "maheka")
+        .expect("the mishearing")
+        .clone();
+    assert_eq!(first.alike, 3, "the same name misheard three times");
+    assert!(
+        m.update(Msg::Resolve {
+            id: first.id.clone(),
+            resolution: Resolution::Misheard
+        })
+        .is_some()
+    );
+    let editor = m.view().editor.unwrap();
+    let word = &editor.words[first.from];
+    assert_eq!(
+        (word.heard.as_deref(), word.class, word.state),
+        (None, None, "read"),
+        "shown as read"
+    );
+    assert_eq!(
+        word.issue.as_deref(),
+        Some(first.id.as_str()),
+        "still found by a click"
+    );
+    let edit = editor
+        .edits
+        .iter()
+        .find(|e| e.id == format!("res:{}", first.id))
+        .expect("listed among the edits");
+    assert_eq!(edit.label, "Read right: “Mahuika”");
+    // The others are still open, and say so.
+    let rest: Vec<_> = editor
+        .issues
+        .iter()
+        .filter(|i| i.heard == "maheka" && i.id != first.id)
+        .collect();
+    assert_eq!(rest.len(), 2);
+    assert!(
+        rest.iter()
+            .all(|i| i.alike == 2 && i.resolution == Resolution::Open)
+    );
+    // The script and the edit are as they were.
+    let p = m.project().unwrap();
+    let doc = leveller_reader::script::ScriptDoc::parse(&p.script);
+    assert_eq!(p.decisions.revised_script(&doc, &p.analysis), p.script);
+    assert!(edit::punch_list(&doc, &p.analysis, &p.decisions).is_empty());
+    m.update(Msg::RemoveEdit(format!("res:{}", first.id)));
+    assert_eq!(
+        m.project().unwrap().decisions.resolution(&first.id),
+        Resolution::Open
+    );
+}
+
+#[test]
+fn one_decision_settles_every_like_mishearing_but_not_one_already_decided() {
+    let mut m = misheard();
+    let ids: Vec<String> = m
+        .view()
+        .editor
+        .unwrap()
+        .issues
+        .iter()
+        .filter(|i| i.heard == "maheka")
+        .map(|i| i.id.clone())
+        .collect();
+    assert_eq!(ids.len(), 3);
+    m.update(Msg::Resolve {
+        id: ids[2].clone(),
+        resolution: Resolution::KeepScript,
+    });
+    assert!(
+        m.update(Msg::ResolveAlike {
+            id: ids[0].clone(),
+            resolution: Resolution::Misheard
+        })
+        .is_some()
+    );
+    let d = &m.project().unwrap().decisions;
+    assert_eq!(d.resolution(&ids[0]), Resolution::Misheard);
+    assert_eq!(d.resolution(&ids[1]), Resolution::Misheard);
+    assert_eq!(
+        d.resolution(&ids[2]),
+        Resolution::KeepScript,
+        "a decision made by hand stands"
+    );
+    // One step back undoes all of them.
+    m.update(Msg::Undo);
+    let d = &m.project().unwrap().decisions;
+    assert_eq!(d.resolution(&ids[1]), Resolution::Open);
 }

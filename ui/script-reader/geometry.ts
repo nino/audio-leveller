@@ -24,7 +24,9 @@ export function toEdit(map: Placed[], source: number): number | null {
       return p.at + Math.min(Math.max(source - p.start, 0), p.end - p.start);
     }
   }
-  return null;
+  // A pause added where the edit took the recording out: its start is the
+  // one place that moment still has.
+  return map.find((p) => p.fill != null && Math.abs(p.fill - source) < 1e-9)?.at ?? null;
 }
 
 /** Where a moment of the edit comes from in the recording: in an added pause, where it was added. */

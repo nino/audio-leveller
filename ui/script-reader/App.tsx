@@ -54,6 +54,16 @@ export function App() {
     document.body.classList.toggle("inactive", view ? !view.windowActive : false);
   }, [view?.windowActive]);
 
+  // The webview's own menu (Reload, Inspect Element) is no use to anyone
+  // editing a chapter. Text fields keep theirs, for Cut, Copy and Paste.
+  useEffect(() => {
+    const quiet = (e: MouseEvent) => {
+      if (!typingIn(e.target)) e.preventDefault();
+    };
+    document.addEventListener("contextmenu", quiet);
+    return () => document.removeEventListener("contextmenu", quiet);
+  }, []);
+
   return (
     <div className={`window ${view?.dragOver ? "drag-over" : ""}`}>
       <TitleBar name={view?.recordingName ?? null} />

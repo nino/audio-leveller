@@ -199,6 +199,7 @@ kbd {
 }
 
 .script {
+  position: relative;
   flex: 1;
   min-height: 0;
   overflow-y: auto;
@@ -385,12 +386,16 @@ kbd {
 }
 
 /* A pause in the text, to tighten with a press or put back. */
+/* A fixed width, so a press or a hover never changes the line it sits on. */
 .pause {
   display: inline-block;
+  box-sizing: border-box;
+  width: 4.6em;
+  text-align: center;
   font: 10px/1 "Lucida Grande", sans-serif;
   vertical-align: 0.35em;
   margin: 0 3px 0 1px;
-  padding: 2px 5px;
+  padding: 2px 0;
   border-radius: 7px;
   cursor: pointer;
   white-space: nowrap;
@@ -411,13 +416,77 @@ kbd {
   display: inline;
 }
 
+.pause.p-long:hover .now {
+  display: none;
+}
+
 .pause.p-shortened {
   color: #2f6b35;
   background: #dcebdc;
 }
 
 .pause.p-shortened:hover {
-  text-decoration: line-through;
+  background: #c5dfc6;
+}
+
+.pause-handle {
+  position: absolute;
+  z-index: 20;
+  width: 236px;
+  margin: 0;
+  padding: 10px 12px 8px;
+  border-radius: 6px;
+  background: linear-gradient(to bottom, #fdfdfd, #eef1f6);
+  border: 1px solid rgba(0, 0, 0, 0.3);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.3);
+  font-size: 11px;
+  line-height: 1.4;
+  font-family: "Lucida Grande", sans-serif;
+}
+
+.pause-track {
+  position: relative;
+  height: 14px;
+  border-radius: 7px;
+  background: #ddd;
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.3);
+  cursor: ew-resize;
+  touch-action: none;
+}
+
+.pause-kept {
+  height: 100%;
+  border-radius: 7px;
+  background: linear-gradient(to bottom, #9fd0a2, #5ea763);
+}
+
+.pause-knob {
+  position: absolute;
+  top: -3px;
+  width: 18px;
+  height: 18px;
+  margin-left: -9px;
+  border-radius: 50%;
+  border: 1px solid #6d6d6d;
+  background: linear-gradient(to bottom, #fff, #d6d6d6);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+  pointer-events: none;
+}
+
+.pause-handle-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.pause-handle-row .mono {
+  flex: 1;
+  white-space: nowrap;
+}
+
+.pause-handle-row .aqua-button {
+  white-space: nowrap;
 }
 
 .pause.p-added {
@@ -661,10 +730,6 @@ kbd {
 
 .tl-head .dim {
   color: #9aa;
-}
-
-.tl-title {
-  font-weight: bold;
 }
 
 .zoom {
@@ -1036,4 +1101,58 @@ body.inactive .aqua-button.pressed {
 
 body.inactive .toolbar {
   background: transparent;
+}
+
+/* The drawn chevron, centred on the button's label box. */
+.aqua-button.back {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+/* ---- the context menu ---- */
+
+.context-menu {
+  position: fixed;
+  z-index: 50;
+  min-width: 180px;
+  padding: 4px 0;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.97);
+  border: 1px solid rgba(0, 0, 0, 0.25);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+  font-family: "Lucida Grande", sans-serif;
+  font-size: 13px;
+  line-height: 1.5;
+  color: #111;
+  cursor: default;
+  user-select: none;
+}
+
+.context-menu .item {
+  display: flex;
+  align-items: center;
+  padding: 1px 18px 1px 0;
+  white-space: nowrap;
+}
+
+.context-menu .tick {
+  width: 20px;
+  text-align: center;
+  flex: none;
+}
+
+.context-menu .item.hot {
+  color: #fff;
+  background: linear-gradient(to bottom, #6aa5f7, #2a6fe0);
+}
+
+.context-menu .item.disabled {
+  color: #9a9a9a;
+}
+
+.context-menu .rule {
+  height: 1px;
+  margin: 4px 0;
+  background: #dcdcdc;
 }

@@ -149,6 +149,17 @@ fn run(app: &AppHandle, effect: Effect) {
     }
 }
 
+/// Open what was dropped or named, recordings before scripts: a recording
+/// and its script can come together in any order, and opening a recording
+/// sets aside the script of the chapter open before it.
+fn open_all(app: &AppHandle, mut paths: Vec<PathBuf>) {
+    paths.retain(|p| is_wav(p) || is_script(p) || is_reader_folder(p));
+    paths.sort_by_key(|p| is_script(p));
+    for path in paths {
+        open(app, path);
+    }
+}
+
 fn extension_is(path: &Path, extensions: &[&str]) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
@@ -561,9 +572,7 @@ fn main() {
             publish(app.handle(), Msg::ShowChapters);
             // A file named on the command line, which is also how Windows and
             // Linux hand over a file opened from the file manager.
-            for path in std::env::args_os().skip(1).map(PathBuf::from) {
-                open(app.handle(), path);
-            }
+            open_all(app.handle(), std::env::args_os().skip(1).map(PathBuf::from).collect());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -575,10 +584,7 @@ fn main() {
                 }
                 WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. }) => {
                     publish(app, Msg::DragOver(false));
-                    // A recording and its script can be dropped together.
-                    for path in paths.iter().filter(|p| is_wav(p) || is_script(p) || is_reader_folder(p)) {
-                        open(app, path.clone());
-                    }
+                    open_all(app, paths.clone());
                 }
                 WindowEvent::DragDrop(DragDropEvent::Leave) => publish(app, Msg::DragOver(false)),
                 WindowEvent::Focused(active) => {

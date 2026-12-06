@@ -86,6 +86,9 @@ pub struct EditorView {
     pub words: Vec<WordView>,
     pub after: String,
     pub issues: Vec<IssueView>,
+    /// Divergences in the classes filtered out of the list. Their words are
+    /// still marked, and a right-click on one still offers its decisions.
+    pub hidden_issues: Vec<IssueView>,
     pub selected: Option<String>,
     pub filters: Vec<FilterView>,
     pub open: usize,
@@ -186,6 +189,9 @@ pub struct IssueView {
     /// Added words the person can say were a retake after all.
     pub can_retake: bool,
     pub group: Option<usize>,
+    /// Open divergences just like this one, itself included, which one
+    /// decision can settle together.
+    pub alike: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -267,6 +273,7 @@ pub enum Input {
     #[serde(rename_all = "camelCase")]
     Step { delta: i32, open_only: bool },
     Resolve { id: String, resolution: Resolution },
+    ResolveAlike { id: String, resolution: Resolution },
     MarkRetake { id: String },
     NotRetake { group: usize },
     ToggleFilter { class: Class },
@@ -279,7 +286,7 @@ pub enum Input {
     Cut { from: f64, to: f64 },
     Restore { from: f64, to: f64 },
     Pickup { from: usize, to: usize },
-    ShortenPause { start: f64, end: f64 },
+    ShortenPause { start: f64, end: f64, keep: Option<f64> },
     ShortenAllPauses,
     AddPause { at: f64 },
     SetPauseSettings { settings: PauseSettings },
@@ -308,6 +315,7 @@ impl From<Input> for Msg {
             Input::SelectIssue { id } => Msg::SelectIssue(id),
             Input::Step { delta, open_only } => Msg::Step { delta, open_only },
             Input::Resolve { id, resolution } => Msg::Resolve { id, resolution },
+            Input::ResolveAlike { id, resolution } => Msg::ResolveAlike { id, resolution },
             Input::MarkRetake { id } => Msg::MarkRetake(id),
             Input::NotRetake { group } => Msg::NotRetake(group),
             Input::ToggleFilter { class } => Msg::ToggleFilter(class),
@@ -320,7 +328,7 @@ impl From<Input> for Msg {
             Input::Cut { from, to } => Msg::Cut { from, to },
             Input::Restore { from, to } => Msg::Restore { from, to },
             Input::Pickup { from, to } => Msg::Pickup { from, to },
-            Input::ShortenPause { start, end } => Msg::ShortenPause { start, end },
+            Input::ShortenPause { start, end, keep } => Msg::ShortenPause { start, end, keep },
             Input::ShortenAllPauses => Msg::ShortenAllPauses,
             Input::AddPause { at } => Msg::AddPause { at },
             Input::SetPauseSettings { settings } => Msg::SetPauseSettings(settings),
@@ -423,6 +431,16 @@ fn editor(model: &Model, p: &Project, doc: &ScriptDoc) -> EditorView {
     }
     for x in &live {
         let resolution = d.resolution(&x.id);
+        if resolution == Resolution::Misheard {
+            // Read as written: the words keep their state and lose the
+            // flag, and only the id stays, so a click still finds it.
+            if x.kind != Kind::Insertion {
+                for word in &mut words[x.from..x.to] {
+                    word.issue = Some(x.id.clone());
+                }
+            }
+            continue;
+        }
         let state = if resolution == Resolution::Open { "issue" } else { "resolved" };
         match x.kind {
             Kind::Insertion => {
@@ -450,29 +468,41 @@ fn editor(model: &Model, p: &Project, doc: &ScriptDoc) -> EditorView {
     marks(&mut words, p, map, &owners);
     pauses(&mut words, p, &model.pauses);
 
-    let mut issues: Vec<IssueView> = live
-        .iter()
-        .filter(|x| !model.hidden.contains(&x.class))
-        .map(|x| IssueView {
-            id: x.id.clone(),
-            kind: "divergence",
-            class: Some(x.class),
-            label: x.class.label().to_string(),
-            start: x.start,
-            end: x.end,
-            from: x.from,
-            to: x.to,
-            expected: if x.from < x.to { doc.excerpt(x.from, x.to) } else { String::new() },
-            heard: x.heard.clone(),
-            confidence: x.confidence,
-            resolution: d.resolution(&x.id),
-            status: None,
-            why: x.why.clone(),
-            can_cut: x.kind == Kind::Insertion,
-            can_retake: x.kind == Kind::Insertion && x.class != Class::Disfluency,
-            group: None,
-        })
-        .collect();
+    // How many open divergences share each kind and words, counted once
+    // rather than per issue, which on a long chapter would be quadratic.
+    let mut open_alike: std::collections::HashMap<(Kind, String, String), usize> = std::collections::HashMap::new();
+    for x in &live {
+        if d.resolution(&x.id) == Resolution::Open {
+            *open_alike.entry(crate::alike_key(doc, x)).or_default() += 1;
+        }
+    }
+    let alike = |x: &Divergence| {
+        let open = open_alike.get(&crate::alike_key(doc, x)).copied().unwrap_or(0);
+        open + usize::from(d.resolution(&x.id) != Resolution::Open)
+    };
+    let divergence = |x: &&Divergence| IssueView {
+        id: x.id.clone(),
+        kind: "divergence",
+        class: Some(x.class),
+        label: x.class.label().to_string(),
+        start: x.start,
+        end: x.end,
+        from: x.from,
+        to: x.to,
+        expected: if x.from < x.to { doc.excerpt(x.from, x.to) } else { String::new() },
+        heard: x.heard.clone(),
+        confidence: x.confidence,
+        resolution: d.resolution(&x.id),
+        status: None,
+        why: x.why.clone(),
+        can_cut: x.kind == Kind::Insertion,
+        can_retake: x.kind == Kind::Insertion && x.class != Class::Disfluency,
+        group: None,
+        alike: alike(x),
+    };
+    let (shown, hidden): (Vec<&Divergence>, Vec<&Divergence>) = live.iter().partition(|x| !model.hidden.contains(&x.class));
+    let mut issues: Vec<IssueView> = shown.iter().map(divergence).collect();
+    let hidden_issues: Vec<IssueView> = hidden.iter().map(divergence).collect();
     for (k, g) in a.groups.iter().enumerate() {
         let (start, end) = edit::group_region(a, g).unwrap_or((0.0, 0.0));
         issues.push(IssueView {
@@ -493,6 +523,7 @@ fn editor(model: &Model, p: &Project, doc: &ScriptDoc) -> EditorView {
             can_cut: false,
             can_retake: false,
             group: Some(k),
+            alike: 1,
         });
     }
     issues.sort_by(|x, y| x.start.total_cmp(&y.start));
@@ -534,6 +565,7 @@ fn editor(model: &Model, p: &Project, doc: &ScriptDoc) -> EditorView {
         open,
         resolved: issues.len() - open,
         issues,
+        hidden_issues,
         selected: model.selected.clone(),
         filters,
         takes: takes(p, doc, map, &owners),
@@ -789,6 +821,8 @@ pub(crate) fn edits(p: &Project, doc: &ScriptDoc) -> Vec<EditView> {
             (Resolution::AcceptRead, Kind::Substitution) => ("script", format!("Script reads “{}”", x.heard)),
             (Resolution::KeepScript, Kind::Insertion) => ("pickup", format!("Pick-up around “{}”", x.heard)),
             (Resolution::KeepScript, _) => ("pickup", format!("Pick-up “{}”", expected())),
+            (Resolution::Misheard, Kind::Insertion) => ("heard", format!("Not said: “{}”", x.heard)),
+            (Resolution::Misheard, _) => ("heard", format!("Read right: “{}”", expected())),
             (Resolution::Open | Resolution::Ignore, _) => continue,
         };
         out.push(EditView { id: format!("res:{}", x.id), kind, label, at: x.start });

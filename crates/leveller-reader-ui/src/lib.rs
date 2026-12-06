@@ -26,6 +26,49 @@ use serde::Serialize;
 mod view;
 pub use view::{Input, View};
 
+/// The open divergences like `id`, itself among them: the same kind, and the
+/// same words in the script and heard once case and punctuation are set
+/// aside. Only open ones, so a decision made by hand is never overwritten,
+/// and only live ones (not in a take the comp drops), so the count shown is
+/// the count the person can see.
+pub(crate) fn alike(p: &Project, doc: &ScriptDoc, id: &str) -> Vec<String> {
+    let a = &p.analysis;
+    let Some(x) = a.divergences.iter().find(|x| x.id == id) else {
+        return Vec::new();
+    };
+    let want = alike_key(doc, x);
+    let owners = p.decisions.owners(a, doc.words.len());
+    a.divergences
+        .iter()
+        .filter(|y| {
+            y.id == x.id
+                || (p.decisions.resolution(&y.id) == Resolution::Open
+                    && p.decisions.live(a, y, &owners)
+                    && alike_key(doc, y) == want)
+        })
+        .map(|y| y.id.clone())
+        .collect()
+}
+
+/// What makes two divergences alike: the kind, and the words in the script
+/// and heard, plain.
+pub(crate) fn alike_key(doc: &ScriptDoc, x: &leveller_reader::analysis::Divergence) -> (Kind, String, String) {
+    (x.kind, plain(&doc.excerpt(x.from, x.to)), plain(&x.heard))
+}
+
+fn plain(text: &str) -> String {
+    text.split_whitespace()
+        .map(|w| {
+            w.chars()
+                .filter(|c| c.is_alphanumeric() || *c == '\'')
+                .flat_map(char::to_lowercase)
+                .collect::<String>()
+        })
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Screen {
     /// The chapters opened before, and a way to start a new one.
@@ -182,6 +225,10 @@ pub enum Msg {
     /// Next or previous suggestion; `open_only` skips what is decided.
     Step { delta: i32, open_only: bool },
     Resolve { id: String, resolution: Resolution },
+    /// The same resolution for every open divergence like `id`: the same
+    /// kind, the same words in the script and the same words heard. A name
+    /// the aligner mishears once it mishears all chapter long.
+    ResolveAlike { id: String, resolution: Resolution },
     /// Added words were a retake: go back where they start reading the
     /// script again.
     MarkRetake(String),
@@ -200,8 +247,9 @@ pub enum Msg {
     Restore { from: f64, to: f64 },
     /// Script words `from..to` to record again.
     Pickup { from: usize, to: usize },
-    /// Tighten the silence `start..end` of the recording to the length set.
-    ShortenPause { start: f64, end: f64 },
+    /// Tighten the silence `start..end` of the recording to `keep` seconds,
+    /// or to the length set. A `keep` as long as the silence puts it back.
+    ShortenPause { start: f64, end: f64, keep: Option<f64> },
     /// Tighten every long pause the edit plays whole.
     ShortenAllPauses,
     /// Add a pause of the length set at `at` on the timeline shown.
@@ -546,6 +594,22 @@ impl Model {
                 None
             }
             Msg::Resolve { id, resolution } => self.resolve(&id, resolution),
+            Msg::ResolveAlike { id, resolution } => {
+                let ids = alike(self.project.as_ref()?, self.doc.as_ref()?, &id);
+                if ids.len() < 2 || resolution == Resolution::Cut {
+                    return self.resolve(&id, resolution);
+                }
+                let effect = self.change(|p, _| {
+                    for id in &ids {
+                        p.decisions.resolutions.insert(id.clone(), resolution);
+                    }
+                    true
+                });
+                if effect.is_some() && self.selected.as_ref().is_some_and(|s| ids.contains(s)) {
+                    self.step(1, true);
+                }
+                effect
+            }
             Msg::MarkRetake(id) => {
                 let project = self.project.as_ref()?;
                 let d = project.analysis.divergences.iter().find(|d| d.id == id && d.kind == Kind::Insertion)?;
@@ -645,14 +709,21 @@ impl Model {
                 p.decisions.pickup(from, to);
                 to > from
             }),
-            Msg::ShortenPause { start, end } => {
-                let keep = self.settings.pauses.shorten_to;
+            Msg::ShortenPause { start, end, keep } => {
+                let asked = keep.is_some();
+                let keep = keep.unwrap_or(self.settings.pauses.shorten_to);
                 self.change(|p, notice| {
-                    let done = p.decisions.shorten(start, end, keep);
-                    if !done {
+                    if p.decisions.shorten(start, end, keep) {
+                        return true;
+                    }
+                    // Dragged out to its whole length: as it was recorded.
+                    let before = p.decisions.shortened.len();
+                    if asked {
+                        p.decisions.shortened.retain(|s| (s.start - start).abs() > 1e-9 || (s.end - end).abs() > 1e-9);
+                    } else {
                         *notice = Some(format!("That pause is {:.1} s already.", end - start));
                     }
-                    done
+                    p.decisions.shortened.len() != before
                 })
             }
             Msg::ShortenAllPauses => {

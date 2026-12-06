@@ -11,7 +11,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 export type Class = "misreading" | "minor" | "disfluency" | "falseStart" | "aside" | "skip" | "uncertain";
-export type Resolution = "open" | "acceptRead" | "keepScript" | "ignore" | "cut";
+export type Resolution = "open" | "acceptRead" | "keepScript" | "ignore" | "cut" | "misheard";
 export type GroupStatus = "open" | "applied" | "rejected";
 
 export type StatusView =
@@ -102,6 +102,8 @@ export interface IssueView {
   canCut: boolean;
   /** Added words the person can say were a retake after all. */
   canRetake: boolean;
+  /** Open divergences just like this one, itself included. */
+  alike: number;
   group: number | null;
 }
 
@@ -155,7 +157,7 @@ export interface TakeFolder {
 
 export interface EditView {
   id: string;
-  kind: "cut" | "script" | "pickup" | "takes" | "retake" | "pause";
+  kind: "cut" | "script" | "pickup" | "takes" | "retake" | "pause" | "heard";
   label: string;
   /** In seconds of the recording. */
   at: number;
@@ -177,6 +179,8 @@ export interface EditorView {
   words: WordView[];
   after: string;
   issues: IssueView[];
+  /** Divergences in classes filtered out of the list, for the menu. */
+  hiddenIssues: IssueView[];
   selected: string | null;
   filters: FilterView[];
   open: number;
@@ -245,6 +249,7 @@ export type Input =
   | { kind: "selectIssue"; id: string | null }
   | { kind: "step"; delta: number; openOnly: boolean }
   | { kind: "resolve"; id: string; resolution: Resolution }
+  | { kind: "resolveAlike"; id: string; resolution: Resolution }
   | { kind: "markRetake"; id: string }
   | { kind: "notRetake"; group: number }
   | { kind: "toggleFilter"; class: Class }
@@ -257,7 +262,7 @@ export type Input =
   | { kind: "cut"; from: number; to: number }
   | { kind: "restore"; from: number; to: number }
   | { kind: "pickup"; from: number; to: number }
-  | { kind: "shortenPause"; start: number; end: number }
+  | { kind: "shortenPause"; start: number; end: number; keep: number | null }
   | { kind: "shortenAllPauses" }
   | { kind: "addPause"; at: number }
   | { kind: "setPauseSettings"; settings: PauseSettings }

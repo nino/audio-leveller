@@ -7,6 +7,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { View } from "./ipc";
 import type { Send } from "./App";
+import { ChaptersButton } from "./Back";
 import { pluralize } from "./format";
 
 export function Setup({ view, send, choose }: { view: View; send: Send; choose: (script: boolean) => void }) {
@@ -43,9 +44,7 @@ export function Setup({ view, send, choose }: { view: View; send: Send; choose: 
   return (
     <>
     <div className="toolbar">
-      <button className="aqua-button small" disabled={working} onClick={() => send({ kind: "showChapters" })}>
-        ‹ Chapters
-      </button>
+      <ChaptersButton send={send} disabled={working} />
       <b>{view.hasProject ? "The script" : "New chapter"}</b>
     </div>
     <div className="content setup">

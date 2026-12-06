@@ -28,6 +28,8 @@ import {
   type WordView,
 } from "./ipc";
 import { typingIn, type Send } from "./App";
+import { ChaptersButton } from "./Back";
+import { ContextMenu, type MenuEntries } from "./Menu";
 import { currentPlayhead, onPlayhead, playheadOn, usePlayhead, useStable, type Playhead } from "./live";
 import { classColor, formatDuration, formatTime, pluralize } from "./format";
 import { axisOf, nearestOnAxis, wordAt, wordPositions, wordsRange, type Axis } from "./geometry";
@@ -218,6 +220,9 @@ export function Editor({ view, editor, send }: Props) {
         case "x":
           resolve("cut");
           break;
+        case "c":
+          resolve("misheard");
+          break;
         case "r":
           if (selected?.canRetake) send({ kind: "markRetake", id: selected.id });
           break;
@@ -241,9 +246,7 @@ export function Editor({ view, editor, send }: Props) {
   return (
     <>
       <div className="toolbar">
-        <button className="aqua-button small" onClick={() => send({ kind: "showChapters" })}>
-          ‹ Chapters
-        </button>
+        <ChaptersButton send={send} />
         <b className="chapter-name">{view.recordingName?.replace(/\.wav$/i, "")}</b>
         <div className="transport-buttons">
           <button
@@ -452,13 +455,13 @@ function Seconds({ value, onCommit, label }: { value: number; onCommit: (seconds
 }
 
 interface ScriptHandlers {
-  down: (i: number, e: { button: number; shiftKey: boolean; preventDefault: () => void }) => void;
+  down: (i: number, e: { button: number; shiftKey: boolean; ctrlKey: boolean; preventDefault: () => void }) => void;
   enter: (i: number) => void;
   up: (i: number) => void;
   play: (i: number) => void;
   issue: (id: string) => void;
   mark: (edit: string | null) => void;
-  pause: (pause: PauseView) => void;
+  pause: (pause: PauseView, chip: HTMLElement) => void;
 }
 
 /**
@@ -487,6 +490,10 @@ function Script(props: {
   const spans = useRef<HTMLElement[]>([]);
   const cursorWord = wordAt(positions, props.cursor + 1e-3);
   const drag = useRef<{ anchor: number; moved: boolean } | null>(null);
+  // Where the handle opened, in the script's own coordinates, so it scrolls
+  // with the chip it belongs to rather than floating over other words.
+  const [handle, setHandle] = useState<{ pause: PauseView; left: number; top: number } | null>(null);
+  const [menu, setMenu] = useState<{ x: number; y: number; entries: MenuEntries } | null>(null);
 
   // The selected suggestion's words, marked and brought into view. Set on
   // the spans for the same reason as the cursor: choosing the next
@@ -516,8 +523,9 @@ function Script(props: {
   };
 
   const handlers: ScriptHandlers = {
-    down: useStable((i: number, e: { button: number; shiftKey: boolean; preventDefault: () => void }) => {
-      if (e.button !== 0) return;
+    down: useStable((i: number, e: { button: number; shiftKey: boolean; ctrlKey: boolean; preventDefault: () => void }) => {
+      // Control-click is the Mac's right-click: the menu has it.
+      if (e.button !== 0 || e.ctrlKey) return;
       e.preventDefault();
       if (e.shiftKey && (selection?.words || cursorWord !== null)) {
         const anchor = selection?.words ? selection.words[0] : (cursorWord ?? i);
@@ -553,15 +561,112 @@ function Script(props: {
     }),
     issue: useStable((id: string) => send({ kind: "selectIssue", id })),
     mark: useStable((edit: string | null) => props.onMark(edit)),
-    // A long pause tightens with one press, and a tightened one goes back
-    // the same way; an added one is found in the list, where it can go.
-    pause: useStable((p: PauseView) => {
-      if (p.kind === "long") send({ kind: "shortenPause", start: p.start, end: p.end });
-      else if (p.kind === "shortened" && p.edit) send({ kind: "removeEdit", id: p.edit });
+    // A long pause tightens with one press; a tightened one opens a handle
+    // to set its length; an added one is found in the list, where it can go.
+    pause: useStable((p: PauseView, chip: HTMLElement) => {
+      if (p.kind === "long") send({ kind: "shortenPause", start: p.start, end: p.end, keep: null });
+      else if (p.kind === "shortened") openHandle(p, chip);
       else props.onMark(p.edit);
     }),
   };
   const stable = useRef(handlers).current;
+
+  const openHandle = (p: PauseView, chip: HTMLElement) => {
+    const root = box.current;
+    if (!root) return;
+    const c = chip.getBoundingClientRect();
+    const r = root.getBoundingClientRect();
+    const left = Math.min(c.left - r.left + root.scrollLeft - 8, root.clientWidth - 250);
+    setHandle({ pause: p, left: Math.max(4, left), top: c.bottom - r.top + root.scrollTop + 6 });
+  };
+
+  // What a right-click offers: the decisions open on what is under the
+  // pointer, then what can be done to the words themselves.
+  const entriesAt = (target: Element): MenuEntries => {
+    const quote = (text: string) => {
+      const plain = text.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "") || text;
+      return `“${plain.length > 24 ? `${plain.slice(0, 23)}…` : plain}”`;
+    };
+    const chip = target.closest<HTMLElement>(".pause");
+    if (chip) {
+      const word = editor.words[Number(chip.dataset.word)];
+      const p = word?.pauses[Number(chip.dataset.pause)];
+      if (!p) return [];
+      if (p.kind === "long")
+        return [{ label: `Shorten to ${formatDuration(editor.pauseSettings.shortenTo)}`, run: () => send({ kind: "shortenPause", start: p.start, end: p.end, keep: null }) }];
+      if (p.kind === "shortened")
+        return [
+          { label: "Change the length…", run: () => openHandle(p, chip) },
+          { label: `Put back to ${formatDuration(p.was)}`, run: () => send({ kind: "shortenPause", start: p.start, end: p.end, keep: p.was }) },
+        ];
+      return [{ label: "Remove this pause", disabled: !p.edit, run: () => p.edit && send({ kind: "removeEdit", id: p.edit }) }];
+    }
+
+    const span = target.closest<HTMLElement>(".w, .ins");
+    const inserted = span?.classList.contains("ins") ?? false;
+    const i = span ? spans.current.indexOf(inserted ? (span.nextElementSibling as HTMLElement) : span) : -1;
+    const word = i >= 0 ? editor.words[i] : undefined;
+    const at = i >= 0 ? positions[i] : null;
+    const out: MenuEntries = [];
+    const group = (items: MenuEntries) => {
+      if (items.length === 0) return;
+      if (out.length > 0) out.push(null);
+      out.push(...items);
+    };
+
+    // Inside a selection, the selection is what the menu acts on.
+    const inSelection = selection?.words && i >= selection.words[0] && i <= selection.words[1];
+    if (selection && (inSelection || i < 0)) {
+      const sel = selection;
+      group([
+        { label: "Play the selection", run: () => send({ kind: "playRange", from: sel.from, to: sel.to }) },
+        {
+          label: "Cut the selection",
+          disabled: sel.to - sel.from < 0.01,
+          run: () => {
+            send({ kind: "cut", from: sel.from, to: sel.to });
+            props.onSelect(null);
+          },
+        },
+        ...(sel.words
+          ? [{ label: "Pick-up: record these again", run: () => send({ kind: "pickup", from: sel.words![0], to: sel.words![1] + 1 }) }]
+          : []),
+      ]);
+      return out;
+    }
+    if (!word) return out;
+
+    const issueId = inserted ? span?.dataset.issue : (word.issue ?? null);
+    const issue = editor.issues.find((x) => x.id === issueId) ?? editor.hiddenIssues.find((x) => x.id === issueId);
+    if (issue?.kind === "divergence") {
+      const items: MenuEntries = actionsFor(issue).map((a) => ({ label: a.label, checked: a.pressed, run: () => send(a.input) }));
+      if (issue.alike > 1 && issue.resolution === "open")
+        items.splice(items.findIndex((x) => x?.label === "Recording is correct") + 1, 0, {
+          label: `Recording is correct for all ${issue.alike} like it`,
+          run: () => send({ kind: "resolveAlike", id: issue.id, resolution: "misheard" }),
+        });
+      group(items);
+    }
+    const folder = word.group != null ? editor.takes[word.group] : undefined;
+    const retake = folder && editor.issues.find((x) => x.id === folder.id);
+    if (retake && !inserted) group(actionsFor(retake).map((a) => ({ label: a.label, checked: a.pressed, run: () => send(a.input) })));
+
+    // Added words have their own decisions above; the word after them is
+    // not what was clicked.
+    if (at && !inserted) {
+      const [a, b] = at;
+      group([
+        { label: "Play from here", run: () => send({ kind: "playFrom", seconds: a }) },
+        { label: `Cut ${quote(word.raw)}`, disabled: word.state === "cut", run: () => send({ kind: "cut", from: a, to: b }) },
+        // A divergence offers its own pick-up, which is this one.
+        ...(out.some((x) => x?.label === "Pick-up")
+          ? []
+          : [{ label: `Pick-up ${quote(word.raw)}`, run: () => send({ kind: "pickup", from: i, to: i + 1 }) }]),
+        { label: `Add a pause before ${quote(word.raw)}`, run: () => send({ kind: "addPause", at: a }) },
+      ]);
+    }
+    return out;
+  };
 
   // The drawn spans, by word.
   useLayoutEffect(() => {
@@ -608,8 +713,46 @@ function Script(props: {
   }, [axis, positions]);
 
   return (
-    <div className="script" ref={box}>
+    <div
+      className="script"
+      ref={box}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        if (!(e.target instanceof Element)) return;
+        const entries = entriesAt(e.target);
+        setHandle(null);
+        setMenu(entries.length ? { x: e.clientX, y: e.clientY, entries } : null);
+      }}
+    >
       <Words words={editor.words} after={editor.after} shortenTo={editor.pauseSettings.shortenTo} on={stable} />
+      {handle && (
+        <PauseHandle
+          key={handle.pause.start}
+          pause={handle.pause}
+          left={handle.left}
+          top={handle.top}
+          playing={props.playing}
+          onKeep={(keep) => {
+            send({ kind: "shortenPause", start: handle.pause.start, end: handle.pause.end, keep });
+            // Dragged out to its whole length, it is no longer shortened.
+            if (keep >= handle.pause.was) setHandle(null);
+          }}
+          onPlay={() => {
+            if (props.playing) return send({ kind: "stop" });
+            const a = axis.toAxis(handle.pause.start);
+            const b = axis.toAxis(handle.pause.end);
+            if (a !== null && b !== null) send({ kind: "playRange", from: Math.max(0, a - 1.5), to: b + 1.5 });
+          }}
+          onRestore={() => {
+            // By its times, not its place in the list, which an undo while
+            // the handle is open can give to another pause.
+            send({ kind: "shortenPause", start: handle.pause.start, end: handle.pause.end, keep: handle.pause.was });
+            setHandle(null);
+          }}
+          onClose={() => setHandle(null)}
+        />
+      )}
+      {menu && <ContextMenu key={`${menu.x},${menu.y}`} x={menu.x} y={menu.y} entries={menu.entries} onClose={() => setMenu(null)} />}
     </div>
   );
 }
@@ -635,8 +778,8 @@ const Words = memo(function Words({
         return (
           <span key={i}>
             {word.before}
-            {word.pauses.map((p) => (
-              <PauseChip key={`${p.kind}${p.start}`} pause={p} shortenTo={shortenTo} onPause={on.pause} />
+            {word.pauses.map((p, k) => (
+              <PauseChip key={`${p.kind}${p.start}`} word={i} index={k} pause={p} shortenTo={shortenTo} onPause={on.pause} />
             ))}
             {word.mark && <Mark mark={word.mark} onMark={on.mark} />}
             {word.inserted && (
@@ -646,7 +789,7 @@ const Words = memo(function Words({
                 title={word.insertedCut ? `Cut: “${word.inserted}”` : `Added: “${word.inserted}”`}
                 onMouseDown={(e) => {
                   e.preventDefault();
-                  if (word.issue) on.issue(word.issue);
+                  if (e.button === 0 && !e.ctrlKey && word.issue) on.issue(word.issue);
                 }}
               >
                 {word.inserted}
@@ -688,32 +831,131 @@ function seconds(s: number): string {
 }
 
 /** A pause in the text: one to tighten, one tightened, or one added. */
-function PauseChip({ pause, shortenTo, onPause }: { pause: PauseView; shortenTo: number; onPause: (pause: PauseView) => void }) {
+function PauseChip({
+  word,
+  index,
+  pause,
+  shortenTo,
+  onPause,
+}: {
+  word: number;
+  index: number;
+  pause: PauseView;
+  shortenTo: number;
+  onPause: (pause: PauseView, chip: HTMLElement) => void;
+}) {
   const title =
     pause.kind === "long"
       ? `Pause of ${formatDuration(pause.seconds)}: shorten to ${formatDuration(shortenTo)}`
       : pause.kind === "shortened"
-        ? `Shortened from ${formatDuration(pause.was)}: put it back`
+        ? `Shortened from ${formatDuration(pause.was)}`
         : `${formatDuration(pause.seconds)} of room tone added`;
   return (
     <span
       className={`pause p-${pause.kind}`}
       title={title}
+      data-word={word}
+      data-pause={index}
       onMouseDown={(e) => {
         e.preventDefault();
         e.stopPropagation();
-        onPause(pause);
+        // A right-click opens the menu instead.
+        if (e.button === 0 && !e.ctrlKey) onPause(pause, e.currentTarget);
       }}
     >
       {pause.kind === "added" ? (
         `+${seconds(pause.seconds)}`
       ) : (
         <>
-          ‖ {seconds(pause.seconds)}
-          {pause.kind === "long" && <span className="to"> → {seconds(shortenTo)}</span>}
+          <span className="now">‖ {seconds(pause.seconds)}</span>
+          {pause.kind === "long" && <span className="to">→ {seconds(shortenTo)}</span>}
         </>
       )}
     </span>
+  );
+}
+
+/** The length a shortened pause keeps, as a handle to drag along the length it was. */
+function PauseHandle(props: {
+  pause: PauseView;
+  left: number;
+  top: number;
+  playing: boolean;
+  onKeep: (keep: number) => void;
+  onPlay: () => void;
+  onRestore: () => void;
+  onClose: () => void;
+}) {
+  const { pause } = props;
+  const [keep, setKeep] = useState(pause.seconds);
+  const box = useRef<HTMLDivElement>(null);
+  const track = useRef<HTMLDivElement>(null);
+  const dragging = useRef(false);
+  useEffect(() => {
+    const away = (e: MouseEvent) => {
+      // A press that lands on nothing in the page (the window coming
+      // forward, say, which WebKit reports as a press off its edge) is not a
+      // click elsewhere.
+      const target = e.target instanceof Node ? e.target : null;
+      if (!target || !document.body.contains(target) || target === document.body) return;
+      if (!box.current?.contains(target)) props.onClose();
+    };
+    // Captured, so Escape closes the handle and nothing else: not the
+    // selection, the suggestion or playback.
+    const key = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopPropagation();
+      props.onClose();
+    };
+    window.addEventListener("mousedown", away);
+    window.addEventListener("keydown", key, true);
+    return () => {
+      window.removeEventListener("mousedown", away);
+      window.removeEventListener("keydown", key, true);
+    };
+  });
+  const MIN = 0.1;
+  const at = (clientX: number) => {
+    const r = track.current!.getBoundingClientRect();
+    const f = Math.min(1, Math.max(0, (clientX - r.left) / r.width));
+    return Math.max(MIN, Math.round(f * pause.was * 20) / 20);
+  };
+  const fraction = Math.min(1, keep / pause.was);
+  return (
+    <div className="pause-handle" ref={box} style={{ left: props.left, top: props.top }}>
+      <div
+        className="pause-track"
+        ref={track}
+        onPointerDown={(e) => {
+          e.currentTarget.setPointerCapture(e.pointerId);
+          dragging.current = true;
+          setKeep(at(e.clientX));
+        }}
+        onPointerMove={(e) => dragging.current && setKeep(at(e.clientX))}
+        onPointerUp={(e) => {
+          if (!dragging.current) return;
+          dragging.current = false;
+          const next = at(e.clientX);
+          setKeep(next);
+          props.onKeep(next);
+        }}
+      >
+        <div className="pause-kept" style={{ width: `${fraction * 100}%` }} />
+        <div className="pause-knob" style={{ left: `${fraction * 100}%` }} />
+      </div>
+      <div className="pause-handle-row">
+        <span className="mono">
+          {keep.toFixed(2)} s <span className="dim">of {pause.was.toFixed(1)} s</span>
+        </span>
+        <button className="aqua-button small" onClick={props.onPlay}>
+          {props.playing ? "■" : "▶"}
+        </button>
+        <button className="aqua-button small" onClick={props.onRestore}>
+          Put back
+        </button>
+      </div>
+    </div>
   );
 }
 
@@ -734,7 +976,7 @@ function Mark({ mark, onMark }: { mark: NonNullable<WordView["mark"]>; onMark: (
       onMouseDown={(e) => {
         e.preventDefault();
         e.stopPropagation();
-        onMark(mark.edit);
+        if (e.button === 0 && !e.ctrlKey) onMark(mark.edit);
       }}
     >
       {label}
@@ -749,10 +991,7 @@ const Suggestions = memo(function Suggestions({ editor, selected, playing, send 
   }, [editor.selected]);
   return (
     <section className="panel metal-inset suggestions">
-      <div className="row-between">
-        <h2>Suggestions</h2>
-        <span className="hint small">{editor.open ? `${editor.open} to look at` : "all looked at"}</span>
-      </div>
+      <h2>{editor.open ? pluralize(editor.open, "suggestion") : "Suggestions"}</h2>
       <div className="filters">
         {editor.filters
           .filter((f) => f.count > 0)
@@ -832,11 +1071,13 @@ function actionsFor(issue: IssueView): Action[] {
     input: { kind: "resolve", id: issue.id, resolution },
     title,
   });
+  const misheard = resolve("misheard", "Recording is correct", "c", "The transcript misheard: the words were read as written");
   if (issue.canCut) {
     const out = [
       resolve("cut", "Cut", "x"),
       resolve("ignore", "Keep", "i"),
       resolve("acceptRead", "Add to the script", "a", "The reading is right: the script gains these words"),
+      misheard,
     ];
     if (issue.canRetake) {
       out.push({ label: "It's a retake", key: "r", pressed: false, input: { kind: "markRetake", id: issue.id }, title: "The reader went back here" });
@@ -844,6 +1085,7 @@ function actionsFor(issue: IssueView): Action[] {
     return out;
   }
   return [
+    misheard,
     resolve("acceptRead", "Accept as read", "a", "The reading is fine: the script changes to match it"),
     resolve("keepScript", "Pick-up", "s", "Record it again"),
     resolve("ignore", "Dismiss", "i"),
@@ -875,7 +1117,7 @@ const Edits = memo(function Edits({ edits, focus, onGo, send }: { edits: EditVie
   }, [focus]);
   return (
     <section className="panel metal-inset edits">
-      <h2>Your edits</h2>
+      <h2>Edits</h2>
       {edits.length === 0 ? (
         <p className="hint small">None yet.</p>
       ) : (

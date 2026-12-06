@@ -41,6 +41,14 @@ describe("an added pause", () => {
     expect(toEdit(paused, 8.5)).toBe(10.5);
     expect(axis.audioAt(4.5)).toBe(8.5);
   });
+  test("added where the edit removed the recording, it is found by its start", () => {
+    const inCut: Placed[] = [
+      { start: 0, end: 3, at: 0 },
+      { start: 8, end: 9, at: 3, fill: 4 },
+      { start: 5, end: 10, at: 4 },
+    ];
+    expect(toEdit(inCut, 4)).toBe(3);
+  });
   test("is one stretch, with joins only at its edges", () => {
     expect(axis.fills).toEqual([[3, 5]]);
     expect(axis.joins).toEqual([3, 5]);
