@@ -317,3 +317,30 @@ fn nothing_changes_under_an_analysis_that_is_running() {
     m.update(Msg::Analysed(Ok(Box::new(other))));
     assert!(m.project().unwrap().decisions.cuts.is_empty());
 }
+
+#[test]
+fn a_correction_is_checked_against_the_chapters_own_script() {
+    let mut m = opened();
+    // Edits to the script that were never checked stay out of it.
+    m.update(Msg::EditScript);
+    m.update(Msg::SetScript("Something else entirely.".into()));
+    m.update(Msg::BackToEditor);
+    let aside = m.project().unwrap().analysis.divergences.iter().find(|d| d.class == Class::Aside).unwrap().id.clone();
+    let Some(Effect::Analyse { script, .. }) = m.update(Msg::MarkRetake(aside)) else {
+        panic!("a correction runs the analysis again");
+    };
+    assert_eq!(script, SCRIPT);
+}
+
+#[test]
+fn another_recording_does_not_inherit_the_last_chapters_script() {
+    let mut m = opened();
+    m.update(Msg::Opened { recording: PathBuf::from("/tmp/next.wav"), project: None });
+    assert_eq!(m.view().screen, "setup");
+    assert!(m.view().script.is_empty());
+    // A script dropped before the recording is kept for it.
+    let mut m = Model::new();
+    m.update(Msg::SetScript(SCRIPT.into()));
+    m.update(Msg::Opened { recording: PathBuf::from("/tmp/next.wav"), project: None });
+    assert_eq!(m.view().script, SCRIPT);
+}

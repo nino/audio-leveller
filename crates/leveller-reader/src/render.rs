@@ -29,8 +29,27 @@ const SEARCH_HOP_SEC: f64 = 0.005;
 const ZERO_CROSSING_SEC: f64 = 0.002;
 const CROSSFADE_SEC: f64 = 0.010;
 
+/// Where a piece of the recording landed in a render.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Placed {
+    /// Seconds into the render.
+    pub at: f64,
+    /// Seconds into the recording.
+    pub start: f64,
+    pub length: f64,
+}
+
 /// The edit, rendered.
 pub fn render(channels: &[Vec<f32>], sample_rate: u32, pieces: &[Piece]) -> Vec<Vec<f32>> {
+    render_placed(channels, sample_rate, pieces).0
+}
+
+/// The edit, rendered, and where each piece landed in it. The places are
+/// the ones the render made, not the pieces' own: every crossfade overlaps
+/// two pieces and each settled edge moves, and over a chapter of joins the
+/// difference is seconds, which a playhead drawn from the pieces would drift
+/// by.
+pub fn render_placed(channels: &[Vec<f32>], sample_rate: u32, pieces: &[Piece]) -> (Vec<Vec<f32>>, Vec<Placed>) {
     let rate = f64::from(sample_rate);
     let length = channels.first().map_or(0, Vec::len);
     let at = |seconds: f64| ((seconds * rate).round().max(0.0) as usize).min(length);
@@ -51,33 +70,47 @@ pub fn render(channels: &[Vec<f32>], sample_rate: u32, pieces: &[Piece]) -> Vec<
         .filter(|(s, e)| e > s)
         .collect();
 
+    // Where each span goes in the output, and how many samples it fades in
+    // over the end of the one before. A span that carries straight on from
+    // the one before is butted, since there is no join to hide.
     let fade = (CROSSFADE_SEC * rate) as usize;
-    let kept: usize = spans.iter().map(|(s, e)| e - s).sum();
-    channels
+    let mut layout: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(spans.len());
+    let mut written = 0;
+    let mut previous_end = None;
+    for &(start, end) in &spans {
+        let len = end - start;
+        let f = if written == 0 || previous_end == Some(start) { 0 } else { fade.min(len / 2).min(written / 2) };
+        let place = written - f;
+        layout.push((start, end, place, f));
+        written = place + len;
+        previous_end = Some(end);
+    }
+
+    let rendered = channels
         .iter()
         .map(|channel| {
-            let mut out: Vec<f32> = Vec::with_capacity(kept);
-            let mut previous_end: Option<usize> = None;
-            for &(start, end) in &spans {
+            let mut out: Vec<f32> = Vec::with_capacity(written);
+            for &(start, end, place, f) in &layout {
                 let piece = &channel[start..end];
-                let contiguous = previous_end == Some(start);
-                previous_end = Some(end);
-                if out.is_empty() || contiguous {
-                    out.extend_from_slice(piece);
-                    continue;
-                }
-                let f = fade.min(piece.len() / 2).min(out.len() / 2);
-                let base = out.len() - f;
                 for k in 0..f {
                     let theta = (k as f64 + 0.5) / f as f64 * std::f64::consts::FRAC_PI_2;
                     let (fade_out, fade_in) = (theta.cos() as f32, theta.sin() as f32);
-                    out[base + k] = out[base + k] * fade_out + piece[k] * fade_in;
+                    out[place + k] = out[place + k] * fade_out + piece[k] * fade_in;
                 }
                 out.extend_from_slice(&piece[f..]);
             }
             out
         })
-        .collect()
+        .collect();
+    let placed = layout
+        .iter()
+        .map(|&(start, end, place, _)| Placed {
+            at: place as f64 / rate,
+            start: start as f64 / rate,
+            length: (end - start) as f64 / rate,
+        })
+        .collect();
+    (rendered, placed)
 }
 
 /// A stretch of the recording as it is, for playing back.
@@ -182,5 +215,15 @@ mod tests {
         let steps = out[0].windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
         assert!(steps < 0.5, "no sample-to-sample jump of a full step: {steps}");
         assert_eq!(out[0].len(), 1000 - 10);
+    }
+
+    #[test]
+    fn the_places_are_where_the_pieces_landed() {
+        let signal: Vec<f32> = (0..3000).map(|i| ((i as f32) * 0.37).sin()).collect();
+        let (out, placed) = render_placed(&[signal], RATE, &[piece(0.0, 0.5, 0.0, 0.0), piece(1.5, 2.0, 0.0, 0.0)]);
+        assert_eq!(placed[0], Placed { at: 0.0, start: 0.0, length: 0.5 });
+        // The second fades in over the last 10 ms of the first.
+        assert_eq!(placed[1], Placed { at: 0.49, start: 1.5, length: 0.5 });
+        assert_eq!(out[0].len(), 990);
     }
 }

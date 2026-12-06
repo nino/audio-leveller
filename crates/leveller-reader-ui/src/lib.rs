@@ -334,8 +334,15 @@ impl Model {
                 if self.is_working() {
                     return None;
                 }
-                if self.recording.as_ref() != Some(&recording) {
+                let another = self.recording.as_ref() != Some(&recording);
+                if another {
                     self.envelope.clear();
+                }
+                // The script of the chapter open until now is that chapter's,
+                // not a start on this one's. A script dropped or pasted
+                // before any chapter was open is kept for the recording.
+                if another && self.project.is_some() {
+                    self.script.clear();
                 }
                 self.recording = Some(recording);
                 self.export = ExportStatus::Idle;
@@ -387,6 +394,13 @@ impl Model {
                         if had && project.decisions.is_empty() {
                             self.notice =
                                 Some("The script changed, so the earlier decisions were set aside.".into());
+                        }
+                        // Decisions name words by their place in the script,
+                        // so earlier ones undone onto another script would
+                        // land on other words.
+                        if self.project.as_ref().is_none_or(|p| p.script != project.script) {
+                            self.undo.clear();
+                            self.redo.clear();
                         }
                         self.status = Status::Idle;
                         self.set_project(*project);
@@ -566,7 +580,7 @@ impl Model {
                     p.decisions.set_status(grp, next);
                     true
                 });
-                if self.selected.as_deref() == Some(id.as_str()) {
+                if effect.is_some() && self.selected.as_deref() == Some(id.as_str()) {
                     self.step(1, true);
                 }
                 effect
@@ -739,9 +753,13 @@ impl Model {
             return None;
         }
         let recording = self.recording.clone()?;
+        // The open project's script, not the text box: that may hold edits
+        // not checked yet, and checking a correction against them would set
+        // every decision aside.
+        let script = self.project.as_ref()?.script.clone();
         self.focus_at = Some(at);
         self.status = Status::Working { phase: Phase::Aligning, fraction: 0.0 };
-        Some(Effect::Analyse { recording, script: self.script.clone(), overrides: Some(overrides) })
+        Some(Effect::Analyse { recording, script, overrides: Some(overrides) })
     }
 
     fn resolve(&mut self, id: &str, resolution: Resolution) -> Option<Effect> {
@@ -758,7 +776,7 @@ impl Model {
             }
             true
         });
-        if self.selected.as_deref() == Some(id) {
+        if effect.is_some() && self.selected.as_deref() == Some(id) {
             self.step(1, true);
         }
         effect

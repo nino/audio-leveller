@@ -21,7 +21,7 @@ use leveller_audio::{Clip, Player};
 use leveller_io::reader::{self, Phase};
 use leveller_model::wav2vec2::{self, WAV2VEC2};
 use leveller_reader::analysis::Overrides;
-use leveller_reader::edit::{Piece, PunchItem};
+use leveller_reader::edit::PunchItem;
 use leveller_reader::render;
 use leveller_reader_ui::{Chapter, ENVELOPE_SEC, Effect, Input, Model, Msg, Playback, View};
 use leveller_stages::{ChainOptions, build_chain};
@@ -327,9 +327,15 @@ fn play(app: &AppHandle, playback: Playback) {
         let (samples, spans) = match playback {
             Playback::Range { start, end } => (
                 render::excerpt(channels, rate, start, end),
-                vec![Span { at: 0.0, source: start, length: end - start }],
+                // A range that starts at or past the end of the recording is
+                // empty, never negative: the playhead clamps to its length.
+                vec![Span { at: 0.0, source: start, length: (end - start).max(0.0) }],
             ),
-            Playback::Pieces(pieces) => (render::render(channels, rate, &pieces), spans_of(&pieces)),
+            Playback::Pieces(pieces) => {
+                let (samples, placed) = render::render_placed(channels, rate, &pieces);
+                let spans = placed.iter().map(|p| Span { at: p.at, source: p.start, length: p.length }).collect();
+                (samples, spans)
+            }
         };
         let clip = Clip { channels: samples, sample_rate: rate };
         let shell = app.state::<Shell>();
@@ -338,20 +344,6 @@ fn play(app: &AppHandle, playback: Playback) {
             let _ = shell.player.send(Sound::Play { clip, spans });
         }
     });
-}
-
-/// Where each piece lands in the rendered audio. The crossfades overlap the
-/// pieces by a few milliseconds, which a playhead cannot show anyway.
-fn spans_of(pieces: &[Piece]) -> Vec<Span> {
-    let mut at = 0.0;
-    pieces
-        .iter()
-        .map(|p| {
-            let span = Span { at, source: p.start, length: p.end - p.start };
-            at += span.length;
-            span
-        })
-        .collect()
 }
 
 /// A position in what is playing, as a time in the recording.
@@ -618,14 +610,12 @@ mod tests {
 
     #[test]
     fn the_playhead_follows_an_edit_back_to_the_recording() {
-        let pieces = [
-            Piece { start: 10.0, end: 12.0, lead: 0.0, tail: 0.0 },
-            Piece { start: 30.0, end: 31.0, lead: 0.0, tail: 0.0 },
-        ];
-        let spans = spans_of(&pieces);
+        let spans = [Span { at: 0.0, source: 10.0, length: 2.0 }, Span { at: 1.75, source: 30.0, length: 1.0 }];
         assert_eq!(source_time(&spans, 0.5), Some(10.5));
-        assert_eq!(source_time(&spans, 2.25), Some(30.25));
+        assert_eq!(source_time(&spans, 2.0), Some(30.25));
         assert_eq!(source_time(&spans, 99.0), Some(31.0), "held at the end");
         assert_eq!(source_time(&[], 1.0), None);
+        let empty = [Span { at: 0.0, source: 40.0, length: 0.0 }];
+        assert_eq!(source_time(&empty, 0.1), Some(40.0), "a range past the end is empty, not a panic");
     }
 }

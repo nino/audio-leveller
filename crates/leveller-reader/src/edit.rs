@@ -245,10 +245,13 @@ impl Decisions {
                 taken.push(w);
             }
         }
-        self.set_owner(group, owner);
         if taken.is_empty() {
-            Some(format!("Pass {} did not read those words.", pass.number))
-        } else if taken.len() < hi + 1 - lo {
+            // Nothing taken is nothing changed: setting the comp would also
+            // set the group back to open.
+            return Some(format!("Pass {} did not read those words.", pass.number));
+        }
+        self.set_owner(group, owner);
+        if taken.len() < hi + 1 - lo {
             Some(format!("Pass {} only read some of those words; the rest are unchanged.", pass.number))
         } else {
             None
@@ -910,6 +913,19 @@ mod tests {
         assert_eq!(map.sources(1.5, 2.5), [(1.5, 2.0), (5.0, 5.5)]);
         let rest = map.from(&pieces, 2.5);
         assert_eq!(rest, [Piece { start: 5.5, end: 6.0, lead: 0.0, tail: 0.0 }]);
+    }
+
+    #[test]
+    fn taking_nothing_changes_nothing() {
+        let (_, a) = analyse_said(SENTENCE, SAID);
+        let g = &a.groups[0];
+        let mut d = Decisions::default();
+        d.set_status(g, GroupStatus::Applied);
+        let before = d.clone();
+        // Words past the group are words no member of it read there.
+        let note = d.take(&a.passes, g, 0, g.to + 5, g.to + 6);
+        assert!(note.is_some());
+        assert_eq!(d, before);
     }
 
     #[test]

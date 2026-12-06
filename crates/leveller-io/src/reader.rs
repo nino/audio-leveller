@@ -274,7 +274,10 @@ pub fn analyse_recording(
             // A project that cannot be read may still hold decisions worth
             // recovering by hand, so it is moved aside, not written over.
             let path = project_file(recording);
-            let aside = path.with_extension("unreadable.json");
+            // Named for when it was set aside, so a second damaged project
+            // does not replace the first.
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            let aside = path.with_extension(format!("unreadable-{now}.json"));
             std::fs::rename(&path, &aside).map_err(|source| ReaderError::Write { path: aside, source })?;
             None
         }
