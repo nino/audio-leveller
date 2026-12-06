@@ -664,11 +664,16 @@ fn takes(p: &Project, doc: &ScriptDoc, map: &EditMap, owners: &[Option<usize>]) 
 }
 
 /// Script words as a short quotation.
+///
+/// The script's own quotation marks are trimmed off the ends, because every
+/// label puts the excerpt in quotation marks of its own: Cut ““Slavery,”” is
+/// harder to read than Cut “Slavery,”.
 fn short(doc: &ScriptDoc, from: usize, to: usize) -> String {
+    let quotes: &[char] = &['"', '\'', '“', '”', '‘', '’'];
     if to - from <= LABEL_WORDS {
-        doc.excerpt(from, to)
+        doc.excerpt(from, to).trim_matches(quotes).to_string()
     } else {
-        format!("{}…", doc.excerpt(from, from + LABEL_WORDS))
+        format!("{}…", doc.excerpt(from, from + LABEL_WORDS).trim_start_matches(quotes))
     }
 }
 
