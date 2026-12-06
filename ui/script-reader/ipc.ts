@@ -213,6 +213,24 @@ export interface Chapter {
   edits: number;
 }
 
+/** A speech model, as the settings window lists it. */
+export interface ModelView {
+  id: string;
+  name: string;
+  maker: string;
+  summary: string;
+  licence: string;
+  source: string;
+  bytes: number;
+  state: "installed" | "missing" | "downloading" | "failed";
+  fraction: number;
+  error: string | null;
+  /** Transcribes the next check. */
+  chosen: boolean;
+  /** The aligner, which every check needs whichever model transcribes. */
+  aligner: boolean;
+}
+
 export interface View {
   /** Counts the messages the model has applied; a higher one is newer. */
   revision: number;
@@ -220,7 +238,9 @@ export interface View {
   recording: string | null;
   recordingName: string | null;
   script: string;
+  /** The models a check needs are installed. */
   modelInstalled: boolean;
+  models: ModelView[];
   hasProject: boolean;
   status: StatusView;
   notice: string | null;
@@ -238,6 +258,11 @@ export interface View {
  * is the last word taken, not one past it.
  */
 export type Input =
+  | { kind: "openSettings" }
+  | { kind: "downloadModel"; id: string }
+  | { kind: "cancelDownload"; id: string }
+  | { kind: "removeModel"; id: string }
+  | { kind: "chooseTranscriber"; id: string }
   | { kind: "showChapters" }
   | { kind: "openChapter"; path: string }
   | { kind: "forgetChapter"; path: string }

@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 anyhow.workspace = true
+leveller-io.workspace = true
 leveller-model.workspace = true
 serde.workspace = true
 serde_json.workspace = true

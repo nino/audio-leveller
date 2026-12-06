@@ -2115,6 +2115,7 @@ dependencies = [
  "leveller-dsp",
  "leveller-pipeline",
  "leveller-stages",
+ "leveller-wav",
  "rustfft",
  "serde",
  "serde_json",
@@ -2146,6 +2147,7 @@ name = "leveller-reader-ui"
 version = "0.2.0"
 dependencies = [
  "leveller-io",
+ "leveller-model",
  "leveller-reader",
  "serde",
  "serde_json",
@@ -5580,6 +5582,7 @@ name = "xtask"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "leveller-io",
  "leveller-model",
  "serde",
  "serde_json",

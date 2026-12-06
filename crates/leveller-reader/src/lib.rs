@@ -13,6 +13,10 @@
 //!   known text.
 //! - [`route`]: which part of the script each heard word was an attempt at,
 //!   allowing backward jumps.
+//! - [`transcript`]: words from a transcriber other than the aligner, as
+//!   heard words.
+//! - [`vocabulary`]: the script's rare words, heard as written where the
+//!   audio allows.
 //! - [`analysis`]: passes, divergences, retake groups and the suggested comp.
 //! - [`edit`]: the decisions a person makes, and the edit they describe.
 //! - [`render`]: cutting the recording to that edit.
@@ -28,3 +32,5 @@ pub mod route;
 pub mod script;
 #[doc(hidden)]
 pub mod synthetic;
+pub mod transcript;
+pub mod vocabulary;

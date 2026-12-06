@@ -14,10 +14,11 @@
 //! ([`Hear::Original`]). Times that cross the boundary are in the axis the
 //! person is looking at, and the model maps them back to the recording.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use leveller_io::reader::{PauseSettings, Phase, Project, Recent, Settings};
+use leveller_model::transcriber::{TranscriberSpec, WAV2VEC2_READING, transcriber};
 use leveller_reader::analysis::{Class, Kind, Overrides};
 use leveller_reader::edit::{self, Decisions, EditMap, GroupStatus, Pause, Piece, Resolution};
 use leveller_reader::script::ScriptDoc;
@@ -119,7 +120,7 @@ pub enum Effect {
     /// `decisions`, when given, are the ones to keep: the model's own, which
     /// may be newer than the saved project's, with any new corrections to
     /// the retakes in them. None keeps the saved project's.
-    Analyse { recording: PathBuf, script: String, decisions: Option<Box<Decisions>> },
+    Analyse { recording: PathBuf, script: String, decisions: Option<Box<Decisions>>, transcriber: &'static TranscriberSpec },
     /// Write the project (the person's decisions changed).
     Save(Box<Project>),
     Play(Playback),
@@ -133,6 +134,23 @@ pub enum Effect {
     Forget(PathBuf),
     /// Write the person's settings.
     SaveSettings(Settings),
+    /// Fetch a model's files, reporting [`Msg::DownloadProgress`] and then
+    /// [`Msg::Downloaded`].
+    /// Each download has its own number, so that what a stopped one reports
+    /// late is never taken for news of the one that replaced it.
+    Download { spec: &'static TranscriberSpec, generation: u64 },
+    CancelDownload { spec: &'static TranscriberSpec, generation: u64 },
+    /// Delete a model's files, then report what is installed.
+    RemoveModel(&'static TranscriberSpec),
+    /// Show the settings window, or bring it forward.
+    OpenSettings,
+}
+
+/// A model being fetched, or the reason the last try failed.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Fetch {
+    Running { fraction: f64, generation: u64 },
+    Failed(String),
 }
 
 /// A chapter on the chapters screen, summarised from its project.
@@ -196,7 +214,11 @@ pub enum Msg {
     /// every [`ENVELOPE_SEC`] of audio, for drawing waveforms.
     Envelope(Vec<f32>),
     Chapters(Vec<Chapter>),
-    ModelInstalled(bool),
+    /// The ids of the models whose files are all present.
+    ModelsInstalled(Vec<String>),
+    DownloadProgress { id: String, generation: u64, fraction: f64 },
+    /// A download ended: done, stopped, or failed with a reason.
+    Downloaded { id: String, generation: u64, result: Result<(), String> },
     Progress { phase: Phase, fraction: f64 },
     Analysed(Result<Box<Project>, String>),
     Exported(Result<(PathBuf, Option<PathBuf>), String>),
@@ -213,6 +235,12 @@ pub enum Msg {
     Settings(Settings),
 
     // From the person.
+    OpenSettings,
+    DownloadModel(String),
+    CancelDownload(String),
+    RemoveModel(String),
+    /// Transcribe with this model from the next check on.
+    ChooseTranscriber(String),
     ShowChapters,
     OpenChapter(PathBuf),
     ForgetChapter(PathBuf),
@@ -288,7 +316,10 @@ pub struct Model {
     chapters: Vec<Chapter>,
     recording: Option<PathBuf>,
     script: String,
-    model_installed: bool,
+    /// Ids of the models whose files are all present.
+    installed: BTreeSet<String>,
+    fetching: BTreeMap<String, Fetch>,
+    downloads_started: u64,
     status: Status,
     project: Option<Project>,
     doc: Option<ScriptDoc>,
@@ -327,7 +358,9 @@ impl Model {
             chapters: Vec::new(),
             recording: None,
             script: String::new(),
-            model_installed: false,
+            installed: BTreeSet::new(),
+            fetching: BTreeMap::new(),
+            downloads_started: 0,
             status: Status::Idle,
             project: None,
             doc: None,
@@ -392,6 +425,22 @@ impl Model {
         self.recording.as_ref()
     }
 
+    /// The number of the download of `id` that is running, if one is.
+    fn running(&self, id: &str) -> Option<u64> {
+        match self.fetching.get(id) {
+            Some(Fetch::Running { generation, .. }) => Some(*generation),
+            _ => None,
+        }
+    }
+
+    /// The model chosen to transcribe with, when it and the aligner are
+    /// both installed: what a check needs. A choice saved by a version that
+    /// knew a model this one does not falls back to the aligner's reading.
+    pub(crate) fn ready_transcriber(&self) -> Option<&'static TranscriberSpec> {
+        let spec = transcriber(&self.settings.transcriber).unwrap_or(&WAV2VEC2_READING);
+        (self.installed.contains(WAV2VEC2_READING.id) && self.installed.contains(spec.id)).then_some(spec)
+    }
+
     pub fn update(&mut self, msg: Msg) -> Option<Effect> {
         self.revision += 1;
         match msg {
@@ -440,8 +489,35 @@ impl Model {
                 self.chapters = chapters;
                 None
             }
-            Msg::ModelInstalled(installed) => {
-                self.model_installed = installed;
+            Msg::ModelsInstalled(ids) => {
+                self.installed = ids.into_iter().collect();
+                // A failure is stale once the files are there, fetched from a
+                // terminal or by a later try.
+                let installed = &self.installed;
+                self.fetching.retain(|id, f| matches!(f, Fetch::Running { .. }) || !installed.contains(id));
+                None
+            }
+            Msg::DownloadProgress { id, generation, fraction } => {
+                if self.running(&id) == Some(generation) {
+                    self.fetching.insert(id, Fetch::Running { fraction, generation });
+                }
+                None
+            }
+            Msg::Downloaded { id, generation, result } => {
+                // Only the download still wanted: one the person stopped ends
+                // too, maybe with an error, and that is not news.
+                if self.running(&id) != Some(generation) {
+                    return None;
+                }
+                match result {
+                    Ok(()) => {
+                        self.fetching.remove(&id);
+                        self.installed.insert(id);
+                    }
+                    Err(message) => {
+                        self.fetching.insert(id, Fetch::Failed(message));
+                    }
+                }
                 None
             }
             Msg::Progress { phase, fraction } => {
@@ -515,6 +591,43 @@ impl Model {
                 None
             }
 
+            Msg::OpenSettings => Some(Effect::OpenSettings),
+            Msg::DownloadModel(id) => {
+                let spec = transcriber(&id)?;
+                if self.installed.contains(&id) || self.running(&id).is_some() {
+                    return None;
+                }
+                self.downloads_started += 1;
+                let generation = self.downloads_started;
+                self.fetching.insert(id, Fetch::Running { fraction: 0.0, generation });
+                Some(Effect::Download { spec, generation })
+            }
+            Msg::CancelDownload(id) => {
+                let spec = transcriber(&id)?;
+                // Forgotten now, not when the shell confirms: a stopped
+                // download is not a failure to report.
+                let generation = self.running(&id)?;
+                self.fetching.remove(&id);
+                Some(Effect::CancelDownload { spec, generation })
+            }
+            Msg::RemoveModel(id) => {
+                let spec = transcriber(&id)?;
+                // The aligner times every word whichever model transcribes,
+                // and the chosen model is in use; neither can go.
+                if id == WAV2VEC2_READING.id || id == self.settings.transcriber || self.analysing() {
+                    return None;
+                }
+                self.installed.remove(&id);
+                self.fetching.remove(&id);
+                Some(Effect::RemoveModel(spec))
+            }
+            Msg::ChooseTranscriber(id) => {
+                if transcriber(&id).is_none() || !self.installed.contains(&id) || self.settings.transcriber == id {
+                    return None;
+                }
+                self.settings.transcriber = id;
+                Some(Effect::SaveSettings(self.settings.clone()))
+            }
             Msg::ShowChapters => {
                 if self.is_working() {
                     return None;
@@ -558,6 +671,10 @@ impl Model {
                     self.notice = Some("Paste the script the recording was read from.".into());
                     return None;
                 }
+                let Some(spec) = self.ready_transcriber() else {
+                    self.notice = Some("Download the speech models in Settings first.".into());
+                    return None;
+                };
                 self.status = Status::Working { phase: Phase::Reading, fraction: 0.0 };
                 // Checking the same script again keeps what was decided;
                 // another script sets it aside, as the saved project would.
@@ -566,7 +683,7 @@ impl Model {
                     .as_ref()
                     .filter(|p| p.script == self.script)
                     .map(|p| Box::new(p.decisions.clone()));
-                Some(Effect::Analyse { recording, script: self.script.clone(), decisions })
+                Some(Effect::Analyse { recording, script: self.script.clone(), decisions, transcriber: spec })
             }
             Msg::EditScript => {
                 // While an analysis runs it stays the one thing happening:
@@ -774,7 +891,7 @@ impl Model {
                 }
                 self.settings.pauses = pauses;
                 self.refresh_pauses();
-                Some(Effect::SaveSettings(self.settings))
+                Some(Effect::SaveSettings(self.settings.clone()))
             }
             Msg::RemoveEdit(id) => self.remove_edit(&id),
             Msg::Undo => self.step_history(true),
@@ -947,9 +1064,14 @@ impl Model {
         let project = self.project.as_ref()?;
         let script = project.script.clone();
         let decisions = Box::new(Decisions { overrides, ..project.decisions.clone() });
+        // The model the project was checked with, whatever is chosen now or
+        // installed: its reading is cached beside the project, so a correction
+        // needs no model at all, and another model would quietly change what
+        // was heard. Where the cache is gone too, the analysis says so.
+        let spec = transcriber(&project.model).unwrap_or(&WAV2VEC2_READING);
         self.focus_at = Some(at);
         self.status = Status::Working { phase: Phase::Aligning, fraction: 0.0 };
-        Some(Effect::Analyse { recording, script, decisions: Some(decisions) })
+        Some(Effect::Analyse { recording, script, decisions: Some(decisions), transcriber: spec })
     }
 
     fn resolve(&mut self, id: &str, resolution: Resolution) -> Option<Effect> {

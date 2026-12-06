@@ -323,7 +323,7 @@ const MARGIN_NOISE: f32 = 0.5;
 /// Above this, the audio is clearly not the written word. Both margins are
 /// reasoned from the shape of the scores, not fitted; the labelled fixture the
 /// plan calls for is what should set them.
-const MARGIN_MISREAD: f32 = 1.5;
+pub(crate) const MARGIN_MISREAD: f32 = 1.5;
 /// Greedy-only fallback: a normalised edit distance this small is spelling.
 const DISTANCE_NOISE: f32 = 0.25;
 /// Clarity below which a span is "could not follow", not a reading error.
@@ -673,7 +673,7 @@ pub fn analyse_with(
             let (f0, f1) = (emissions.frame_at(lo), emissions.frame_at(hi).max(emissions.frame_at(lo) + 1));
             let clarity = emissions.clarity(f0, f1);
             let d = distance(&heard_text.replace(' ', ""), &expected.replace(' ', ""));
-            let margin = if r.pinned { script_margin(emissions, f0, f1, &sw.spoken) } else { None };
+            let margin = if r.pinned { sw.spoken.iter().map(|t| ctc::spell(t)).collect::<Option<Vec<_>>>().and_then(|spelled| ctc::margin(emissions, f0, f1, &spelled)) } else { None };
             let noise = match margin {
                 Some(m) => m < MARGIN_NOISE,
                 None => d <= DISTANCE_NOISE,
@@ -1019,43 +1019,6 @@ fn pin(script: &ScriptDoc, emissions: &Emissions, pass: &mut Pass) {
         pass.start = first.start;
         pass.end = last.end;
     }
-}
-
-/// How much better the greedy reading explains frames `f0..f1` than the
-/// script's spelling does, in nats per written letter. Small means the script
-/// fits.
-///
-/// Per letter rather than per frame, because most frames of any word are
-/// blanks that both readings share: averaged over frames, "cold" for "old"
-/// would vanish into the silence around it.
-fn script_margin(emissions: &Emissions, f0: usize, f1: usize, spoken: &[String]) -> Option<f32> {
-    let spelled: Option<Vec<Vec<usize>>> = spoken.iter().map(|t| ctc::spell(t)).collect();
-    let spelled = spelled?;
-    let letters: usize = spelled.iter().map(Vec::len).sum();
-    // A little room either side: the pinned span is tight around the letters.
-    let lo = f0.saturating_sub(2);
-    let hi = (f1 + 2).min(emissions.frames);
-    let placed = ctc::force_align(emissions, lo, hi, &spelled)?;
-    let script_total: f32 = placed.iter().map(|p| p.score * (p.end - p.start) as f32).sum();
-    let best_total: f32 = placed
-        .iter()
-        .map(|p| emissions.clarity(p.start, p.end) * (p.end - p.start) as f32)
-        .sum();
-    // The greedy reading may have put letters outside the script word's own
-    // frames (the "c" of "cold" before the "o" of "old"); count the clearest
-    // frames of the heard word that the forced path spent on blanks. Only the
-    // heard word's own frames: the padding may hold a neighbour's letters.
-    let outside: Vec<f32> = (f0..f1)
-        .filter(|&t| !placed.iter().any(|p| t >= p.start && t < p.end))
-        .map(|t| {
-            let row = emissions.row(t);
-            let best_letter = row[ctc::SEPARATOR + 1..].iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            best_letter - row[ctc::BLANK]
-        })
-        .filter(|gain| *gain > 0.0)
-        .collect();
-    let missed: f32 = outside.iter().sum();
-    Some(((best_total - script_total).max(0.0) + missed) / letters.max(1) as f32)
 }
 
 /// Heard words put back together where the model split one of the script's

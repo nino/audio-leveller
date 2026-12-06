@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { columnAt, formatDuration, formatOpened, formatTime, passHue } from "./format";
+import { columnAt, formatBytes, formatDuration, formatOpened, formatTime, passHue } from "./format";
 
 describe("formatTime", () => {
   test("keeps tenths under an hour and drops them over it", () => {
@@ -36,4 +36,10 @@ test("columnAt finds the take column under a time", () => {
   expect(columnAt(columns, 2)).toBe(2);
   expect(columnAt(columns, 3.5)).toBe(null);
   expect(columnAt(columns, 0.5)).toBe(null);
+});
+
+test("a download's size reads in megabytes, then gigabytes", () => {
+  expect(formatBytes(378_103_773)).toBe("378 MB");
+  expect(formatBytes(2_668_609_093)).toBe("2.7 GB");
+  expect(formatBytes(93_939)).toBe("1 MB");
 });

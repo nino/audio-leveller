@@ -11,12 +11,16 @@
 
 use std::path::{Path, PathBuf};
 
+use leveller_model::tdt::Tdt;
+use leveller_model::transcriber::{self, Kind, TranscriberSpec};
 use leveller_model::wav2vec2::{self, FRAME_SAMPLES, FRAME_SEC, SYMBOLS, WAV2VEC2, Wav2Vec2};
 use leveller_reader::analysis::{Analysis, Levels, analyse_with};
 use leveller_reader::ctc::{self, Emissions, Heard};
 use leveller_reader::edit::Decisions;
 use leveller_reader::render;
 use leveller_reader::script::ScriptDoc;
+use leveller_reader::transcript::{self, Written};
+use leveller_reader::vocabulary;
 use leveller_wav::Audio;
 use serde::{Deserialize, Serialize};
 
@@ -34,8 +38,10 @@ pub enum ReaderError {
     Write { path: PathBuf, source: std::io::Error },
     #[error("{path} is not audio this can read: {source}")]
     Decode { path: PathBuf, source: leveller_wav::WavError },
-    #[error("the speech model is not installed. Run `cargo xtask fetch-model {}` to download it ({} MB).", WAV2VEC2.id, WAV2VEC2.megabytes)]
+    #[error("the speech model is not downloaded: get it in the Script Reader's Settings, or with `cargo xtask fetch-model {}`.", WAV2VEC2.id)]
     NoModel,
+    #[error("{name} is not downloaded: get it in the Script Reader's Settings, or with `cargo xtask fetch-model {id}`.")]
+    NoTranscriber { name: &'static str, id: &'static str },
     #[error("the speech model failed: {0}")]
     Model(String),
     #[error("the project file is damaged: {0}")]
@@ -50,6 +56,7 @@ pub enum Phase {
     Reading,
     LoadingModel,
     Listening,
+    Transcribing,
     Aligning,
 }
 
@@ -59,6 +66,7 @@ impl Phase {
             Self::Reading => "Reading the recording",
             Self::LoadingModel => "Loading the speech model",
             Self::Listening => "Listening",
+            Self::Transcribing => "Transcribing",
             Self::Aligning => "Following the script",
         }
     }
@@ -198,10 +206,21 @@ fn save_recents(file: &Path, list: &[Recent]) -> Result<(), ReaderError> {
 }
 
 /// The person's settings, the same for every chapter.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
     pub pauses: PauseSettings,
+    /// The id of the model that says which words were heard.
+    pub transcriber: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            pauses: PauseSettings::default(),
+            transcriber: WAV2VEC2.id.to_string(),
+        }
+    }
 }
 
 /// What a long pause is, what to shorten one to, and how long a pause to add.
@@ -292,6 +311,67 @@ pub fn emissions(
     Ok(e)
 }
 
+/// What a transducer heard, from the cache when the cache is for this
+/// recording and this model, otherwise by running it.
+fn transcribed(
+    recording: &Path,
+    input: &[f32],
+    spec: &TranscriberSpec,
+    progress: &(dyn Fn(Phase, f64) + Sync),
+) -> Result<Vec<Written>, ReaderError> {
+    let fingerprint = fingerprint(input);
+    if let Some(words) = cached_words(recording, fingerprint, spec) {
+        return Ok(words);
+    }
+    if !transcriber::installed(spec) {
+        return Err(ReaderError::NoTranscriber { name: spec.name, id: spec.id });
+    }
+    let path = words_file(recording, spec);
+    progress(Phase::LoadingModel, 0.0);
+    let model = Tdt::load(spec).map_err(|e| ReaderError::Model(e.to_string()))?;
+    progress(Phase::Transcribing, 0.0);
+    let words: Vec<(String, f64, f64)> = model
+        .transcribe(input, &|f| progress(Phase::Transcribing, f))
+        .map_err(|e| ReaderError::Model(e.to_string()))?
+        .into_iter()
+        .map(|w| (w.text, w.start, w.end))
+        .collect();
+    // A cache that cannot be written only costs time next run.
+    if let Ok(text) = serde_json::to_string(&WordsCache {
+        fingerprint,
+        words: words.clone(),
+    }) && std::fs::create_dir_all(project_dir(recording)).is_ok()
+    {
+        let partial = path.with_extension("json.part");
+        if std::fs::write(&partial, text).is_ok() {
+            let _ = std::fs::rename(&partial, &path);
+        }
+    }
+    Ok(written(words))
+}
+
+/// A transducer's words for one recording, as cached beside its project.
+#[derive(Serialize, Deserialize)]
+struct WordsCache {
+    fingerprint: u64,
+    words: Vec<(String, f64, f64)>,
+}
+
+fn words_file(recording: &Path, spec: &TranscriberSpec) -> PathBuf {
+    project_dir(recording).join(format!("{}.words.json", spec.id))
+}
+
+fn written(words: Vec<(String, f64, f64)>) -> Vec<Written> {
+    words.into_iter().map(|(text, start, end)| Written { text, start, end }).collect()
+}
+
+/// The cached words, when the cache is for this recording.
+fn cached_words(recording: &Path, fingerprint: u64, spec: &TranscriberSpec) -> Option<Vec<Written>> {
+    let text = std::fs::read_to_string(words_file(recording, spec)).ok()?;
+    let cache: WordsCache = serde_json::from_str(&text).ok()?;
+    (cache.fingerprint == fingerprint).then(|| written(cache.words))
+}
+
 /// Analyse a recording against a script, keeping the person's decisions.
 ///
 /// `decisions`, when given, are the ones to keep: the app passes what it
@@ -304,18 +384,31 @@ pub fn analyse_recording(
     recording: &Path,
     script: &str,
     decisions: Option<Decisions>,
+    transcriber: &TranscriberSpec,
     progress: &(dyn Fn(Phase, f64) + Sync),
 ) -> Result<(Project, Audio), ReaderError> {
     if script.trim().is_empty() {
         return Err(ReaderError::NoScript);
     }
+    // Asked before anything is read, so a missing download is said at once
+    // rather than after minutes of listening. Not when its transcript is
+    // cached, which is all a correction to the retakes needs; whether the
+    // cache is this recording's is known once the recording is read, and
+    // [`transcribed`] asks again then.
+    if transcriber.kind == Kind::Tdt && !transcriber::installed(transcriber) && !words_file(recording, transcriber).is_file() {
+        return Err(ReaderError::NoTranscriber { name: transcriber.name, id: transcriber.id });
+    }
     progress(Phase::Reading, 0.0);
     let audio = read_recording(recording)?;
     let input = model_input(&audio);
     let e = emissions(recording, &input, progress)?;
-    progress(Phase::Aligning, 0.0);
     let doc = ScriptDoc::parse(script);
-    let heard = ctc::greedy(&e);
+    let heard = match transcriber.kind {
+        Kind::Ctc => ctc::greedy(&e),
+        Kind::Tdt => transcript::heard(&e, &transcribed(recording, &input, transcriber, progress)?),
+    };
+    progress(Phase::Aligning, 0.0);
+    let heard = vocabulary::boost(&e, &heard, &vocabulary::rare_words(&doc));
     let levels = frame_levels(&input);
     // Decisions are kept by id, and the ids name groups and words by their
     // place in the script, so they only mean the same thing against the same
@@ -349,7 +442,7 @@ pub fn analyse_recording(
         version: PROJECT_VERSION,
         script: script.to_string(),
         recording: recording.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
-        model: WAV2VEC2.id.to_string(),
+        model: transcriber.id.to_string(),
         heard,
         analysis,
         decisions,
@@ -431,6 +524,7 @@ fn read_emissions(path: &Path, fingerprint: u64, values: usize) -> Option<Emissi
 #[cfg(test)]
 mod tests {
     use super::*;
+    use leveller_model::transcriber::WAV2VEC2_READING;
 
     #[test]
     fn the_chapter_list_keeps_the_newest_first_and_each_once() {
@@ -458,7 +552,7 @@ mod tests {
         let dir = scratch("settings");
         let file = dir.join("settings.json");
         assert_eq!(load_settings(&file), Settings::default());
-        let settings = Settings { pauses: PauseSettings { longer_than: 1.5, ..PauseSettings::default() } };
+        let settings = Settings { pauses: PauseSettings { longer_than: 1.5, ..PauseSettings::default() }, transcriber: "parakeet-tdt-0.6b-v3".into() };
         save_settings(&file, &settings).unwrap();
         assert_eq!(load_settings(&file), settings);
         std::fs::write(&file, r#"{"pauses":{"shortenTo":0.4}}"#).unwrap();
@@ -522,7 +616,35 @@ mod tests {
             format: leveller_wav::SampleFormat::Int,
         };
         std::fs::write(&wav, leveller_wav::encode(&audio).unwrap()).unwrap();
-        let err = analyse_recording(&wav, "Hello there.", None, &|_, _| {}).unwrap_err();
+        let err = analyse_recording(&wav, "Hello there.", None, &WAV2VEC2_READING, &|_, _| {}).unwrap_err();
         assert!(matches!(err, ReaderError::NoModel), "{err}");
+    }
+
+    #[test]
+    fn a_missing_transcriber_is_said_at_once_unless_its_words_are_cached() {
+        use leveller_model::transcriber::PARAKEET_V3;
+        if transcriber::installed(&PARAKEET_V3) {
+            eprintln!("skipping: the model is installed");
+            return;
+        }
+        let dir = scratch("notranscriber");
+        let wav = dir.join("take.wav");
+        let audio = Audio {
+            signal: leveller_dsp::Signal::mono(16_000, vec![0.0; 16_000]),
+            bit_depth: 16,
+            format: leveller_wav::SampleFormat::Int,
+        };
+        std::fs::write(&wav, leveller_wav::encode(&audio).unwrap()).unwrap();
+        let err = analyse_recording(&wav, "Hello there.", None, &PARAKEET_V3, &|_, _| {}).unwrap_err();
+        assert!(matches!(err, ReaderError::NoTranscriber { .. }), "{err}");
+
+        // With this recording's words cached, the transducer is not needed;
+        // what is missing now, if anything, is the aligner.
+        let input = model_input(&read_recording(&wav).unwrap());
+        let cache = WordsCache { fingerprint: fingerprint(&input), words: vec![("Hello".into(), 0.1, 0.4)] };
+        std::fs::create_dir_all(project_dir(&wav)).unwrap();
+        std::fs::write(words_file(&wav, &PARAKEET_V3), serde_json::to_string(&cache).unwrap()).unwrap();
+        let result = analyse_recording(&wav, "Hello there.", None, &PARAKEET_V3, &|_, _| {});
+        assert!(!matches!(result, Err(ReaderError::NoTranscriber { .. })));
     }
 }
