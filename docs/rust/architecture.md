@@ -17,7 +17,7 @@ crates/
   leveller-io        reading a file, running the chain, writing the results.
   leveller-corpus    synthetic speech, noise, clicks and rooms, for the tests.
   leveller-eval      the evaluation corpus, the metrics, and the bounds.
-  leveller-model     DeepFilterNet3: the DSP around the graphs, and tract.
+  leveller-model     DeepFilterNet3, and the reader's speech models (wav2vec2, Parakeet), on tract.
   leveller-listen    the listening-test data model, sessions, annotations, peaks.
   leveller-audio     the gapless clip player: a lock-free mixer, and a device.
   aqua               the Aqua look: palette, drawing primitives, the chrome,

@@ -65,7 +65,7 @@ none on the pipeline or the stages.
 | `leveller-pipeline` | `Signal`, the `Stage` trait, the runner, the memoised `Analyzer` |
 | `leveller-stages` | the eight stages, `DEFAULT_CHAIN`, the parameter schema, presets |
 | `leveller-io` | read a file, run the chain, write the outputs |
-| `leveller-model` | DeepFilterNet3 on `tract` (pure Rust, no ONNX Runtime) |
+| `leveller-model` | DeepFilterNet3 and the Script Reader's speech models (wav2vec2, Parakeet-style transducers) on `tract` (pure Rust, no ONNX Runtime) |
 | `leveller-corpus` / `leveller-eval` | synthetic test material, and the evaluation harness |
 | `leveller-listen` / `leveller-audio` | listening-test data model, and the gapless player |
 | `leveller-ui` | each app as state and messages, with no window |
