@@ -819,8 +819,8 @@ pub(crate) fn edits(p: &Project, doc: &ScriptDoc) -> Vec<EditView> {
             (Resolution::AcceptRead, Kind::Deletion) => ("script", format!("Script drops “{}”", expected())),
             (Resolution::AcceptRead, Kind::Insertion) => ("script", format!("Script adds “{}”", x.heard)),
             (Resolution::AcceptRead, Kind::Substitution) => ("script", format!("Script reads “{}”", x.heard)),
-            (Resolution::KeepScript, Kind::Insertion) => ("pickup", format!("Pick-up around “{}”", x.heard)),
-            (Resolution::KeepScript, _) => ("pickup", format!("Pick-up “{}”", expected())),
+            (Resolution::KeepScript, Kind::Insertion) => ("pickup", format!("Re-record around “{}”", x.heard)),
+            (Resolution::KeepScript, _) => ("pickup", format!("Re-record “{}”", expected())),
             (Resolution::Misheard, Kind::Insertion) => ("heard", format!("Not said: “{}”", x.heard)),
             (Resolution::Misheard, _) => ("heard", format!("Read right: “{}”", expected())),
             (Resolution::Open | Resolution::Ignore, _) => continue,
@@ -840,7 +840,7 @@ pub(crate) fn edits(p: &Project, doc: &ScriptDoc) -> Vec<EditView> {
     }
     for (i, &(f, t)) in d.pickups.iter().enumerate() {
         let at = (f..t).find_map(|w| owners[w].and_then(|k| a.passes[k].read(w))).map_or(0.0, |r| r.start);
-        out.push(EditView { id: format!("pickup:{i}"), kind: "pickup", label: format!("Pick-up “{}”", short(doc, f, t)), at });
+        out.push(EditView { id: format!("pickup:{i}"), kind: "pickup", label: format!("Re-record “{}”", short(doc, f, t)), at });
     }
     for (i, &t) in d.overrides.retakes.iter().enumerate() {
         out.push(EditView { id: format!("retake:{i}"), kind: "retake", label: "Marked as a retake".into(), at: t });
