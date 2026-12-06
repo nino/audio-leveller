@@ -379,7 +379,7 @@ function SelectionBar(props: {
           )}
           {props.restorable && (
             <button className="aqua-button small" onClick={props.onRestore}>
-              Put back what was cut here
+              Restore
             </button>
           )}
           <button className="aqua-button small" onClick={props.onClear}>
