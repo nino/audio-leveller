@@ -271,6 +271,11 @@ impl Piece {
 /// The longest a cut point may wander from the word into the gap beside it.
 const MAX_WINDOW: f64 = 0.4;
 
+/// The most of a kept pause a join may leave out, so it never cuts into the
+/// first sound of the word after: aligned word edges are good to a few
+/// tens of milliseconds.
+const JOIN_GUARD: f64 = 0.08;
+
 impl Decisions {
     pub fn is_empty(&self) -> bool {
         self.resolutions.is_empty()
@@ -530,7 +535,9 @@ impl Decisions {
             let shortened = self.shortened_at(a, b);
             if let Some(i) = shortened {
                 matched[i] = true;
-            } else if b - a < longer_than || !kept.iter().any(|p| p.start <= a + 1e-6 && p.end >= b - 1e-6) {
+            // Kept whole, counting the room a join keeps to settle in: a
+            // comp keeps the pause before words given up on that way.
+            } else if b - a < longer_than || !kept.iter().any(|p| p.start <= a + 1e-6 && p.end + p.tail >= b - 1e-6) {
                 continue;
             }
             out.push(Pause { start: a, end: b, shortened });
@@ -760,22 +767,39 @@ fn gap_at(analysis: &Analysis, group: &RetakeGroup, t: f64, before: bool) -> f64
 /// them.
 pub fn comp_pieces(analysis: &Analysis, group: &RetakeGroup, owner: &[Option<usize>]) -> Vec<Piece> {
     let segs = segments(owner, group.from);
-    let count = segs.len();
-    segs.iter()
-        .enumerate()
-        .filter_map(|(k, s)| {
-            let pass = &analysis.passes[group.passes[s.member]];
-            let first = pass.read(s.from)?;
-            let last = pass.read(s.to - 1)?;
-            Some(Piece {
-                start: first.start,
-                end: last.end,
-                lead: if k == 0 { 0.0 } else { first.gap_before.min(MAX_WINDOW) },
-                tail: if k + 1 == count { 0.0 } else { last.gap_after.min(MAX_WINDOW) },
-                fill: None,
-            })
-        })
-        .collect()
+    let mut out: Vec<Piece> = Vec::with_capacity(segs.len());
+    // Whether the piece before kept the reader's pause, so this one starts
+    // at its word with only room to settle.
+    let mut paused = false;
+    for (k, s) in segs.iter().enumerate() {
+        let pass = &analysis.passes[group.passes[s.member]];
+        let (Some(first), Some(last)) = (pass.read(s.from), pass.read(s.to - 1)) else { continue };
+        let lead = match k {
+            0 => 0.0,
+            _ if paused => first.gap_before.min(JOIN_GUARD),
+            _ => first.gap_before.min(MAX_WINDOW),
+        };
+        if k + 1 == segs.len() {
+            out.push(Piece { start: first.start, end: last.end, lead, tail: 0.0, fill: None });
+            break;
+        }
+        // Where the take carries on past the join, the pause after its last
+        // word is the one the reader made there, before the words given up
+        // on ("relax. … The— The blood"), and it is kept whole but for a
+        // guard against the next word's first sound. Cut to a window, as
+        // the pause after a word a take ends on is (that one is the reader
+        // stopping to start again), it would run the sentences together.
+        let gap = last.gap_after;
+        paused = last.end + gap < pass.end - 1e-9;
+        let (end, tail) = if paused {
+            let guard = (gap / 2.0).min(JOIN_GUARD);
+            (last.end + gap - guard, guard)
+        } else {
+            (last.end, gap.min(MAX_WINDOW))
+        };
+        out.push(Piece { start: first.start, end, lead, tail, fill: None });
+    }
+    out
 }
 
 /// The stretches of the recording with nothing heard in them, between two
@@ -1309,6 +1333,41 @@ mod tests {
                 assert!(w[0].tail > 0.0 || w[1].lead > 0.0, "a hard cut at the word's edge: {w:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_comp_keeps_the_pause_before_the_words_given_up_on_and_it_can_be_shortened() {
+        // "relax. [a long pause] The blood sugar— The blood sugar room": the
+        // comp takes "relax." from the first take and the rest from the
+        // second, and the pause after "relax." is the reader's own.
+        let (_, a) = analyse_said(
+            "Time to relax. The blood sugar room is sweet.",
+            "time to relax / / / / the blood sugar / the blood sugar room is sweet",
+        );
+        assert_eq!(a.groups.len(), 1);
+        let relax = a.passes[0].read(2).unwrap();
+        let given_up = a.passes[0].read(3).unwrap().start;
+        let back = a.passes[1].read(3).unwrap().start;
+        // The pause between "relax." and "The" in the edit, and how far
+        // the join may reach into the first take.
+        let heard = |d: &Decisions| {
+            let pieces = d.pieces(&a);
+            let map = EditMap::new(&pieces);
+            let reach = pieces.iter().filter(|p| p.end <= given_up).map(|p| p.end + p.tail).fold(0.0, f64::max);
+            (map.to_edit(back).unwrap() - map.to_edit(relax.end).unwrap(), reach)
+        };
+        let (gap, reach) = heard(&Decisions::default());
+        assert!((gap - relax.gap_after).abs() <= JOIN_GUARD + 1e-9, "the reader's pause: {gap} of {}", relax.gap_after);
+        assert!(reach <= given_up + 1e-9, "never into the words given up on: {reach} past {given_up}");
+
+        let mut d = Decisions::default();
+        let pauses = d.pauses(&a, 1.0);
+        assert_eq!(pauses.len(), 1, "offered to shorten: {pauses:?}");
+        assert!(d.shorten(pauses[0].start, pauses[0].end, 0.7));
+        let (gap, _) = heard(&d);
+        // Short of 0.7 s on the map by no more than the join's guard and a
+        // cut's window, which the render gives back as it settles the cuts.
+        assert!(gap <= 0.7 + 1e-9 && 0.7 - gap <= JOIN_GUARD + PAUSE_WINDOW + 1e-6, "shortened: {gap}");
     }
 
     #[test]
