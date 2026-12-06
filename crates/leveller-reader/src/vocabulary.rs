@@ -108,8 +108,15 @@ pub fn boost(emissions: &Emissions, heard: &[Heard], vocabulary: &[String]) -> V
     let mut out = Vec::with_capacity(heard.len());
     let mut i = 0;
     while i < heard.len() {
-        match best_at(emissions, &heard[i..], &spelled) {
-            Some((word, pieces)) => {
+        let found = best_at(emissions, &heard[i..], &spelled).filter(|&(word, pieces, _)| {
+            // A join that a later start makes as well, without this piece,
+            // does not need it: "a champoor" is "a shampooer", not
+            // "shampooer" alone with the "a" swallowed.
+            pieces == 1
+                || !best_at(emissions, &heard[i + 1..], &spelled).is_some_and(|(w, p, _)| w == word && p == pieces - 1)
+        });
+        match found {
+            Some((word, pieces, _)) => {
                 let (start, end) = (heard[i].start, heard[i + pieces - 1].end);
                 out.push(Heard {
                     text: word.to_string(),
@@ -128,10 +135,10 @@ pub fn boost(emissions: &Emissions, heard: &[Heard], vocabulary: &[String]) -> V
     out
 }
 
-/// The rare word that the heard words starting at `heard[0]` should be, and
-/// how many of them it takes, or `None` to keep what was heard.
-fn best_at<'a>(emissions: &Emissions, heard: &[Heard], spelled: &[(&'a str, Vec<usize>)]) -> Option<(&'a str, usize)> {
-    if spelled.iter().any(|(w, _)| *w == heard[0].text) {
+/// The rare word that the heard words starting at `heard[0]` should be, how
+/// many of them it takes and its margin, or `None` to keep what was heard.
+fn best_at<'a>(emissions: &Emissions, heard: &[Heard], spelled: &[(&'a str, Vec<usize>)]) -> Option<(&'a str, usize, f32)> {
+    if heard.is_empty() || spelled.iter().any(|(w, _)| *w == heard[0].text) {
         // Already heard as written.
         return None;
     }
@@ -143,7 +150,12 @@ fn best_at<'a>(emissions: &Emissions, heard: &[Heard], spelled: &[(&'a str, Vec<
     let span = joined_up(emissions, lo, (reach + 2).min(emissions.frames));
     for pieces in 1..=MOST_PIECES.min(heard.len()) {
         let last = &heard[pieces - 1];
-        if pieces > 1 && last.start.saturating_sub(heard[pieces - 2].end) > JOIN_GAP {
+        if pieces > 1
+            && (last.start.saturating_sub(heard[pieces - 2].end) > JOIN_GAP || spelled.iter().any(|(w, _)| *w == last.text))
+        {
+            // Too far apart to be one word, or the next piece is already a
+            // rare word heard as written ("a shampooer"), which a join would
+            // only take a word away from.
             break;
         }
         joined.push_str(&last.text);
@@ -160,7 +172,7 @@ fn best_at<'a>(emissions: &Emissions, heard: &[Heard], spelled: &[(&'a str, Vec<
             }
         }
     }
-    best.map(|(_, word, pieces)| (word, pieces))
+    best.map(|(margin, word, pieces)| (word, pieces, margin))
 }
 
 /// Frames `lo..hi`, with the word separator counted as silence. Whether the
@@ -246,6 +258,15 @@ mod tests {
         let heard = greedy(&e);
         let boosted = boost(&e, &heard, &["keerthi".to_string()]);
         assert_eq!(boosted, heard);
+    }
+
+    #[test]
+    fn a_word_before_the_name_is_not_swallowed_by_it() {
+        let e = emissions_for("..a keer thi..", 2);
+        let heard = greedy(&e);
+        let boosted = boost(&e, &heard, &["keerthi".to_string()]);
+        let texts: Vec<_> = boosted.iter().map(|h| h.text.as_str()).collect();
+        assert_eq!(texts, ["a", "keerthi"]);
     }
 
     #[test]

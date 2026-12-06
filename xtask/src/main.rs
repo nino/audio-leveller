@@ -62,8 +62,9 @@ Tasks:
   dmg                     build a disk image from the bundles
   verify                  check the signatures and the notarisation
   fetch-model [<id>]      download and verify the DeepFilterNet3 weights, or
-                          wav2vec2-base-960h for the script reader (378 MB,
-                          only when named)
+                          a script reader model by id: wav2vec2-base-960h
+                          (378 MB, needed for any check), parakeet-tdt-0.6b-v3
+                          or fluid-speech-pro (only when named)
   fetch-fixtures [<id>]   download and verify the evaluation recordings";
 
 fn main() -> Result<()> {
@@ -100,16 +101,15 @@ fn main() -> Result<()> {
         }
         Some("fetch-model") => {
             let wanted: Vec<String> = args.collect();
-            let acoustic = leveller_model::wav2vec2::WAV2VEC2;
-            if wanted.iter().any(|w| w == acoustic.id) {
-                fetch_acoustic(&acoustic)?;
-                let rest: Vec<String> = wanted.into_iter().filter(|w| w != acoustic.id).collect();
-                if rest.is_empty() {
-                    return Ok(());
-                }
-                return fetch_models(&rest);
+            let (speech, rest): (Vec<String>, Vec<String>) =
+                wanted.into_iter().partition(|w| leveller_model::transcriber::transcriber(w).is_some());
+            for id in &speech {
+                fetch_transcriber(leveller_model::transcriber::transcriber(id).expect("partitioned on it"))?;
             }
-            fetch_models(&wanted)
+            if rest.is_empty() && !speech.is_empty() {
+                return Ok(());
+            }
+            fetch_models(&rest)
         }
         Some("fetch-fixtures") => fetch_fixtures(args.next().as_deref()),
         _ => {
@@ -488,47 +488,35 @@ fn fetch_models(wanted: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// Download a single-file model and verify it.
+/// Download a speech model and verify it, with the same code the Script
+/// Reader's settings window uses.
 ///
 /// Not part of a bare `fetch-model`: CI runs that to get the denoiser for the
-/// evaluation, and the script reader's model is 378 MB that nothing in CI
-/// needs yet.
-fn fetch_acoustic(spec: &leveller_model::wav2vec2::AcousticSpec) -> Result<()> {
-    use leveller_model::wav2vec2::{model_path, verify};
-
-    let target = model_path(spec);
-    if verify(spec).is_ok() {
-        println!("{}: already present at {}", spec.id, target.display());
+/// evaluation, and the script reader's models are hundreds of megabytes that
+/// nothing in CI needs yet.
+fn fetch_transcriber(spec: &leveller_model::transcriber::TranscriberSpec) -> Result<()> {
+    if leveller_model::transcriber::installed(spec) {
+        println!("{}: already present at {}", spec.id, spec.directory().display());
         return Ok(());
     }
-    println!("{}: fetching {} ({} MB)", spec.id, spec.url, spec.megabytes);
+    println!("{}: fetching {} MB", spec.id, spec.bytes() / 1_000_000);
     println!("  licence: {} — see {}", spec.licence, spec.source);
-    let scratch = target.with_extension("part");
-    fs::create_dir_all(target.parent().context("a model directory")?)?;
-    run(
-        "curl",
-        &[
-            "--fail",
-            "--location",
-            "--show-error",
-            "--progress-bar",
-            "--output",
-            &scratch.to_string_lossy(),
-            spec.url,
-        ],
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let shown = std::sync::Mutex::new(u64::MAX);
+    leveller_io::models::download(
+        spec,
+        &|done, total| {
+            let percent = done * 100 / total.max(1);
+            let mut shown = shown.lock().expect("the progress lock");
+            if *shown != percent {
+                *shown = percent;
+                eprint!("\r  {percent:>3}%");
+            }
+        },
+        &cancel,
     )?;
-    let digest = leveller_model::sha256_file(&scratch)?;
-    if digest != spec.file.sha256 {
-        let _ = fs::remove_file(&scratch);
-        bail!(
-            "{}: checksum mismatch\n  expected {}\n  got      {}",
-            spec.id,
-            spec.file.sha256,
-            digest
-        );
-    }
-    fs::rename(&scratch, &target)?;
-    println!("{}: installed at {}", spec.id, target.display());
+    eprintln!();
+    println!("{}: installed at {}", spec.id, spec.directory().display());
     Ok(())
 }
 

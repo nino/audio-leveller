@@ -11,6 +11,7 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use leveller_io::reader::{Phase, Project, analyse_recording, project_dir};
+use leveller_model::transcriber::{WAV2VEC2_READING, transcriber};
 use leveller_reader::analysis::Class;
 
 pub const USAGE: &str = "\
@@ -21,19 +22,24 @@ differs: misreadings, skipped and added words, and retakes. The project is
 saved beside the recording, where the Script Reader window finds it.
 
 Options:
+  --model <id>      the model that says which words were heard:
+                    wav2vec2-base-960h (the default), parakeet-tdt-0.6b-v3
+                    or fluid-speech-pro
   --report <file>   also write the whole analysis as JSON to a file
   --json            print the analysis as JSON instead of the summary
   --quiet           suppress progress output
   -h, --help        show this help
 
 The speech model is fetched once with:
-  cargo xtask fetch-model wav2vec2-base-960h";
+  cargo xtask fetch-model wav2vec2-base-960h
+and the others the same way, by their ids.";
 
 #[derive(Debug, Default, PartialEq)]
 struct Args {
     script: Option<PathBuf>,
     recording: Option<PathBuf>,
     report: Option<PathBuf>,
+    model: Option<String>,
     json: bool,
     quiet: bool,
     help: bool,
@@ -47,6 +53,7 @@ fn parse<I: IntoIterator<Item = String>>(argv: I) -> Result<Args, String> {
         match arg.as_str() {
             "--" => {}
             "--report" => args.report = Some(argv.next().ok_or("--report needs a value")?.into()),
+            "--model" => args.model = Some(argv.next().ok_or("--model needs a value")?),
             "--json" => args.json = true,
             "--quiet" | "-q" => args.quiet = true,
             "--help" | "-h" => args.help = true,
@@ -85,14 +92,18 @@ pub fn run<I: IntoIterator<Item = String>>(argv: I) -> Result<(), String> {
         if *last != Some(phase) {
             *last = Some(phase);
             eprintln!("{}...", phase.label());
-        } else if phase == Phase::Listening {
+        } else if matches!(phase, Phase::Listening | Phase::Transcribing) {
             eprint!("\r  {:>3.0}%", fraction * 100.0);
             if fraction >= 1.0 {
                 eprintln!();
             }
         }
     };
-    let (project, _) = analyse_recording(&recording, &script, None, &progress).map_err(|e| e.to_string())?;
+    let model = match &args.model {
+        Some(id) => transcriber(id).ok_or_else(|| format!("no model called {id}\n\n{USAGE}"))?,
+        None => &WAV2VEC2_READING,
+    };
+    let (project, _) = analyse_recording(&recording, &script, None, model, &progress).map_err(|e| e.to_string())?;
 
     let json = || serde_json::to_string_pretty(&project.analysis).map_err(|e| format!("could not render the analysis: {e}"));
     if let Some(path) = &args.report {
