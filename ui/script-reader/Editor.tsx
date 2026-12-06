@@ -597,7 +597,7 @@ function Script(props: {
       if (p.kind === "shortened")
         return [
           { label: "Change the length…", run: () => openHandle(p, chip) },
-          { label: `Put back to ${formatDuration(p.was)}`, run: () => send({ kind: "shortenPause", start: p.start, end: p.end, keep: p.was }) },
+          { label: `Reset to ${formatDuration(p.was)}`, run: () => send({ kind: "shortenPause", start: p.start, end: p.end, keep: p.was }) },
         ];
       return [{ label: "Remove this pause", disabled: !p.edit, run: () => p.edit && send({ kind: "removeEdit", id: p.edit }) }];
     }
@@ -959,7 +959,7 @@ function PauseHandle(props: {
           {props.playing ? "■" : "▶"}
         </button>
         <button className="aqua-button small" onClick={props.onRestore}>
-          Put back
+          Reset
         </button>
       </div>
     </div>
