@@ -157,6 +157,9 @@ pub enum Msg {
     /// A save failed. Said out loud, because what failed to save is the
     /// person's decisions.
     SaveFailed(String),
+    /// Something the shell could not do that the person should hear about,
+    /// such as a file it could not read; shown as it is.
+    Notice(String),
     Playing(bool),
     WindowActive(bool),
     DragOver(bool),
@@ -290,6 +293,12 @@ impl Model {
         matches!(self.status, Status::Working { .. }) || self.export == ExportStatus::Working
     }
 
+    /// The analysis is running. An export may run alongside decisions, since
+    /// it works from a copy of them; an analysis replaces them when it ends.
+    fn analysing(&self) -> bool {
+        matches!(self.status, Status::Working { .. })
+    }
+
     pub fn project(&self) -> Option<&Project> {
         self.project.as_ref()
     }
@@ -369,6 +378,9 @@ impl Model {
                 None
             }
             Msg::Analysed(result) => {
+                if !self.analysing() {
+                    return None;
+                }
                 match result {
                     Ok(project) => {
                         let had = self.project.as_ref().is_some_and(|p| !p.decisions.is_empty());
@@ -395,6 +407,10 @@ impl Model {
                     Ok((edited, processed)) => ExportStatus::Done { edited, processed },
                     Err(message) => ExportStatus::Failed(message),
                 };
+                None
+            }
+            Msg::Notice(message) => {
+                self.notice = Some(message);
                 None
             }
             Msg::SaveFailed(message) => {
@@ -461,6 +477,12 @@ impl Model {
                 Some(Effect::Analyse { recording, script: self.script.clone(), overrides: None })
             }
             Msg::EditScript => {
+                // While an analysis runs it stays the one thing happening:
+                // leaving it for the setup screen would let another start, or
+                // another chapter open, under it.
+                if self.is_working() {
+                    return None;
+                }
                 self.screen = Screen::Setup;
                 self.status = Status::Idle;
                 None
@@ -624,7 +646,14 @@ impl Model {
     /// anything changed. Corrections to the retakes are not undone this way:
     /// they run the analysis again, and are taken back from the list of
     /// edits instead.
+    ///
+    /// Nothing changes while the analysis runs again: it starts from the
+    /// decisions saved when it began, and the project it brings back replaces
+    /// this one, so a decision made meanwhile would be lost without a word.
     fn change(&mut self, apply: impl FnOnce(&mut Project, &mut Option<String>) -> bool) -> Option<Effect> {
+        if self.analysing() {
+            return None;
+        }
         let project = self.project.as_mut()?;
         let before = project.decisions.clone();
         let mut notice = None;
@@ -656,6 +685,9 @@ impl Model {
     }
 
     fn step_history(&mut self, back: bool) -> Option<Effect> {
+        if self.analysing() {
+            return None;
+        }
         let project = self.project.as_mut()?;
         let (from, to) = if back { (&mut self.undo, &mut self.redo) } else { (&mut self.redo, &mut self.undo) };
         let Some(mut decisions) = from.pop() else {
@@ -871,7 +903,7 @@ pub(crate) fn suggestion_order(p: &Project, words: usize, hidden: &BTreeSet<Clas
         .analysis
         .divergences
         .iter()
-        .filter(|d| p.decisions.live(d, &owners) && !hidden.contains(&d.class))
+        .filter(|d| p.decisions.live(&p.analysis, d, &owners) && !hidden.contains(&d.class))
         .map(|d| (d.id.clone(), d.start, p.decisions.resolution(&d.id) == Resolution::Open))
         .collect();
     for g in &p.analysis.groups {

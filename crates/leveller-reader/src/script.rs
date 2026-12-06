@@ -433,18 +433,31 @@ fn expand_number(core: &str) -> Option<(Vec<String>, &'static str)> {
     }
 
     // Currency.
-    let currencies = [('£', "pound", "pounds", "p"), ('$', "dollar", "dollars", "cents"), ('€', "euro", "euros", "cents")];
-    for (symbol, one, many, _minor) in currencies {
+    // "$5.50" is read "five dollars fifty", and "$0.50" "fifty cents": a
+    // reader names the small unit only when there is nothing bigger to name.
+    let currencies = [('£', "pound", "pounds", "pence"), ('$', "dollar", "dollars", "cents"), ('€', "euro", "euros", "cents")];
+    for (symbol, one, many, minor) in currencies {
         if let Some(amount) = core.strip_prefix(symbol) {
             let amount = amount.replace(',', "");
             let (whole, cents) = match amount.split_once('.') {
-                Some((w, c)) => (w.parse::<u64>().ok()?, Some(c.parse::<u64>().ok()?)),
-                None => (amount.parse::<u64>().ok()?, None),
+                Some((w, c)) if (1..=2).contains(&c.len()) && c.chars().all(|d| d.is_ascii_digit()) => {
+                    let whole = if w.is_empty() { 0 } else { w.parse::<u64>().ok()? };
+                    // "£12.5" is twelve pounds fifty, not five.
+                    let scale = if c.len() == 1 { 10 } else { 1 };
+                    (whole, c.parse::<u64>().ok()? * scale)
+                }
+                Some(_) => return None,
+                None => (amount.parse::<u64>().ok()?, 0),
             };
+            if whole == 0 && cents > 0 {
+                let mut out = words(&cardinal(cents));
+                out.push(minor.to_string());
+                return Some((out, "currency"));
+            }
             let mut out = words(&cardinal(whole));
             out.push(if whole == 1 { one } else { many }.to_string());
-            if let Some(c) = cents.filter(|c| *c > 0) {
-                out.extend(words(&cardinal(c)));
+            if cents > 0 {
+                out.extend(words(&cardinal(cents)));
             }
             return Some((out, "currency"));
         }
@@ -594,6 +607,9 @@ mod tests {
         assert_eq!(spoken("2024,"), "twenty twenty four");
         assert_eq!(spoken("1,984"), "one thousand nine hundred and eighty four");
         assert_eq!(spoken("£12.50"), "twelve pounds fifty");
+        assert_eq!(spoken("£12.5"), "twelve pounds fifty");
+        assert_eq!(spoken("$0.50"), "fifty cents");
+        assert_eq!(spoken("£.99"), "ninety nine pence");
         assert_eq!(spoken("$1"), "one dollar");
         assert_eq!(spoken("3rd"), "third");
         assert_eq!(spoken("21st"), "twenty first");

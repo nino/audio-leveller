@@ -352,7 +352,7 @@ fn editor(model: &Model, p: &Project, doc: &ScriptDoc) -> EditorView {
     let d = &p.decisions;
     let map = &model.map;
     let owners = d.owners(a, doc.words.len());
-    let live: Vec<&Divergence> = a.divergences.iter().filter(|x| d.live(x, &owners)).collect();
+    let live: Vec<&Divergence> = a.divergences.iter().filter(|x| d.live(a, x, &owners)).collect();
     let kept = |s: f64, e: f64| map.to_edit((s + e) / 2.0).is_some();
 
     let mut words: Vec<WordView> = doc
@@ -667,9 +667,10 @@ fn takes(p: &Project, doc: &ScriptDoc, map: &EditMap, owners: &[Option<usize>]) 
 ///
 /// The script's own quotation marks are trimmed off the ends, because every
 /// label puts the excerpt in quotation marks of its own: Cut ““Slavery,”” is
-/// harder to read than Cut “Slavery,”.
+/// harder to read than Cut “Slavery,”. Single quotation marks stay, because
+/// they cannot be told from the apostrophe of “the boys’” or “’Tis”.
 fn short(doc: &ScriptDoc, from: usize, to: usize) -> String {
-    let quotes: &[char] = &['"', '\'', '“', '”', '‘', '’'];
+    let quotes: &[char] = &['"', '“', '”'];
     if to - from <= LABEL_WORDS {
         doc.excerpt(from, to).trim_matches(quotes).to_string()
     } else {

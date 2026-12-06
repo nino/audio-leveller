@@ -34,7 +34,6 @@ pub fn render(channels: &[Vec<f32>], sample_rate: u32, pieces: &[Piece]) -> Vec<
     let rate = f64::from(sample_rate);
     let length = channels.first().map_or(0, Vec::len);
     let at = |seconds: f64| ((seconds * rate).round().max(0.0) as usize).min(length);
-    let mono = mixdown(channels);
 
     let spans: Vec<(usize, usize)> = pieces
         .iter()
@@ -42,12 +41,10 @@ pub fn render(channels: &[Vec<f32>], sample_rate: u32, pieces: &[Piece]) -> Vec<
             let mut start = at(p.start);
             let mut end = at(p.end);
             if p.lead > 0.0 {
-                start = quietest(&mono, at(p.start - p.lead), start, rate);
-                start = zero_crossing(&mono, start, rate);
+                start = settle(channels, at(p.start - p.lead), start, rate);
             }
             if p.tail > 0.0 {
-                end = quietest(&mono, end, at(p.end + p.tail), rate);
-                end = zero_crossing(&mono, end, rate);
+                end = settle(channels, end, at(p.end + p.tail), rate);
             }
             (start, end.max(start))
         })
@@ -55,10 +52,11 @@ pub fn render(channels: &[Vec<f32>], sample_rate: u32, pieces: &[Piece]) -> Vec<
         .collect();
 
     let fade = (CROSSFADE_SEC * rate) as usize;
+    let kept: usize = spans.iter().map(|(s, e)| e - s).sum();
     channels
         .iter()
         .map(|channel| {
-            let mut out: Vec<f32> = Vec::with_capacity(length);
+            let mut out: Vec<f32> = Vec::with_capacity(kept);
             let mut previous_end: Option<usize> = None;
             for &(start, end) in &spans {
                 let piece = &channel[start..end];
@@ -95,10 +93,24 @@ pub fn excerpt(channels: &[Vec<f32>], sample_rate: u32, start: f64, end: f64) ->
         .collect()
 }
 
-fn mixdown(channels: &[Vec<f32>]) -> Vec<f32> {
+/// Where to cut between `from` and `to`: the quietest window, then the
+/// nearest zero crossing.
+///
+/// Only the stretch the search can reach is mixed to mono. Mixing the whole
+/// recording first was simpler, but every press of play renders the edit,
+/// and for an hour of stereo that is hundreds of megabytes summed to look at
+/// a few hundred milliseconds around each join.
+fn settle(channels: &[Vec<f32>], from: usize, to: usize, rate: f64) -> usize {
     let length = channels.first().map_or(0, Vec::len);
+    // One sample more than the crossing search reaches, so it looks at the
+    // same samples it would in the whole recording.
+    let reach = (ZERO_CROSSING_SEC * rate) as usize + 1;
+    let lo = from.min(to).saturating_sub(reach);
+    let hi = (from.max(to) + reach).min(length);
     let n = channels.len().max(1) as f32;
-    (0..length).map(|i| channels.iter().map(|c| c[i]).sum::<f32>() / n).collect()
+    let mono: Vec<f32> = (lo..hi).map(|i| channels.iter().map(|c| c[i]).sum::<f32>() / n).collect();
+    let quiet = quietest(&mono, from - lo, to - lo, rate);
+    lo + zero_crossing(&mono, quiet, rate)
 }
 
 /// The centre of the quietest short window between `from` and `to`.

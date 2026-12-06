@@ -49,6 +49,19 @@ struct Shell {
     model: Mutex<Model>,
     audio: Mutex<Option<Open>>,
     player: Sender<Sound>,
+    /// Counts the plays and stops asked for. A play is rendered on a thread
+    /// of its own and only sent to the player if nothing was asked for since,
+    /// so a stop, or a later play, is never overtaken by an earlier play that
+    /// took longer to render.
+    asked: Mutex<u64>,
+}
+
+impl Shell {
+    fn stop(&self) {
+        let mut asked = self.asked.lock().expect("the play lock");
+        *asked += 1;
+        let _ = self.player.send(Sound::Stop);
+    }
 }
 
 /// What the audio thread is asked to do.
@@ -108,9 +121,7 @@ fn run(app: &AppHandle, effect: Effect) {
             }
         }
         Effect::Play(playback) => play(app, playback),
-        Effect::Stop => {
-            let _ = app.state::<Shell>().player.send(Sound::Stop);
-        }
+        Effect::Stop => app.state::<Shell>().stop(),
         Effect::Export { project, level } => export(app.clone(), *project, level),
         Effect::Open(path) => {
             // From a thread: opening publishes views of its own, and this
@@ -169,7 +180,7 @@ fn open(app: &AppHandle, path: PathBuf) {
         match reader::recording_for(&path) {
             Some(recording) => recording,
             None => {
-                publish(app, Msg::SaveFailed(format!("{} has no project in it", path.display())));
+                publish(app, Msg::Notice(format!("{} has no project in it.", path.display())));
                 return;
             }
         }
@@ -179,7 +190,7 @@ fn open(app: &AppHandle, path: PathBuf) {
     if is_script(&path) {
         match std::fs::read_to_string(&path) {
             Ok(text) => publish(app, Msg::SetScript(text)),
-            Err(e) => publish(app, Msg::SaveFailed(format!("could not read {}: {e}", path.display()))),
+            Err(e) => publish(app, Msg::Notice(format!("Could not read {}: {e}", path.display()))),
         }
         return;
     }
@@ -187,17 +198,15 @@ fn open(app: &AppHandle, path: PathBuf) {
         publish(app, Msg::DragOver(false));
         return;
     }
-    let project = match reader::load_project(&path) {
-        Ok(project) => project.map(Box::new),
-        Err(e) => {
-            // A project that cannot be read is reported, and the recording
-            // opens as new; analysing it again writes a fresh one.
-            eprintln!("reader: {e}");
-            None
-        }
+    // A project that cannot be read is said out loud, and the recording
+    // opens as new; analysing it again moves the old file aside before it
+    // writes a fresh one.
+    let (project, unreadable) = match reader::load_project(&path) {
+        Ok(project) => (project.map(Box::new), None),
+        Err(e) => (None, Some(e)),
     };
     *app.state::<Shell>().audio.lock().expect("the audio lock") = None;
-    let _ = app.state::<Shell>().player.send(Sound::Stop);
+    app.state::<Shell>().stop();
     // A project from another version of the analysis opens as its script.
     let (project, stale_script) = match project {
         Some(p) if !p.is_current() => (None, Some(p.script)),
@@ -210,6 +219,9 @@ fn open(app: &AppHandle, path: PathBuf) {
     }
     if let Some(script) = stale_script {
         publish(app, Msg::SetScript(script));
+    }
+    if let Some(e) = unreadable {
+        publish(app, Msg::Notice(format!("The saved project could not be read ({e}), so this opens as a new chapter.")));
     }
     publish(app, Msg::ModelInstalled(wav2vec2::installed(&WAV2VEC2)));
 
@@ -295,21 +307,37 @@ fn audio_missing(app: &AppHandle, recording: &Path) -> bool {
         .is_none_or(|o| o.path != recording)
 }
 
+/// Render what to play and hand it to the player. The rendering runs on a
+/// thread of its own: playing from early in a long chapter renders the rest
+/// of it, which is too slow to do inside the call that answered the click.
 fn play(app: &AppHandle, playback: Playback) {
     let Some(audio) = audio(app) else {
         return;
     };
-    let rate = audio.signal.sample_rate();
-    let channels = audio.signal.channels();
-    let (samples, spans) = match playback {
-        Playback::Range { start, end } => (
-            render::excerpt(channels, rate, start, end),
-            vec![Span { at: 0.0, source: start, length: end - start }],
-        ),
-        Playback::Pieces(pieces) => (render::render(channels, rate, &pieces), spans_of(&pieces)),
+    let ticket = {
+        let shell = app.state::<Shell>();
+        let mut asked = shell.asked.lock().expect("the play lock");
+        *asked += 1;
+        *asked
     };
-    let clip = Clip { channels: samples, sample_rate: rate };
-    let _ = app.state::<Shell>().player.send(Sound::Play { clip, spans });
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let rate = audio.signal.sample_rate();
+        let channels = audio.signal.channels();
+        let (samples, spans) = match playback {
+            Playback::Range { start, end } => (
+                render::excerpt(channels, rate, start, end),
+                vec![Span { at: 0.0, source: start, length: end - start }],
+            ),
+            Playback::Pieces(pieces) => (render::render(channels, rate, &pieces), spans_of(&pieces)),
+        };
+        let clip = Clip { channels: samples, sample_rate: rate };
+        let shell = app.state::<Shell>();
+        let asked = shell.asked.lock().expect("the play lock");
+        if *asked == ticket {
+            let _ = shell.player.send(Sound::Play { clip, spans });
+        }
+    });
 }
 
 /// Where each piece lands in the rendered audio. The crossfades overlap the
@@ -506,6 +534,7 @@ fn main() {
             model: Mutex::new(Model::new()),
             audio: Mutex::new(None),
             player,
+            asked: Mutex::new(0),
         })
         .invoke_handler(tauri::generate_handler![view, send, choose_file, notes, reveal, envelope_bytes])
         .setup(move |app| {

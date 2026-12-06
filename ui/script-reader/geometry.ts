@@ -120,14 +120,20 @@ export function wordPositions(words: WordView[], axis: Axis): ([number, number] 
   });
 }
 
-/** The word a time on the axis falls in or after: the one the cursor is at. */
+/**
+ * The word a time on the axis falls in or after: the one the cursor is at.
+ * The word that starts last at or before the time, not the last in script
+ * order: on the original recording a comp can take later words from an
+ * earlier take, so script order is not time order there.
+ */
 export function wordAt(positions: ([number, number] | null)[], t: number): number | null {
   let found: number | null = null;
+  let start = -Infinity;
   for (let i = 0; i < positions.length; i++) {
     const p = positions[i];
-    if (!p) continue;
-    if (p[0] > t + 1e-6) break;
+    if (!p || p[0] > t + 1e-6 || p[0] < start) continue;
     found = i;
+    start = p[0];
   }
   return found;
 }

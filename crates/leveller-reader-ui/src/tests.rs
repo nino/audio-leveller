@@ -294,3 +294,26 @@ fn the_view_serialises_with_the_names_the_webview_reads() {
     let input: Input = serde_json::from_str(r#"{"kind":"openChapter","path":"/a.wav"}"#).unwrap();
     assert_eq!(Msg::from(input), Msg::OpenChapter("/a.wav".into()));
 }
+
+#[test]
+fn nothing_changes_under_an_analysis_that_is_running() {
+    let mut m = opened();
+    let p = m.project().unwrap().clone();
+    let aside = p.analysis.divergences.iter().find(|d| d.class == Class::Aside).unwrap();
+    assert!(matches!(m.update(Msg::MarkRetake(aside.id.clone())), Some(Effect::Analyse { .. })));
+    // A decision made now would be replaced by the project the analysis
+    // brings back, so none is taken.
+    assert!(m.update(Msg::Cut { from: 0.1, to: 0.2 }).is_none());
+    assert!(m.update(Msg::Undo).is_none());
+    // And the analysis stays the thing happening.
+    m.update(Msg::EditScript);
+    assert!(m.is_working());
+    assert_eq!(m.view().screen, "editor");
+    m.update(Msg::Analysed(Ok(Box::new(p.clone()))));
+    assert!(!m.is_working());
+    // A result nobody is waiting for any more is not installed.
+    let mut other = p;
+    other.decisions.cuts.push((0.1, 0.2));
+    m.update(Msg::Analysed(Ok(Box::new(other))));
+    assert!(m.project().unwrap().decisions.cuts.is_empty());
+}

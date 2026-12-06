@@ -303,8 +303,17 @@ impl Decisions {
 
     /// Whether a divergence is in audio the comps keep. One in a pass the
     /// comp does not take is in audio that will be cut, so it is not worth
-    /// anyone's attention.
-    pub fn live(&self, divergence: &Divergence, owners: &[Option<usize>]) -> bool {
+    /// anyone's attention. A group whose takes are all kept has no comp, so
+    /// every take of it is heard, whoever `owners` names for its words.
+    pub fn live(&self, analysis: &Analysis, divergence: &Divergence, owners: &[Option<usize>]) -> bool {
+        let every_take_kept = analysis.groups.iter().any(|g| {
+            self.status(g) == GroupStatus::Rejected
+                && g.passes.contains(&divergence.pass)
+                && (g.from..=g.to).contains(&divergence.from)
+        });
+        if every_take_kept {
+            return true;
+        }
         let owns = |w: usize| owners.get(w).copied().flatten() == Some(divergence.pass);
         match divergence.kind {
             Kind::Insertion => {
@@ -906,10 +915,13 @@ mod tests {
     #[test]
     fn divergences_in_passes_the_comp_drops_are_not_live() {
         let (doc, a) = analyse_said(SENTENCE, SAID);
-        let d = Decisions::default();
+        let mut d = Decisions::default();
         let owners = d.owners(&a, doc.words.len());
         let misread = a.divergences.iter().find(|x| x.class == Class::Misreading).expect("pass 2's misreading");
-        assert!(!d.live(misread, &owners), "the comp does not keep pass 2's “dependable”");
+        assert!(!d.live(&a, misread, &owners), "the comp does not keep pass 2's “dependable”");
+        d.set_status(&a.groups[0], GroupStatus::Rejected);
+        let owners = d.owners(&a, doc.words.len());
+        assert!(d.live(&a, misread, &owners), "with every take kept, pass 2's “dependable” is heard");
     }
 
     #[test]

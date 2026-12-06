@@ -44,6 +44,12 @@ describe("words on the axis", () => {
     expect(wordAt(positions, 1.0)).toBe(1);
     expect(wordAt(positions, -1)).toBe(null);
   });
+  test("on the original, later words can come from an earlier take", () => {
+    // Words 2 and 3 were taken from the first reading, word 1 from a retake.
+    const original: ([number, number] | null)[] = [[0, 0.4], [5, 5.4], [0.9, 1.2], [1.3, 1.6]];
+    expect(wordAt(original, 1.4)).toBe(3);
+    expect(wordAt(original, 5.2)).toBe(1);
+  });
   test("a run of words reaches to the start of the next", () => {
     expect(wordsRange(positions, 0, 1)).toEqual([0, 1.2]);
     expect(wordsRange(positions, 3, 3)).toEqual([1.2, 1.6]);

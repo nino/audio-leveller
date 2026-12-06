@@ -21,7 +21,9 @@ use leveller_wav::Audio;
 use serde::{Deserialize, Serialize};
 
 /// Bumped when the stored analysis would mean something different, so an old
-/// project is re-analysed rather than misread. Decisions survive.
+/// project is re-analysed rather than misread. Its script is kept, but its
+/// decisions are not: they name groups and words of the old analysis, and
+/// carried over they would land on different ones.
 pub const PROJECT_VERSION: u32 = 1;
 
 #[derive(Debug, thiserror::Error)]
@@ -224,7 +226,8 @@ pub fn emissions(
     progress: &(dyn Fn(Phase, f64) + Sync),
 ) -> Result<Emissions, ReaderError> {
     let fingerprint = fingerprint(input);
-    if let Some(cached) = read_emissions(&emissions_file(recording), fingerprint) {
+    let frames = input.len().div_ceil(FRAME_SAMPLES);
+    if let Some(cached) = read_emissions(&emissions_file(recording), fingerprint, frames * SYMBOLS) {
         return Ok(cached);
     }
     if !wav2vec2::installed(&WAV2VEC2) {
@@ -265,9 +268,18 @@ pub fn analyse_recording(
     // Decisions are kept by id, and the ids name groups and words by their
     // place in the script, so they only mean the same thing against the same
     // script and the same kind of analysis. Otherwise they start again.
-    let mut decisions = load_project(recording)
-        .ok()
-        .flatten()
+    let old = match load_project(recording) {
+        Ok(old) => old,
+        Err(_) => {
+            // A project that cannot be read may still hold decisions worth
+            // recovering by hand, so it is moved aside, not written over.
+            let path = project_file(recording);
+            let aside = path.with_extension("unreadable.json");
+            std::fs::rename(&path, &aside).map_err(|source| ReaderError::Write { path: aside, source })?;
+            None
+        }
+    };
+    let mut decisions = old
         .filter(|old| old.version == PROJECT_VERSION && old.script == script)
         .map(|p| p.decisions)
         .unwrap_or_default();
@@ -333,10 +345,17 @@ fn write_emissions(path: &Path, fingerprint: u64, e: &Emissions) -> std::io::Res
     for v in &e.logp {
         bytes.extend_from_slice(&v.to_le_bytes());
     }
-    std::fs::write(path, bytes)
+    // Written beside and renamed over, as the project is: an hour's matrix is
+    // tens of megabytes, and a cache cut short by a quit would otherwise
+    // pass for this recording's and lose the end of the chapter.
+    let partial = path.with_extension("emissions.part");
+    std::fs::write(&partial, bytes)?;
+    std::fs::rename(&partial, path)
 }
 
-fn read_emissions(path: &Path, fingerprint: u64) -> Option<Emissions> {
+/// The cached matrix, when it was made from this input and is all there:
+/// `values` is how many numbers the model gives for an input this long.
+fn read_emissions(path: &Path, fingerprint: u64, values: usize) -> Option<Emissions> {
     let bytes = std::fs::read(path).ok()?;
     if bytes.len() < 32 || &bytes[..8] != MAGIC {
         return None;
@@ -353,7 +372,7 @@ fn read_emissions(path: &Path, fingerprint: u64) -> Option<Emissions> {
         .iter()
         .map(|c| f32::from_le_bytes(*c))
         .collect();
-    Some(Emissions::new(frame_sec, symbols, logp))
+    (symbols == SYMBOLS && logp.len() == values).then(|| Emissions::new(frame_sec, symbols, logp))
 }
 
 #[cfg(test)]
@@ -390,10 +409,24 @@ mod tests {
     fn emissions_survive_the_cache_and_a_different_recording_misses_it() {
         let dir = scratch("cache");
         let path = dir.join("x.emissions");
-        let e = Emissions::new(0.02, 4, vec![-0.1, -2.0, -3.0, -4.0, -1.0, -0.5, -2.0, -9.0]);
+        let values = 2 * SYMBOLS;
+        let e = Emissions::new(0.02, SYMBOLS, (0..values).map(|i| -(i as f32) * 0.1).collect());
         write_emissions(&path, 7, &e).unwrap();
-        assert_eq!(read_emissions(&path, 7), Some(e));
-        assert_eq!(read_emissions(&path, 8), None);
+        assert_eq!(read_emissions(&path, 7, values), Some(e));
+        assert_eq!(read_emissions(&path, 8, values), None);
+    }
+
+    #[test]
+    fn a_cache_cut_short_is_not_taken_for_the_whole_recording() {
+        let dir = scratch("short-cache");
+        let path = dir.join("x.emissions");
+        let values = 3 * SYMBOLS;
+        let e = Emissions::new(0.02, SYMBOLS, vec![-1.0; values]);
+        write_emissions(&path, 7, &e).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &bytes[..bytes.len() - 4 * SYMBOLS]).unwrap();
+        assert_eq!(read_emissions(&path, 7, values), None);
+        assert!(!path.with_extension("emissions.part").exists(), "the partial file was renamed into place");
     }
 
     #[test]
