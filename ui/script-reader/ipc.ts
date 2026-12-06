@@ -32,6 +32,29 @@ export interface Placed {
   start: number;
   end: number;
   at: number;
+  /**
+   * Room tone for a pause added at this moment of the recording; then
+   * `start..end` is where the tone comes from, not where it plays.
+   */
+  fill?: number | null;
+}
+
+export interface PauseView {
+  kind: "long" | "shortened" | "added";
+  /** How long it is in the edit now. */
+  seconds: number;
+  /** How long it was as recorded. */
+  was: number;
+  /** The silence, in seconds of the recording. */
+  start: number;
+  end: number;
+  edit: string | null;
+}
+
+export interface PauseSettings {
+  longerThan: number;
+  shortenTo: number;
+  add: number;
 }
 
 export interface MarkView {
@@ -56,6 +79,8 @@ export interface WordView {
   span: [number, number] | null;
   pickup: boolean;
   mark: MarkView | null;
+  /** The pauses just before this word. */
+  pauses: PauseView[];
   wildcard: boolean;
 }
 
@@ -130,7 +155,7 @@ export interface TakeFolder {
 
 export interface EditView {
   id: string;
-  kind: "cut" | "script" | "pickup" | "takes" | "retake";
+  kind: "cut" | "script" | "pickup" | "takes" | "retake" | "pause";
   label: string;
   /** In seconds of the recording. */
   at: number;
@@ -165,6 +190,9 @@ export interface EditorView {
   removedSec: number;
   unreadWords: number;
   clarity: number;
+  pauseSettings: PauseSettings;
+  /** Long pauses not yet tightened. */
+  longPauses: number;
 }
 
 export interface Chapter {
@@ -229,6 +257,10 @@ export type Input =
   | { kind: "cut"; from: number; to: number }
   | { kind: "restore"; from: number; to: number }
   | { kind: "pickup"; from: number; to: number }
+  | { kind: "shortenPause"; start: number; end: number }
+  | { kind: "shortenAllPauses" }
+  | { kind: "addPause"; at: number }
+  | { kind: "setPauseSettings"; settings: PauseSettings }
   | { kind: "removeEdit"; id: string }
   | { kind: "undo" }
   | { kind: "redo" }
@@ -255,7 +287,10 @@ export const shell = {
   reveal: (path: string): Promise<void> => invoke("reveal", { path }),
   onView: (callback: (view: View) => void): Promise<UnlistenFn> =>
     listen<View>("view", (event) => callback(event.payload)),
-  /** Where playback is, in seconds of the recording, or null when stopped. */
-  onPlayhead: (callback: (seconds: number | null) => void): Promise<UnlistenFn> =>
-    listen<number | null>("playhead", (event) => callback(event.payload)),
+  /**
+   * Where playback is: seconds of the recording, and seconds into a pause
+   * added there; null when stopped.
+   */
+  onPlayhead: (callback: (playhead: [number, number] | null) => void): Promise<UnlistenFn> =>
+    listen<[number, number] | null>("playhead", (event) => callback(event.payload)),
 };

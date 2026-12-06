@@ -16,7 +16,7 @@ import type { EditorView, TakeFolder, TakeLane } from "./ipc";
 import type { Send } from "./App";
 import { classColor, columnAt, formatTime, passHue } from "./format";
 import { type Axis, peakIn, peakOnAxis, tickStep } from "./geometry";
-import { currentPlayhead, onPlayhead, usePlayhead, useStable } from "./live";
+import { currentPlayhead, onPlayhead, playheadOn, usePlayhead, useStable } from "./live";
 
 /** The closest zoom, in pixels per second: a word is then a hand wide. */
 const MAX_ZOOM = 600;
@@ -118,17 +118,16 @@ export function Timeline(props: Props) {
   page.current = { l, span, axis };
   useEffect(
     () =>
-      onPlayhead((source) => {
+      onPlayhead((p) => {
         const { l, span, axis } = page.current;
-        const at = source === null ? null : axis.toAxis(source);
+        const at = playheadOn(axis, p);
         if (at !== null && (at < l || at > l + span * 0.95)) setLeft(at - span * 0.05);
       }),
     [],
   );
   // Where to zoom about: the playhead while playing, the cursor otherwise.
   const centre = () => {
-    const source = currentPlayhead();
-    return (source === null ? null : axis.toAxis(source)) ?? cursor;
+    return playheadOn(axis, currentPlayhead()) ?? cursor;
   };
   // Zoom so a stretch fills most of the width: what clicking a retake does,
   // so its takes open out.
@@ -323,8 +322,7 @@ const Overview = memo(function Overview(props: {
  * line with null.
  */
 function Playhead({ axis, at }: { axis: Axis; at: (t: number) => number | null }) {
-  const source = usePlayhead();
-  const t = source === null ? null : axis.toAxis(source);
+  const t = playheadOn(axis, usePlayhead());
   const px = t === null ? null : at(t);
   return px === null ? null : <div className="tl-playhead" style={{ left: px }} />;
 }
@@ -403,6 +401,11 @@ function Lane(props: {
           ctx.fillStyle = "rgba(220, 80, 70, 0.28)";
           ctx.fillRect(x(a), 0, Math.max(1, (b - a) * scale), h);
         }
+      }
+      // Added pauses, as the room tone they play.
+      for (const [a, b] of axis.fills) {
+        ctx.fillStyle = "rgba(90, 170, 200, 0.22)";
+        ctx.fillRect(x(a), 0, Math.max(1, (b - a) * scale), h);
       }
       ctx.strokeStyle = "rgba(255,255,255,0.07)";
       ctx.beginPath();

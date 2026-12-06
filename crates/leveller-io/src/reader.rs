@@ -197,6 +197,53 @@ fn save_recents(file: &Path, list: &[Recent]) -> Result<(), ReaderError> {
     std::fs::write(file, text).map_err(|source| ReaderError::Write { path: file.to_path_buf(), source })
 }
 
+/// The person's settings, the same for every chapter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Settings {
+    pub pauses: PauseSettings,
+}
+
+/// What a long pause is, what to shorten one to, and how long a pause to add.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct PauseSettings {
+    pub longer_than: f64,
+    pub shorten_to: f64,
+    pub add: f64,
+}
+
+impl Default for PauseSettings {
+    /// A second is longer than any pause inside a paragraph of a steady
+    /// read, and two thirds of one is about a paragraph's own; two seconds
+    /// is a section break.
+    fn default() -> Self {
+        Self { longer_than: 1.0, shorten_to: 0.7, add: 2.0 }
+    }
+}
+
+/// Where the settings live: beside the list of chapters.
+pub fn settings_file() -> PathBuf {
+    recents_file().with_file_name("script-reader-settings.json")
+}
+
+/// The settings, or the defaults where the file is missing or unreadable:
+/// a lost preference is not worth stopping the app over.
+pub fn load_settings(file: &Path) -> Settings {
+    std::fs::read_to_string(file)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_settings(file: &Path, settings: &Settings) -> Result<(), ReaderError> {
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).map_err(|source| ReaderError::Write { path: dir.to_path_buf(), source })?;
+    }
+    let text = serde_json::to_string_pretty(settings).map_err(|e| ReaderError::Project(e.to_string()))?;
+    std::fs::write(file, text).map_err(|source| ReaderError::Write { path: file.to_path_buf(), source })
+}
+
 /// The recording as the model wants it: mono, 16 kHz.
 pub fn model_input(audio: &Audio) -> Vec<f32> {
     let mono = audio.signal.to_mono();
@@ -404,6 +451,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn settings_round_trip_and_a_missing_one_takes_its_default() {
+        let dir = scratch("settings");
+        let file = dir.join("settings.json");
+        assert_eq!(load_settings(&file), Settings::default());
+        let settings = Settings { pauses: PauseSettings { longer_than: 1.5, ..PauseSettings::default() } };
+        save_settings(&file, &settings).unwrap();
+        assert_eq!(load_settings(&file), settings);
+        std::fs::write(&file, r#"{"pauses":{"shortenTo":0.4}}"#).unwrap();
+        let read = load_settings(&file);
+        assert_eq!((read.pauses.longer_than, read.pauses.shorten_to), (1.0, 0.4));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

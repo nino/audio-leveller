@@ -17,9 +17,9 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use leveller_io::reader::{Phase, Project, Recent};
+use leveller_io::reader::{PauseSettings, Phase, Project, Recent, Settings};
 use leveller_reader::analysis::{Class, Kind, Overrides};
-use leveller_reader::edit::{self, Decisions, EditMap, GroupStatus, Piece, Resolution};
+use leveller_reader::edit::{self, Decisions, EditMap, GroupStatus, Pause, Piece, Resolution};
 use leveller_reader::script::ScriptDoc;
 use serde::Serialize;
 
@@ -88,6 +88,8 @@ pub enum Effect {
     ListChapters,
     /// Take a chapter off the list (the files stay where they are).
     Forget(PathBuf),
+    /// Write the person's settings.
+    SaveSettings(Settings),
 }
 
 /// A chapter on the chapters screen, summarised from its project.
@@ -164,6 +166,8 @@ pub enum Msg {
     Playing(bool),
     WindowActive(bool),
     DragOver(bool),
+    /// The settings, as saved.
+    Settings(Settings),
 
     // From the person.
     ShowChapters,
@@ -196,6 +200,13 @@ pub enum Msg {
     Restore { from: f64, to: f64 },
     /// Script words `from..to` to record again.
     Pickup { from: usize, to: usize },
+    /// Tighten the silence `start..end` of the recording to the length set.
+    ShortenPause { start: f64, end: f64 },
+    /// Tighten every long pause the edit plays whole.
+    ShortenAllPauses,
+    /// Add a pause of the length set at `at` on the timeline shown.
+    AddPause { at: f64 },
+    SetPauseSettings(PauseSettings),
     /// Take back one of the edits the list shows, by its id.
     RemoveEdit(String),
     Undo,
@@ -236,7 +247,10 @@ pub struct Model {
     /// The edit as it stands, kept beside the decisions it comes from.
     pieces: Vec<Piece>,
     map: EditMap,
+    /// The pauses the text offers to tighten, and the ones tightened.
+    pauses: Vec<Pause>,
     envelope: Vec<f32>,
+    settings: Settings,
     hear: Hear,
     selected: Option<String>,
     /// Where a correction was made, to select what it became.
@@ -271,7 +285,9 @@ impl Model {
             doc: None,
             pieces: Vec::new(),
             map: EditMap::default(),
+            pauses: Vec::new(),
             envelope: Vec::new(),
+            settings: Settings::default(),
             hear: Hear::Edit,
             selected: None,
             focus_at: None,
@@ -369,6 +385,7 @@ impl Model {
             }
             Msg::Envelope(envelope) => {
                 self.envelope = envelope;
+                self.refresh_pauses();
                 None
             }
             Msg::Chapters(chapters) => {
@@ -442,6 +459,11 @@ impl Model {
             }
             Msg::DragOver(over) => {
                 self.drag_over = over;
+                None
+            }
+            Msg::Settings(settings) => {
+                self.settings = settings;
+                self.refresh_pauses();
                 None
             }
 
@@ -623,6 +645,56 @@ impl Model {
                 p.decisions.pickup(from, to);
                 to > from
             }),
+            Msg::ShortenPause { start, end } => {
+                let keep = self.settings.pauses.shorten_to;
+                self.change(|p, notice| {
+                    let done = p.decisions.shorten(start, end, keep);
+                    if !done {
+                        *notice = Some(format!("That pause is {:.1} s already.", end - start));
+                    }
+                    done
+                })
+            }
+            Msg::ShortenAllPauses => {
+                let keep = self.settings.pauses.shorten_to;
+                let long: Vec<(f64, f64)> =
+                    self.pauses.iter().filter(|p| p.shortened.is_none()).map(|p| (p.start, p.end)).collect();
+                self.change(|p, _| {
+                    let mut any = false;
+                    for &(a, b) in &long {
+                        any |= p.decisions.shorten(a, b, keep);
+                    }
+                    any
+                })
+            }
+            Msg::AddPause { at } => {
+                let source = match self.hear {
+                    Hear::Edit => self.map.to_source(at),
+                    Hear::Original => at,
+                };
+                let seconds = self.settings.pauses.add;
+                let project = self.project.as_ref()?;
+                let Some(tone) = edit::room_tone(&project.analysis, &self.envelope, ENVELOPE_SEC) else {
+                    self.notice = Some("The recording has no silence long enough to take room tone from.".into());
+                    return None;
+                };
+                let point = edit::pause_point(&project.analysis, source);
+                self.change(|p, _| p.decisions.add_pause(point, seconds, tone))
+            }
+            Msg::SetPauseSettings(pauses) => {
+                // Lengths a person can hear the point of, whatever is typed.
+                let pauses = PauseSettings {
+                    longer_than: pauses.longer_than.clamp(0.2, 30.0),
+                    shorten_to: pauses.shorten_to.clamp(0.1, 10.0),
+                    add: pauses.add.clamp(0.1, 30.0),
+                };
+                if pauses == self.settings.pauses {
+                    return None;
+                }
+                self.settings.pauses = pauses;
+                self.refresh_pauses();
+                Some(Effect::SaveSettings(self.settings))
+            }
             Msg::RemoveEdit(id) => self.remove_edit(&id),
             Msg::Undo => self.step_history(true),
             Msg::Redo => self.step_history(false),
@@ -662,6 +734,23 @@ impl Model {
     fn refresh_edit(&mut self) {
         self.pieces = self.project.as_ref().map(|p| p.decisions.pieces(&p.analysis)).unwrap_or_default();
         self.map = EditMap::new(&self.pieces);
+        self.refresh_pauses();
+    }
+
+    /// Find the long pauses again. A pause must be longer than the length
+    /// it would be shortened to, whatever the threshold says, or shortening
+    /// it would do nothing.
+    fn refresh_pauses(&mut self) {
+        let Some(p) = self.project.as_ref() else {
+            self.pauses.clear();
+            return;
+        };
+        let rule = self.settings.pauses;
+        let longer_than = rule.longer_than.max(rule.shorten_to + 0.1);
+        let mut pauses = p.decisions.pauses(&p.analysis, longer_than);
+        let loud = speech_level(&p.analysis, &self.envelope) * LOUD_IN_PAUSE;
+        pauses.retain(|x| x.shortened.is_some() || sounds_silent(&self.envelope, loud, x.start, x.end));
+        self.pauses = pauses;
     }
 
     /// Change the decisions, keeping what they were for undo, and save if
@@ -735,6 +824,16 @@ impl Model {
             "pickup" => self.change(|p, _| {
                 let Some(i) = index.filter(|&i| i < p.decisions.pickups.len()) else { return false };
                 p.decisions.pickups.remove(i);
+                true
+            }),
+            "pause" => self.change(|p, _| {
+                let Some(i) = index.filter(|&i| i < p.decisions.shortened.len()) else { return false };
+                p.decisions.shortened.remove(i);
+                true
+            }),
+            "added" => self.change(|p, _| {
+                let Some(i) = index.filter(|&i| i < p.decisions.added.len()) else { return false };
+                p.decisions.added.remove(i);
                 true
             }),
             "res" => self.change(|p, _| p.decisions.resolutions.remove(rest).is_some()),
@@ -890,6 +989,47 @@ impl Model {
     pub fn view(&self) -> View {
         view::build(self)
     }
+}
+
+/// A peak this far below the reader's typical one, in a silence, is a breath
+/// or the room. Speech the model did not follow is as loud as the rest.
+const LOUD_IN_PAUSE: f32 = 0.3;
+/// The share of a silence that may be that loud and still be a pause: a
+/// breath, a page turn, a click.
+const LOUD_SHARE: f64 = 0.2;
+
+/// The reader's typical peak: the median of the envelope over every word
+/// heard. Zero without an envelope, which lets every silence through.
+fn speech_level(analysis: &leveller_reader::analysis::Analysis, envelope: &[f32]) -> f32 {
+    if envelope.is_empty() {
+        return 0.0;
+    }
+    let mut peaks: Vec<f32> = analysis
+        .passes
+        .iter()
+        .flat_map(|p| &p.words)
+        .flat_map(|r| {
+            let (a, b) = ((r.start / ENVELOPE_SEC) as usize, ((r.end / ENVELOPE_SEC) as usize).min(envelope.len()));
+            envelope.get(a..b).unwrap_or_default().iter().copied()
+        })
+        .collect();
+    if peaks.is_empty() {
+        return 0.0;
+    }
+    let middle = peaks.len() / 2;
+    *peaks.select_nth_unstable_by(middle, f32::total_cmp).1
+}
+
+/// Whether `start..end` of the recording is quiet enough to be a pause and
+/// not speech the analysis missed, so tightening it cannot cut a word.
+fn sounds_silent(envelope: &[f32], loud: f32, start: f64, end: f64) -> bool {
+    if loud <= 0.0 {
+        return true;
+    }
+    let (a, b) = ((start / ENVELOPE_SEC) as usize, ((end / ENVELOPE_SEC) as usize).min(envelope.len()));
+    let Some(peaks) = envelope.get(a..b).filter(|p| !p.is_empty()) else { return true };
+    let over = peaks.iter().filter(|&&x| x > loud).count();
+    (over as f64) < LOUD_SHARE * peaks.len() as f64
 }
 
 /// Where a moment of the recording is in the edit, or where the edit

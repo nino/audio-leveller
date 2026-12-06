@@ -384,6 +384,79 @@ kbd {
   vertical-align: 0;
 }
 
+/* A pause in the text, to tighten with a press or put back. */
+.pause {
+  display: inline-block;
+  font: 10px/1 "Lucida Grande", sans-serif;
+  vertical-align: 0.35em;
+  margin: 0 3px 0 1px;
+  padding: 2px 5px;
+  border-radius: 7px;
+  cursor: pointer;
+  white-space: nowrap;
+  color: #6b4f12;
+  background: #efe2c4;
+}
+
+.pause .to {
+  display: none;
+}
+
+.pause.p-long:hover {
+  color: #fff;
+  background: #2f74e6;
+}
+
+.pause.p-long:hover .to {
+  display: inline;
+}
+
+.pause.p-shortened {
+  color: #2f6b35;
+  background: #dcebdc;
+}
+
+.pause.p-shortened:hover {
+  text-decoration: line-through;
+}
+
+.pause.p-added {
+  color: #1f5f78;
+  background: #d5e7ee;
+}
+
+.pausebar {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+}
+
+.pause-gap {
+  width: 10px;
+}
+
+.seconds {
+  white-space: nowrap;
+  color: #555;
+}
+
+.seconds input {
+  width: 42px;
+  font: 11px "Lucida Grande", sans-serif;
+  padding: 1px 3px;
+  margin-right: 2px;
+  border: 1px solid #9a9a9a;
+  border-radius: 3px;
+  background: #fff;
+  box-shadow: inset 0 1px 1px rgba(0, 0, 0, 0.15);
+  text-align: right;
+}
+
+.seconds input::-webkit-inner-spin-button {
+  opacity: 1;
+}
+
 .filters {
   display: flex;
   gap: 5px;

@@ -346,3 +346,95 @@ fn another_recording_does_not_inherit_the_last_chapters_script() {
     m.update(Msg::Opened { recording: PathBuf::from("/tmp/next.wav"), project: None });
     assert_eq!(m.view().script, SCRIPT);
 }
+
+fn long_pauses(m: &Model) -> Vec<(usize, view::PauseView)> {
+    let editor = m.view().editor.expect("an editor");
+    editor.words.into_iter().enumerate().flat_map(|(i, w)| w.pauses.into_iter().map(move |p| (i, p))).collect()
+}
+
+fn loosely(m: &mut Model) {
+    let settings = PauseSettings { longer_than: 0.8, ..PauseSettings::default() };
+    assert_eq!(m.update(Msg::SetPauseSettings(settings)), Some(Effect::SaveSettings(Settings { pauses: settings })));
+}
+
+#[test]
+fn a_long_pause_is_tightened_with_one_press_and_can_be_put_back() {
+    let mut m = opened();
+    loosely(&mut m);
+    let pauses = long_pauses(&m);
+    let (word, pause) = pauses.iter().find(|(_, p)| p.kind == "long").cloned().expect("the pause before “The cat”");
+    assert_eq!(m.view().editor.unwrap().words[word].raw, "The");
+    let before = m.view().editor.unwrap().edit_duration;
+
+    assert!(matches!(m.update(Msg::ShortenPause { start: pause.start, end: pause.end }), Some(Effect::Save(_))));
+    let editor = m.view().editor.unwrap();
+    let now = &editor.words[word].pauses[0];
+    assert_eq!((now.kind, now.seconds), ("shortened", 0.7));
+    assert!(editor.words[word].mark.is_none(), "a tightened pause is not also a cut");
+    let gone = before - editor.edit_duration;
+    assert!((gone - (pause.seconds - 0.7)).abs() < 0.06, "{gone}");
+    let listed = editor.edits.iter().find(|e| e.kind == "pause").expect("in the list");
+    assert!(listed.label.starts_with("Pause "), "{}", listed.label);
+
+    m.update(Msg::RemoveEdit(listed.id.clone()));
+    assert_eq!(m.view().editor.unwrap().edit_duration, before);
+    m.update(Msg::Undo);
+    assert_eq!(long_pauses(&m).iter().find(|(w, _)| *w == word).unwrap().1.kind, "shortened");
+}
+
+#[test]
+fn shorten_all_tightens_every_long_pause_in_one_step() {
+    let mut m = opened();
+    loosely(&mut m);
+    let long = m.view().editor.unwrap().long_pauses;
+    assert!(long >= 1);
+    assert!(matches!(m.update(Msg::ShortenAllPauses), Some(Effect::Save(_))));
+    let editor = m.view().editor.unwrap();
+    assert_eq!(editor.long_pauses, 0);
+    assert_eq!(editor.edits.iter().filter(|e| e.kind == "pause").count(), long);
+    m.update(Msg::Undo);
+    assert_eq!(m.view().editor.unwrap().long_pauses, long, "one undo takes them all back");
+}
+
+#[test]
+fn speech_the_analysis_missed_is_not_offered_as_a_pause() {
+    let mut m = opened();
+    loosely(&mut m);
+    let (_, pause) = long_pauses(&m).into_iter().find(|(_, p)| p.kind == "long").unwrap();
+    let a = &m.project().unwrap().analysis;
+    let mut envelope = vec![0.01f32; (a.duration / ENVELOPE_SEC) as usize + 1];
+    for r in a.passes.iter().flat_map(|p| &p.words) {
+        for e in &mut envelope[(r.start / ENVELOPE_SEC) as usize..(r.end / ENVELOPE_SEC) as usize] {
+            *e = 0.8;
+        }
+    }
+    m.update(Msg::Envelope(envelope.clone()));
+    assert!(long_pauses(&m).iter().any(|(_, p)| p.start == pause.start), "quiet, so still a pause");
+    let middle = ((pause.start + pause.end) / 2.0 / ENVELOPE_SEC) as usize;
+    for e in &mut envelope[middle - 20..middle + 20] {
+        *e = 0.7;
+    }
+    m.update(Msg::Envelope(envelope));
+    assert!(long_pauses(&m).iter().all(|(_, p)| p.start != pause.start), "something was said in it");
+}
+
+#[test]
+fn an_added_pause_lengthens_the_edit_and_is_listed() {
+    let mut m = opened();
+    let editor = m.view().editor.unwrap();
+    let before = editor.edit_duration;
+    let the = editor.words.iter().position(|w| w.raw == "The").unwrap();
+    let span = editor.words[the].span.unwrap();
+    let at = m.map.to_edit(span.0).unwrap();
+
+    assert!(matches!(m.update(Msg::AddPause { at }), Some(Effect::Save(_))));
+    let editor = m.view().editor.unwrap();
+    assert!((editor.edit_duration - before - 2.0).abs() < 1e-6, "{}", editor.edit_duration - before);
+    let added = editor.words[the].pauses.iter().find(|p| p.kind == "added").expect("shown before “The”");
+    assert_eq!(added.seconds, 2.0);
+    assert!(added.start < span.0, "in the silence before the word");
+    assert!(editor.map.iter().any(|p| p.fill.is_some()));
+
+    m.update(Msg::RemoveEdit(added.edit.clone().unwrap()));
+    assert_eq!(m.view().editor.unwrap().edit_duration, before);
+}

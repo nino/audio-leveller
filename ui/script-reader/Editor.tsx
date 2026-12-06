@@ -15,18 +15,20 @@
  * and on a suggestion a, s, i, x, k, r, n as its buttons say.
  */
 
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   shell,
   type EditorView,
   type EditView,
   type IssueView,
+  type PauseSettings,
+  type PauseView,
   type Resolution,
   type View,
   type WordView,
 } from "./ipc";
 import { typingIn, type Send } from "./App";
-import { currentPlayhead, onPlayhead, usePlayhead, useStable } from "./live";
+import { currentPlayhead, onPlayhead, playheadOn, usePlayhead, useStable, type Playhead } from "./live";
 import { classColor, formatDuration, formatTime, pluralize } from "./format";
 import { axisOf, nearestOnAxis, wordAt, wordPositions, wordsRange, type Axis } from "./geometry";
 import { folderSpan, Timeline, type Reveal, type Selection } from "./Timeline";
@@ -297,7 +299,15 @@ export function Editor({ view, editor, send }: Props) {
               if (selection) send({ kind: "restore", from: selection.from, to: selection.to });
             }}
             onClear={() => setSelection(null)}
-          />
+          >
+            <PauseBar
+              settings={editor.pauseSettings}
+              long={editor.longPauses}
+              onShortenAll={() => send({ kind: "shortenAllPauses" })}
+              onAdd={() => send({ kind: "addPause", at: cursor })}
+              onSettings={(settings) => send({ kind: "setPauseSettings", settings })}
+            />
+          </SelectionBar>
           <Script
             editor={editor}
             axis={axis}
@@ -341,6 +351,8 @@ function SelectionBar(props: {
   onPickup: () => void;
   onRestore: () => void;
   onClear: () => void;
+  /** What the bar holds when nothing is selected. */
+  children: ReactNode;
 }) {
   const s = props.selection;
   return (
@@ -371,8 +383,71 @@ function SelectionBar(props: {
             ✕
           </button>
         </>
-      ) : null}
+      ) : (
+        props.children
+      )}
     </div>
+  );
+}
+
+/** Tightening the long pauses, and adding one at the cursor. */
+function PauseBar(props: {
+  settings: PauseSettings;
+  long: number;
+  onShortenAll: () => void;
+  onAdd: () => void;
+  onSettings: (settings: PauseSettings) => void;
+}) {
+  const { settings } = props;
+  const set = (change: Partial<PauseSettings>) => props.onSettings({ ...settings, ...change });
+  return (
+    <div className="pausebar">
+      <span className="dim">Pauses over</span>
+      <Seconds value={settings.longerThan} onCommit={(longerThan) => set({ longerThan })} label="Long pauses are longer than" />
+      <span className="dim">→</span>
+      <Seconds value={settings.shortenTo} onCommit={(shortenTo) => set({ shortenTo })} label="Shorten them to" />
+      <button className="aqua-button small" disabled={props.long === 0} onClick={props.onShortenAll}>
+        Shorten all {props.long}
+      </button>
+      <span className="pause-gap" />
+      <button className="aqua-button small" onClick={props.onAdd} title="Add room tone at the cursor">
+        + Pause
+      </button>
+      <Seconds value={settings.add} onCommit={(add) => set({ add })} label="Length of a pause to add" />
+    </div>
+  );
+}
+
+/** A length in seconds, sent when the field is left or Return is pressed. */
+function Seconds({ value, onCommit, label }: { value: number; onCommit: (seconds: number) => void; label: string }) {
+  const [text, setText] = useState(value.toFixed(1));
+  useEffect(() => setText(value.toFixed(1)), [value]);
+  const commit = () => {
+    const seconds = Number.parseFloat(text);
+    if (Number.isFinite(seconds) && seconds !== value) onCommit(seconds);
+    else setText(value.toFixed(1));
+  };
+  return (
+    <span className="seconds">
+      <input
+        type="number"
+        step="0.1"
+        min="0.1"
+        aria-label={label}
+        title={label}
+        value={text}
+        onChange={(e) => setText(e.target.value)}
+        onBlur={commit}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") e.currentTarget.blur();
+          if (e.key === "Escape") {
+            setText(value.toFixed(1));
+            e.currentTarget.blur();
+          }
+        }}
+      />
+      s
+    </span>
   );
 }
 
@@ -383,6 +458,7 @@ interface ScriptHandlers {
   play: (i: number) => void;
   issue: (id: string) => void;
   mark: (edit: string | null) => void;
+  pause: (pause: PauseView) => void;
 }
 
 /**
@@ -477,6 +553,13 @@ function Script(props: {
     }),
     issue: useStable((id: string) => send({ kind: "selectIssue", id })),
     mark: useStable((edit: string | null) => props.onMark(edit)),
+    // A long pause tightens with one press, and a tightened one goes back
+    // the same way; an added one is found in the list, where it can go.
+    pause: useStable((p: PauseView) => {
+      if (p.kind === "long") send({ kind: "shortenPause", start: p.start, end: p.end });
+      else if (p.kind === "shortened" && p.edit) send({ kind: "removeEdit", id: p.edit });
+      else props.onMark(p.edit);
+    }),
   };
   const stable = useRef(handlers).current;
 
@@ -502,8 +585,9 @@ function Script(props: {
   // The word being heard, followed on the spans as the playhead moves.
   useEffect(() => {
     let heard: number | null = null;
-    const follow = (source: number | null) => {
-      const at = source === null ? null : axis.toAxis(source);
+    const follow = (p: Playhead | null) => {
+      // In an added pause, no word is being heard.
+      const at = p && p.into === 0 ? axis.toAxis(p.source) : null;
       const i = at === null ? null : wordAt(positions, at);
       if (i === heard) return;
       if (heard !== null) spans.current[heard]?.classList.remove("play");
@@ -525,12 +609,22 @@ function Script(props: {
 
   return (
     <div className="script" ref={box}>
-      <Words words={editor.words} after={editor.after} on={stable} />
+      <Words words={editor.words} after={editor.after} shortenTo={editor.pauseSettings.shortenTo} on={stable} />
     </div>
   );
 }
 
-const Words = memo(function Words({ words, after, on }: { words: WordView[]; after: string; on: ScriptHandlers }) {
+const Words = memo(function Words({
+  words,
+  after,
+  shortenTo,
+  on,
+}: {
+  words: WordView[];
+  after: string;
+  shortenTo: number;
+  on: ScriptHandlers;
+}) {
   return (
     <>
       {words.map((word, i) => {
@@ -541,6 +635,9 @@ const Words = memo(function Words({ words, after, on }: { words: WordView[]; aft
         return (
           <span key={i}>
             {word.before}
+            {word.pauses.map((p) => (
+              <PauseChip key={`${p.kind}${p.start}`} pause={p} shortenTo={shortenTo} onPause={on.pause} />
+            ))}
             {word.mark && <Mark mark={word.mark} onMark={on.mark} />}
             {word.inserted && (
               <span
@@ -577,12 +674,45 @@ const Words = memo(function Words({ words, after, on }: { words: WordView[]; aft
 
 /** The time shown in the toolbar: the playhead while playing, the cursor otherwise. */
 function Timecode({ axis, cursor }: { axis: Axis; cursor: number }) {
-  const source = usePlayhead();
-  const playhead = source === null ? null : axis.toAxis(source);
+  const playhead = playheadOn(axis, usePlayhead());
   return (
     <span className="timecode">
       {formatTime(playhead ?? cursor)}
       <span className="dim"> / {formatTime(axis.duration)}</span>
+    </span>
+  );
+}
+
+function seconds(s: number): string {
+  return `${s < 10 ? s.toFixed(1) : Math.round(s)}s`;
+}
+
+/** A pause in the text: one to tighten, one tightened, or one added. */
+function PauseChip({ pause, shortenTo, onPause }: { pause: PauseView; shortenTo: number; onPause: (pause: PauseView) => void }) {
+  const title =
+    pause.kind === "long"
+      ? `Pause of ${formatDuration(pause.seconds)}: shorten to ${formatDuration(shortenTo)}`
+      : pause.kind === "shortened"
+        ? `Shortened from ${formatDuration(pause.was)}: put it back`
+        : `${formatDuration(pause.seconds)} of room tone added`;
+  return (
+    <span
+      className={`pause p-${pause.kind}`}
+      title={title}
+      onMouseDown={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        onPause(pause);
+      }}
+    >
+      {pause.kind === "added" ? (
+        `+${seconds(pause.seconds)}`
+      ) : (
+        <>
+          ‖ {seconds(pause.seconds)}
+          {pause.kind === "long" && <span className="to"> → {seconds(shortenTo)}</span>}
+        </>
+      )}
     </span>
   );
 }

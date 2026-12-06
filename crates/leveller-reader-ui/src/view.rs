@@ -11,7 +11,7 @@
 //! on whichever timeline is shown with it; a time the frontend sends back is
 //! on that timeline, and the model maps it to the recording.
 
-use leveller_io::reader::Project;
+use leveller_io::reader::{PauseSettings, Project};
 use leveller_reader::analysis::{Class, Divergence, Kind};
 use leveller_reader::edit::{self, EditMap, GroupStatus, Placed, PunchItem, Resolution};
 use leveller_reader::script::ScriptDoc;
@@ -100,6 +100,9 @@ pub struct EditorView {
     pub unread_words: usize,
     /// How well the model could hear the recording at all, 0 to 1.
     pub clarity: f32,
+    pub pause_settings: PauseSettings,
+    /// Long pauses not yet tightened.
+    pub long_pauses: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -127,7 +130,26 @@ pub struct WordView {
     /// What the edit takes out between the kept word before this one and
     /// this one.
     pub mark: Option<MarkView>,
+    /// The pauses just before this word: a long one, a tightened one, or one
+    /// the person added.
+    pub pauses: Vec<PauseView>,
     pub wildcard: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PauseView {
+    /// "long" (can be tightened), "shortened", "added".
+    pub kind: &'static str,
+    /// How long it is in the edit now.
+    pub seconds: f64,
+    /// How long it was as recorded; for an added pause, nothing.
+    pub was: f64,
+    /// The silence, in the recording.
+    pub start: f64,
+    pub end: f64,
+    /// The edit in the list that made it, when one did.
+    pub edit: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -220,7 +242,7 @@ pub struct TakeLane {
 #[serde(rename_all = "camelCase")]
 pub struct EditView {
     pub id: String,
-    /// "cut", "script", "pickup", "takes", "retake".
+    /// "cut", "script", "pickup", "takes", "retake", "pause".
     pub kind: &'static str,
     pub label: String,
     /// In the recording.
@@ -257,6 +279,10 @@ pub enum Input {
     Cut { from: f64, to: f64 },
     Restore { from: f64, to: f64 },
     Pickup { from: usize, to: usize },
+    ShortenPause { start: f64, end: f64 },
+    ShortenAllPauses,
+    AddPause { at: f64 },
+    SetPauseSettings { settings: PauseSettings },
     RemoveEdit { id: String },
     Undo,
     Redo,
@@ -294,6 +320,10 @@ impl From<Input> for Msg {
             Input::Cut { from, to } => Msg::Cut { from, to },
             Input::Restore { from, to } => Msg::Restore { from, to },
             Input::Pickup { from, to } => Msg::Pickup { from, to },
+            Input::ShortenPause { start, end } => Msg::ShortenPause { start, end },
+            Input::ShortenAllPauses => Msg::ShortenAllPauses,
+            Input::AddPause { at } => Msg::AddPause { at },
+            Input::SetPauseSettings { settings } => Msg::SetPauseSettings(settings),
             Input::RemoveEdit { id } => Msg::RemoveEdit(id),
             Input::Undo => Msg::Undo,
             Input::Redo => Msg::Redo,
@@ -378,6 +408,7 @@ fn editor(model: &Model, p: &Project, doc: &ScriptDoc) -> EditorView {
                 span,
                 pickup: d.pickups.iter().any(|&(f, t)| (f..t).contains(&w)),
                 mark: None,
+                pauses: Vec::new(),
                 wildcard: sw.wildcard,
             }
         })
@@ -417,6 +448,7 @@ fn editor(model: &Model, p: &Project, doc: &ScriptDoc) -> EditorView {
         }
     }
     marks(&mut words, p, map, &owners);
+    pauses(&mut words, p, &model.pauses);
 
     let mut issues: Vec<IssueView> = live
         .iter()
@@ -513,12 +545,15 @@ fn editor(model: &Model, p: &Project, doc: &ScriptDoc) -> EditorView {
         removed_sec: (a.duration - map.duration()).max(0.0),
         unread_words: a.unread.iter().map(|(x, y)| y - x).sum(),
         clarity: a.clarity.exp().clamp(0.0, 1.0),
+        pause_settings: model.settings.pauses,
+        long_pauses: model.pauses.iter().filter(|x| x.shortened.is_none()).count(),
     }
 }
 
-/// The stretches of `0..duration` no piece of the edit plays.
+/// The stretches of `0..duration` no piece of the edit plays. Room tone in
+/// an added pause does not count as playing the stretch it came from.
 fn removed(map: &EditMap, duration: f64) -> Vec<(f64, f64)> {
-    let mut kept: Vec<(f64, f64)> = map.placed.iter().map(|p| (p.start, p.end)).collect();
+    let mut kept: Vec<(f64, f64)> = map.placed.iter().filter(|p| p.fill.is_none()).map(|p| (p.start, p.end)).collect();
     kept.sort_by(|x, y| x.0.total_cmp(&y.0));
     let mut out = Vec::new();
     let mut cursor = 0.0;
@@ -550,7 +585,14 @@ fn marks(words: &mut [WordView], p: &Project, map: &EditMap, owners: &[Option<us
             let same_pass = owners[pw] == owners[w];
             let mark = if same_pass && start >= prev_end {
                 let in_edit = map.to_edit(start).zip(map.to_edit(prev_end)).map_or(0.0, |(b, a)| b - a);
-                let taken = (start - prev_end) - in_edit;
+                // A tightened pause shows as a pause, not as a cut.
+                let tightened: f64 = d
+                    .shortened
+                    .iter()
+                    .filter(|s| s.start >= prev_end - 0.05 && s.end <= start + 0.05)
+                    .map(|s| (s.end - s.start - s.keep).max(0.0))
+                    .sum();
+                let taken = (start - prev_end) - in_edit - tightened;
                 (taken > MARK_MIN_SEC).then(|| {
                     let between = |x: f64, y: f64| x < start && y > prev_end;
                     let (kind, edit) = if let Some(i) = d.cuts.iter().position(|&(x, y)| between(x, y)) {
@@ -573,6 +615,46 @@ fn marks(words: &mut [WordView], p: &Project, map: &EditMap, owners: &[Option<us
             words[w].mark = mark;
         }
         previous = Some((w, end));
+    }
+}
+
+/// Put each pause on the word it comes before: the kept word that starts
+/// first once the silence is over.
+fn pauses(words: &mut [WordView], p: &Project, pauses: &[edit::Pause]) {
+    let mut starts: Vec<(f64, usize)> = words
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| w.state != "cut")
+        .filter_map(|(i, w)| w.span.map(|s| (s.0, i)))
+        .collect();
+    starts.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let word_after = |t: f64| starts.get(starts.partition_point(|s| s.0 < t)).map(|s| s.1);
+    let d = &p.decisions;
+    for x in pauses {
+        let Some(w) = word_after(x.end - 0.05) else { continue };
+        let view = match x.shortened.and_then(|i| d.shortened.get(i).map(|s| (i, s))) {
+            Some((i, s)) => PauseView {
+                kind: "shortened",
+                seconds: s.keep,
+                was: s.end - s.start,
+                start: s.start,
+                end: s.end,
+                edit: Some(format!("pause:{i}")),
+            },
+            None => PauseView { kind: "long", seconds: x.end - x.start, was: x.end - x.start, start: x.start, end: x.end, edit: None },
+        };
+        words[w].pauses.push(view);
+    }
+    for (i, x) in d.added.iter().enumerate() {
+        let Some(w) = word_after(x.at - 1e-3) else { continue };
+        words[w].pauses.push(PauseView {
+            kind: "added",
+            seconds: x.seconds,
+            was: 0.0,
+            start: x.at,
+            end: x.at,
+            edit: Some(format!("added:{i}")),
+        });
     }
 }
 
@@ -728,6 +810,14 @@ pub(crate) fn edits(p: &Project, doc: &ScriptDoc) -> Vec<EditView> {
     }
     for (i, &t) in d.overrides.retakes.iter().enumerate() {
         out.push(EditView { id: format!("retake:{i}"), kind: "retake", label: "Marked as a retake".into(), at: t });
+    }
+    for (i, x) in d.shortened.iter().enumerate() {
+        let label = format!("Pause {:.1} s → {:.1} s", x.end - x.start, x.keep);
+        out.push(EditView { id: format!("pause:{i}"), kind: "pause", label, at: x.start });
+    }
+    for (i, x) in d.added.iter().enumerate() {
+        let label = format!("Added a {:.1} s pause", x.seconds);
+        out.push(EditView { id: format!("added:{i}"), kind: "pause", label, at: x.at });
     }
     for (i, &(t, _)) in d.overrides.not_retakes.iter().enumerate() {
         out.push(EditView { id: format!("notRetake:{i}"), kind: "retake", label: "Marked as read once".into(), at: t });

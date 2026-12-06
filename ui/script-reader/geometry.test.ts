@@ -27,6 +27,26 @@ describe("the edit map", () => {
   });
 });
 
+describe("an added pause", () => {
+  // 0..3, then two seconds of tone from 8..9 looped, added at 3, then 3..10.
+  const paused: Placed[] = [
+    { start: 0, end: 3, at: 0 },
+    { start: 8, end: 9, at: 3, fill: 3 },
+    { start: 8, end: 9, at: 4, fill: 3 },
+    { start: 3, end: 10, at: 5 },
+  ];
+  const axis = axisOf({ hear: "edit", map: paused, duration: 10, editDuration: 12 });
+  test("maps back to where it was added, and its tone's own place stays put", () => {
+    expect(toSource(paused, 4.5)).toBe(3);
+    expect(toEdit(paused, 8.5)).toBe(10.5);
+    expect(axis.audioAt(4.5)).toBe(8.5);
+  });
+  test("is one stretch, with joins only at its edges", () => {
+    expect(axis.fills).toEqual([[3, 5]]);
+    expect(axis.joins).toEqual([3, 5]);
+  });
+});
+
 test("peaks are read through the map", () => {
   const envelope = new Uint8Array(1000);
   envelope[550] = 200; // 5.5 s of the recording, 3.5 s of the edit

@@ -78,6 +78,9 @@ struct Span {
     at: f64,
     source: f64,
     length: f64,
+    /// Room tone for a pause added at `source`: it has no time of its own
+    /// in the recording, so the playhead counts the seconds into it instead.
+    fill: bool,
 }
 
 /// Apply a message, start whatever it asks for, and return what to draw.
@@ -135,6 +138,12 @@ fn run(app: &AppHandle, effect: Effect) {
         Effect::Forget(path) => {
             if let Err(e) = reader::forget(&reader::recents_file(), &path) {
                 eprintln!("reader: {e}");
+            }
+        }
+        Effect::SaveSettings(settings) => {
+            if let Err(e) = reader::save_settings(&reader::settings_file(), &settings) {
+                let app = app.clone();
+                std::thread::spawn(move || publish(&app, Msg::Notice(format!("Could not save the settings: {e}"))));
             }
         }
     }
@@ -331,11 +340,16 @@ fn play(app: &AppHandle, playback: Playback) {
                 render::excerpt(channels, rate, start, end),
                 // A range that starts at or past the end of the recording is
                 // empty, never negative: the playhead clamps to its length.
-                vec![Span { at: 0.0, source: start, length: (end - start).max(0.0) }],
+                vec![Span { at: 0.0, source: start, length: (end - start).max(0.0), fill: false }],
             ),
             Playback::Pieces(pieces) => {
                 let (samples, placed) = render::render_placed(channels, rate, &pieces);
-                let spans = placed.iter().map(|p| Span { at: p.at, source: p.start, length: p.length }).collect();
+                // Room tone plays where its pause was added, not where the
+                // tone came from.
+                let spans = placed
+                    .iter()
+                    .map(|p| Span { at: p.at, source: p.fill.unwrap_or(p.start), length: p.length, fill: p.fill.is_some() })
+                    .collect();
                 (samples, spans)
             }
         };
@@ -348,10 +362,14 @@ fn play(app: &AppHandle, playback: Playback) {
     });
 }
 
-/// A position in what is playing, as a time in the recording.
-fn source_time(spans: &[Span], position: f64) -> Option<f64> {
+/// A position in what is playing, as a time in the recording and the
+/// seconds into an added pause there (zero outside one). The webview draws
+/// the pair on whichever timeline it shows: the edit has room for the pause,
+/// the recording does not.
+fn source_time(spans: &[Span], position: f64) -> Option<(f64, f64)> {
     let span = spans.iter().rev().find(|s| s.at <= position).or(spans.first())?;
-    Some(span.source + (position - span.at).clamp(0.0, span.length))
+    let into = (position - span.at).clamp(0.0, span.length);
+    Some(if span.fill { (span.source, into) } else { (span.source + into, 0.0) })
 }
 
 /// The audio thread. It owns the player because the device stream is not
@@ -361,7 +379,7 @@ fn audio_thread(app: AppHandle, commands: mpsc::Receiver<Sound>) {
     let mut playing: Option<(Player, Vec<Span>)> = None;
     let stop = |app: &AppHandle, playing: &mut Option<(Player, Vec<Span>)>| {
         if playing.take().is_some() {
-            let _ = app.emit("playhead", None::<f64>);
+            let _ = app.emit("playhead", None::<(f64, f64)>);
             publish(app, Msg::Playing(false));
         }
     };
@@ -538,6 +556,7 @@ fn main() {
             }
             let handle = app.handle().clone();
             std::thread::spawn(move || audio_thread(handle, commands));
+            publish(app.handle(), Msg::Settings(reader::load_settings(&reader::settings_file())));
             publish(app.handle(), Msg::ModelInstalled(wav2vec2::installed(&WAV2VEC2)));
             publish(app.handle(), Msg::ShowChapters);
             // A file named on the command line, which is also how Windows and
@@ -612,12 +631,16 @@ mod tests {
 
     #[test]
     fn the_playhead_follows_an_edit_back_to_the_recording() {
-        let spans = [Span { at: 0.0, source: 10.0, length: 2.0 }, Span { at: 1.75, source: 30.0, length: 1.0 }];
-        assert_eq!(source_time(&spans, 0.5), Some(10.5));
-        assert_eq!(source_time(&spans, 2.0), Some(30.25));
-        assert_eq!(source_time(&spans, 99.0), Some(31.0), "held at the end");
+        let span = |at, source, length, fill| Span { at, source, length, fill };
+        let spans = [span(0.0, 10.0, 2.0, false), span(1.75, 30.0, 1.0, false)];
+        assert_eq!(source_time(&spans, 0.5), Some((10.5, 0.0)));
+        assert_eq!(source_time(&spans, 2.0), Some((30.25, 0.0)));
+        assert_eq!(source_time(&spans, 99.0), Some((31.0, 0.0)), "held at the end");
         assert_eq!(source_time(&[], 1.0), None);
-        let empty = [Span { at: 0.0, source: 40.0, length: 0.0 }];
-        assert_eq!(source_time(&empty, 0.1), Some(40.0), "a range past the end is empty, not a panic");
+        let empty = [span(0.0, 40.0, 0.0, false)];
+        assert_eq!(source_time(&empty, 0.1), Some((40.0, 0.0)), "a range past the end is empty, not a panic");
+        let paused = [span(0.0, 10.0, 1.0, false), span(1.0, 11.0, 2.0, true), span(3.0, 11.0, 1.0, false)];
+        assert_eq!(source_time(&paused, 2.5), Some((11.0, 1.5)), "counted into the added pause");
+        assert_eq!(source_time(&paused, 3.5), Some((11.5, 0.0)));
     }
 }

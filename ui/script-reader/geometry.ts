@@ -13,19 +13,35 @@ import type { EditorView, Placed, WordView } from "./ipc";
 /** Seconds of audio per peak in the envelope; `ENVELOPE_SEC` in the model. */
 export const ENVELOPE_SEC = 0.01;
 
-/** Where a moment of the recording is in the edit, or null if the edit leaves it out. */
+/**
+ * Where a moment of the recording is in the edit, or null if the edit leaves
+ * it out. Room tone in an added pause is not where its stretch of the
+ * recording is.
+ */
 export function toEdit(map: Placed[], source: number): number | null {
   for (const p of map) {
-    if (source >= p.start - 1e-6 && source <= p.end + 1e-6) {
+    if (p.fill == null && source >= p.start - 1e-6 && source <= p.end + 1e-6) {
       return p.at + Math.min(Math.max(source - p.start, 0), p.end - p.start);
     }
   }
   return null;
 }
 
-/** Where a moment of the edit comes from in the recording. */
+/** Where a moment of the edit comes from in the recording: in an added pause, where it was added. */
 export function toSource(map: Placed[], edit: number): number {
-  if (map.length === 0) return edit;
+  const p = pieceAt(map, edit);
+  if (!p) return edit;
+  return p.fill ?? p.start + Math.min(Math.max(edit - p.at, 0), p.end - p.start);
+}
+
+/** Where the sound at a moment of the edit comes from: in an added pause, the room tone. */
+export function audioAt(map: Placed[], edit: number): number {
+  const p = pieceAt(map, edit);
+  return p ? p.start + Math.min(Math.max(edit - p.at, 0), p.end - p.start) : edit;
+}
+
+function pieceAt(map: Placed[], edit: number): Placed | undefined {
+  if (map.length === 0) return undefined;
   let lo = 0;
   let hi = map.length - 1;
   // The last piece that starts at or before `edit`.
@@ -34,8 +50,7 @@ export function toSource(map: Placed[], edit: number): number {
     if ((map[mid]?.at ?? 0) <= edit + 1e-9) lo = mid;
     else hi = mid - 1;
   }
-  const p = map[lo]!;
-  return p.start + Math.min(Math.max(edit - p.at, 0), p.end - p.start);
+  return map[lo];
 }
 
 export interface Axis {
@@ -45,8 +60,12 @@ export interface Axis {
   /** A time in the recording on this axis, or null where the edit has no place for it. */
   toAxis(source: number): number | null;
   toSource(t: number): number;
+  /** Where the sound at a time on this axis comes from in the recording. */
+  audioAt(t: number): number;
   /** Where the edit joins two pieces, on this axis. */
   joins: number[];
+  /** The pauses the person added, on this axis. */
+  fills: [number, number][];
 }
 
 export function axisOf(editor: Pick<EditorView, "hear" | "map" | "duration" | "editDuration">): Axis {
@@ -56,16 +75,33 @@ export function axisOf(editor: Pick<EditorView, "hear" | "map" | "duration" | "e
       duration: editor.duration,
       toAxis: (s) => s,
       toSource: (t) => t,
+      audioAt: (t) => t,
       joins: [],
+      fills: [],
     };
   }
   const map = editor.map;
+  // An added pause loops its tone, and the loops are not joins anyone made.
+  const joins: number[] = [];
+  const fills: [number, number][] = [];
+  map.forEach((p, i) => {
+    const before = map[i - 1];
+    const sameFill = p.fill != null && before?.fill === p.fill;
+    if (before && !sameFill) joins.push(p.at);
+    if (p.fill == null) return;
+    const end = p.at + p.end - p.start;
+    const last = fills[fills.length - 1];
+    if (sameFill && last) last[1] = end;
+    else fills.push([p.at, end]);
+  });
   return {
     edit: true,
     duration: editor.editDuration,
     toAxis: (s) => toEdit(map, s),
     toSource: (t) => toSource(map, t),
-    joins: map.slice(1).map((p) => p.at),
+    audioAt: (t) => audioAt(map, t),
+    joins,
+    fills,
   };
 }
 
@@ -102,7 +138,7 @@ export function peakOnAxis(envelope: Uint8Array, axis: Axis, from: number, to: n
   const step = (to - from) / n;
   let peak = 0;
   for (let k = 0; k < n; k++) {
-    const s = axis.toSource(from + (k + 0.5) * step);
+    const s = axis.audioAt(from + (k + 0.5) * step);
     peak = Math.max(peak, envelope[Math.floor(s / ENVELOPE_SEC)] ?? 0);
   }
   return peak;

@@ -17,9 +17,19 @@
  */
 
 import { useCallback, useLayoutEffect, useRef, useSyncExternalStore } from "react";
+import type { Axis } from "./geometry";
 import { shell, type View } from "./ipc";
 
-let playhead: number | null = null;
+/**
+ * Where playback is: a time in the recording, and the seconds into a pause
+ * added there (zero outside one, which is nearly always).
+ */
+export interface Playhead {
+  source: number;
+  into: number;
+}
+
+let playhead: Playhead | null = null;
 const listeners = new Set<() => void>();
 let subscribed = false;
 
@@ -27,8 +37,8 @@ function subscribe(listener: () => void): () => void {
   if (!subscribed) {
     // One listener on the shell for the life of the window, fanned out here.
     subscribed = true;
-    void shell.onPlayhead((seconds) => {
-      playhead = seconds;
+    void shell.onPlayhead((p) => {
+      playhead = p && { source: p[0], into: p[1] };
       for (const l of listeners) l();
     });
   }
@@ -36,18 +46,28 @@ function subscribe(listener: () => void): () => void {
   return () => listeners.delete(listener);
 }
 
-/** Where playback is, in seconds of the recording; null when nothing plays. */
-export function usePlayhead(): number | null {
+/** Where playback is; null when nothing plays. */
+export function usePlayhead(): Playhead | null {
   return useSyncExternalStore(subscribe, () => playhead);
 }
 
 /** The playhead as it is now, for a handler that needs it once. */
-export function currentPlayhead(): number | null {
+export function currentPlayhead(): Playhead | null {
   return playhead;
 }
 
+/**
+ * The playhead on the axis shown. An added pause has room only in the edit;
+ * on the recording the playhead waits where it was added.
+ */
+export function playheadOn(axis: Axis, p: Playhead | null): number | null {
+  if (!p) return null;
+  const t = axis.toAxis(p.source);
+  return t === null ? null : t + (axis.edit ? p.into : 0);
+}
+
 /** Calls `listener` on every move of the playhead, outside React's render. */
-export function onPlayhead(listener: (seconds: number | null) => void): () => void {
+export function onPlayhead(listener: (playhead: Playhead | null) => void): () => void {
   const run = () => listener(playhead);
   return subscribe(run);
 }

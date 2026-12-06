@@ -71,6 +71,49 @@ pub struct Decisions {
     /// misreadings they sent to the list.
     #[serde(default)]
     pub pickups: Vec<(usize, usize)>,
+    /// Pauses the person tightened, each a silence of the recording and how
+    /// much of it the edit keeps.
+    #[serde(default)]
+    pub shortened: Vec<Shortened>,
+    /// Pauses the person added, filled with the recording's own room tone.
+    #[serde(default)]
+    pub added: Vec<AddedPause>,
+}
+
+/// A pause tightened to `keep` seconds. Kept as the silence it was, rather
+/// than as a cut, so it can be told from a cut in the list and so changing
+/// the length later is changing a number, not finding the cut again.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Shortened {
+    /// The silence, in seconds of the recording.
+    pub start: f64,
+    pub end: f64,
+    pub keep: f64,
+}
+
+/// `seconds` of room tone added at `at` seconds of the recording.
+///
+/// The tone is a stretch of the recording chosen once, when the pause is
+/// added, and kept with it: chosen again at every render, a pause would
+/// change its sound whenever the analysis or the envelope did.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddedPause {
+    pub at: f64,
+    pub seconds: f64,
+    pub tone: (f64, f64),
+}
+
+/// A silence between two things heard that the edit plays whole, or one the
+/// person shortened: what the text offers to tighten.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pause {
+    /// In seconds of the recording.
+    pub start: f64,
+    pub end: f64,
+    /// Its entry in [`Decisions::shortened`], when it has been tightened.
+    pub shortened: Option<usize>,
 }
 
 /// A piece of the edit and where it lands in it: `start..end` of the
@@ -80,6 +123,9 @@ pub struct Placed {
     pub start: f64,
     pub end: f64,
     pub at: f64,
+    /// Room tone for a pause added at this moment of the recording, as in
+    /// [`Piece::fill`].
+    pub fill: Option<f64>,
 }
 
 /// The edit as a map between the recording's time and the edit's.
@@ -96,7 +142,7 @@ impl EditMap {
         let placed = pieces
             .iter()
             .map(|p| {
-                let placed = Placed { start: p.start, end: p.end, at };
+                let placed = Placed { start: p.start, end: p.end, at, fill: p.fill };
                 at += p.end - p.start;
                 placed
             })
@@ -109,23 +155,29 @@ impl EditMap {
     }
 
     /// Where a moment of the recording is in the edit, if the edit keeps it.
+    /// Room tone is not where its stretch of the recording is: that plays
+    /// where the recording put it, if the edit keeps it there.
     pub fn to_edit(&self, source: f64) -> Option<f64> {
         self.placed
             .iter()
-            .find(|p| source >= p.start - 1e-6 && source <= p.end + 1e-6)
+            .find(|p| p.fill.is_none() && source >= p.start - 1e-6 && source <= p.end + 1e-6)
             .map(|p| p.at + (source - p.start).clamp(0.0, p.end - p.start))
     }
 
-    /// Where a moment of the edit comes from in the recording.
+    /// Where a moment of the edit comes from in the recording. In an added
+    /// pause, that is the moment it was added at.
     pub fn to_source(&self, edit: f64) -> f64 {
         let p = self.placed.iter().rev().find(|p| p.at <= edit + 1e-9).or(self.placed.first());
-        p.map_or(edit, |p| p.start + (edit - p.at).clamp(0.0, p.end - p.start))
+        p.map_or(edit, |p| p.fill.unwrap_or_else(|| p.start + (edit - p.at).clamp(0.0, p.end - p.start)))
     }
 
     /// The stretches of the recording that make up `from..to` of the edit.
+    /// Room tone is left out: cutting across an added pause cuts the
+    /// recording either side of it, not the place its tone came from.
     pub fn sources(&self, from: f64, to: f64) -> Vec<(f64, f64)> {
         self.placed
             .iter()
+            .filter(|p| p.fill.is_none())
             .filter_map(|p| {
                 let a = from.max(p.at);
                 let b = to.min(p.at + p.end - p.start);
@@ -155,6 +207,19 @@ impl EditMap {
 /// than a word's own margin, because the person put the edge where they want
 /// it.
 const CUT_WINDOW: f64 = 0.03;
+/// How far either edge of a shortened pause may move. The two edges move
+/// towards each other or apart, so the pause comes out within this of the
+/// length asked for; the room lets a cut miss a breath's edge or a click.
+const PAUSE_WINDOW: f64 = 0.05;
+/// Two silences this close at both ends are the same one, found again by an
+/// analysis that moved a word's edge by a frame or two.
+const SAME_PAUSE: f64 = 0.1;
+/// The least room tone worth looping, and the most taken from one silence.
+const TONE_MIN: f64 = 0.4;
+const TONE_MAX: f64 = 2.5;
+/// Room tone is taken from inside a silence, clear of the breath and the
+/// tail of the word either side of it.
+const TONE_MARGIN: f64 = 0.15;
 
 /// A run of words a comp takes from one pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -180,6 +245,16 @@ pub struct Piece {
     pub lead: f64,
     /// How far `end` may move later.
     pub tail: f64,
+    /// Room tone filling a pause added at this moment of the recording:
+    /// `start..end` is where the tone comes from, not where it plays.
+    pub fill: Option<f64>,
+}
+
+impl Piece {
+    /// `start..end` of the recording, joined straight on at both edges.
+    pub fn span(start: f64, end: f64) -> Self {
+        Self { start, end, lead: 0.0, tail: 0.0, fill: None }
+    }
 }
 
 /// The longest a cut point may wander from the word into the gap beside it.
@@ -192,6 +267,8 @@ impl Decisions {
             && self.overrides.is_empty()
             && self.cuts.is_empty()
             && self.pickups.is_empty()
+            && self.shortened.is_empty()
+            && self.added.is_empty()
     }
 
     pub fn resolution(&self, id: &str) -> Resolution {
@@ -331,8 +408,27 @@ impl Decisions {
         }
     }
 
-    /// The edit: what to keep of the recording, in order.
+    /// The edit: what to keep of the recording, in order, with the pauses
+    /// tightened and the added ones filled.
     pub fn pieces(&self, analysis: &Analysis) -> Vec<Piece> {
+        let tightened: Vec<(f64, f64)> = self
+            .shortened
+            .iter()
+            .filter_map(|s| {
+                // The middle goes, so the breath before the next phrase and
+                // the decay of the last word both stay.
+                let keep = s.keep.max(PAUSE_WINDOW);
+                let (a, b) = (s.start + keep / 2.0 - PAUSE_WINDOW / 2.0, s.end - keep / 2.0 + PAUSE_WINDOW / 2.0);
+                (b - a > 1e-3).then_some((a, b))
+            })
+            .collect();
+        let pieces = merge(subtract(self.kept(analysis), &tightened, PAUSE_WINDOW));
+        add_pauses(pieces, &self.added)
+    }
+
+    /// What to keep of the recording, in order, before any pause is changed:
+    /// the comps, and the cuts.
+    fn kept(&self, analysis: &Analysis) -> Vec<Piece> {
         let mut replacements: Vec<(f64, f64, Vec<Piece>)> = Vec::new();
         for g in &analysis.groups {
             if self.status(g) == GroupStatus::Rejected {
@@ -356,8 +452,8 @@ impl Decisions {
                 before,
                 after,
                 vec![
-                    Piece { start: before, end: before, lead: 0.0, tail: (d.start - before).min(MAX_WINDOW) },
-                    Piece { start: after, end: after, lead: (after - d.end).min(MAX_WINDOW), tail: 0.0 },
+                    Piece { tail: (d.start - before).min(MAX_WINDOW), ..Piece::span(before, before) },
+                    Piece { lead: (after - d.end).min(MAX_WINDOW), ..Piece::span(after, after) },
                 ],
             ));
         }
@@ -375,12 +471,74 @@ impl Decisions {
         let mut out: Vec<Piece> = Vec::new();
         let mut cursor = 0.0;
         for (r0, r1, pieces) in kept {
-            out.push(Piece { start: cursor, end: r0, lead: 0.0, tail: 0.0 });
+            out.push(Piece::span(cursor, r0));
             out.extend(pieces);
             cursor = r1;
         }
-        out.push(Piece { start: cursor, end: analysis.duration, lead: 0.0, tail: 0.0 });
-        merge(subtract(merge(out), &self.cuts))
+        out.push(Piece::span(cursor, analysis.duration));
+        merge(subtract(merge(out), &self.cuts, CUT_WINDOW))
+    }
+
+    /// The silences the text offers to tighten: each one the edit plays
+    /// whole that is at least `longer_than`, and every one already
+    /// tightened, however long, so it can be put back.
+    pub fn pauses(&self, analysis: &Analysis, longer_than: f64) -> Vec<Pause> {
+        let kept = self.kept(analysis);
+        let mut matched = vec![false; self.shortened.len()];
+        let mut out = Vec::new();
+        for (a, b) in silences(analysis) {
+            let shortened = self.shortened_at(a, b);
+            if let Some(i) = shortened {
+                matched[i] = true;
+            } else if b - a < longer_than || !kept.iter().any(|p| p.start <= a + 1e-6 && p.end >= b - 1e-6) {
+                continue;
+            }
+            out.push(Pause { start: a, end: b, shortened });
+        }
+        for (i, s) in self.shortened.iter().enumerate() {
+            if !matched[i] {
+                out.push(Pause { start: s.start, end: s.end, shortened: Some(i) });
+            }
+        }
+        out.sort_by(|x, y| x.start.total_cmp(&y.start));
+        out
+    }
+
+    fn shortened_at(&self, start: f64, end: f64) -> Option<usize> {
+        self.shortened.iter().position(|s| (s.start - start).abs() < SAME_PAUSE && (s.end - end).abs() < SAME_PAUSE)
+    }
+
+    /// Tighten the silence `start..end` to `keep` seconds, or change how much
+    /// of it an earlier tightening kept. False when it is that short already.
+    pub fn shorten(&mut self, start: f64, end: f64, keep: f64) -> bool {
+        let existing = self.shortened_at(start, end);
+        if keep >= end - start - PAUSE_WINDOW {
+            return false;
+        }
+        let entry = Shortened { start, end, keep };
+        match existing {
+            Some(i) => self.shortened[i] = entry,
+            None => {
+                self.shortened.push(entry);
+                self.shortened.sort_by(|x, y| x.start.total_cmp(&y.start));
+            }
+        }
+        true
+    }
+
+    /// Add `seconds` of `tone` at `at` seconds of the recording, onto any
+    /// pause already added there.
+    pub fn add_pause(&mut self, at: f64, seconds: f64, tone: (f64, f64)) -> bool {
+        if seconds < 0.05 || tone.1 - tone.0 < 0.05 {
+            return false;
+        }
+        if let Some(p) = self.added.iter_mut().find(|p| (p.at - at).abs() < 1e-3) {
+            p.seconds += seconds;
+        } else {
+            self.added.push(AddedPause { at, seconds, tone });
+            self.added.sort_by(|x, y| x.at.total_cmp(&y.at));
+        }
+        true
     }
 
     /// Cut `start..end` of the recording, merged with any cut it touches.
@@ -554,13 +712,105 @@ pub fn comp_pieces(analysis: &Analysis, group: &RetakeGroup, owner: &[Option<usi
                 end: last.end,
                 lead: if k == 0 { 0.0 } else { first.gap_before.min(MAX_WINDOW) },
                 tail: if k + 1 == count { 0.0 } else { last.gap_after.min(MAX_WINDOW) },
+                fill: None,
             })
         })
         .collect()
 }
 
-/// The pieces with the hand cuts taken out of them.
-fn subtract(pieces: Vec<Piece>, cuts: &[(f64, f64)]) -> Vec<Piece> {
+/// The stretches of the recording with nothing heard in them, between two
+/// things heard: a word of any pass, or words added to the script. The
+/// silence before the first word and after the last is not a pause.
+pub fn silences(analysis: &Analysis) -> Vec<(f64, f64)> {
+    let mut speech: Vec<(f64, f64)> = analysis
+        .passes
+        .iter()
+        .flat_map(|p| {
+            // A misreading's letters can reach past the pinned word.
+            let words = p.words.iter().map(|r| (r.start.min(r.heard_span.0), r.end.max(r.heard_span.1)));
+            words.chain(p.inserted.iter().map(|i| (i.start, i.end)))
+        })
+        .collect();
+    speech.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let mut out = Vec::new();
+    let mut heard_until: Option<f64> = None;
+    for (s, e) in speech {
+        if let Some(h) = heard_until
+            && s > h
+        {
+            out.push((h, s));
+        }
+        heard_until = Some(heard_until.map_or(e, |h| h.max(e)));
+    }
+    out
+}
+
+/// Where to add a pause asked for at `source` seconds of the recording: the
+/// middle of the silence there, or of the one it is closest to within a
+/// third of a second, so the edit opens up between words rather than in
+/// one. A cursor put on a word sits at the word's start, so a silence that
+/// ends there wins over one that begins there.
+pub fn pause_point(analysis: &Analysis, source: f64) -> f64 {
+    let distance = |(a, b): (f64, f64)| if source < a { a - source } else if source > b { source - b } else { 0.0 };
+    silences(analysis)
+        .into_iter()
+        .filter(|&s| distance(s) <= 0.3)
+        .min_by(|&x, &y| distance(x).total_cmp(&distance(y)).then((x.1 - source).abs().total_cmp(&(y.1 - source).abs())))
+        .map_or(source, |(a, b)| (a + b) / 2.0)
+}
+
+/// A stretch of the recording to fill an added pause with: the quietest
+/// part of any silence long enough to hold one, judged by its loudest peak
+/// so a click or a breath rules a stretch out. `envelope` holds the peak of
+/// every `envelope_sec` of the recording; without it, the longest silence.
+pub fn room_tone(analysis: &Analysis, envelope: &[f32], envelope_sec: f64) -> Option<(f64, f64)> {
+    let candidates = silences(analysis).into_iter().filter_map(|(a, b)| {
+        let (a, b) = (a + TONE_MARGIN, b - TONE_MARGIN);
+        let length = (b - a).min(TONE_MAX);
+        (length >= TONE_MIN).then(|| {
+            let start = (a + b - length) / 2.0;
+            (start, start + length)
+        })
+    });
+    let loudest = |(a, b): (f64, f64)| {
+        let (i, j) = ((a / envelope_sec) as usize, ((b / envelope_sec).ceil() as usize).min(envelope.len()));
+        envelope.get(i..j).map_or(0.0, |peaks| peaks.iter().copied().fold(0.0f32, f32::max))
+    };
+    candidates.min_by(|&x, &y| loudest(x).total_cmp(&loudest(y)).then((y.1 - y.0).total_cmp(&(x.1 - x.0))))
+}
+
+/// The pieces with each added pause put in: the piece it falls in is split
+/// there, and the tone repeats until the pause is as long as asked.
+fn add_pauses(pieces: Vec<Piece>, added: &[AddedPause]) -> Vec<Piece> {
+    let mut out = pieces;
+    for pause in added {
+        let (t0, t1) = pause.tone;
+        let length = t1 - t0;
+        if length <= 1e-3 {
+            continue;
+        }
+        let mut fill = Vec::new();
+        let mut left = pause.seconds;
+        while left > 1e-3 {
+            let take = left.min(length);
+            fill.push(Piece { fill: Some(pause.at), ..Piece::span(t0, t0 + take) });
+            left -= take;
+        }
+        let k = out.iter().position(|p| p.fill.is_none() && p.end > pause.at + 1e-6).unwrap_or(out.len());
+        if let Some(&p) = out.get(k).filter(|p| p.start < pause.at - 1e-6) {
+            out[k] = Piece { end: pause.at, tail: 0.0, ..p };
+            out.insert(k + 1, Piece { start: pause.at, lead: 0.0, ..p });
+            out.splice(k + 1..k + 1, fill);
+        } else {
+            out.splice(k..k, fill);
+        }
+    }
+    out
+}
+
+/// The pieces with `cuts` taken out of them, each new edge free to move
+/// `window` to find a quiet place.
+fn subtract(pieces: Vec<Piece>, cuts: &[(f64, f64)], window: f64) -> Vec<Piece> {
     let mut out = Vec::new();
     for p in pieces {
         let mut rest = Some(p);
@@ -570,9 +820,9 @@ fn subtract(pieces: Vec<Piece>, cuts: &[(f64, f64)]) -> Vec<Piece> {
                 continue;
             }
             if a > r.start {
-                out.push(Piece { end: a, tail: CUT_WINDOW, ..r });
+                out.push(Piece { end: a, tail: window, ..r });
             }
-            rest = (b < r.end).then_some(Piece { start: b, lead: CUT_WINDOW, ..r });
+            rest = (b < r.end).then_some(Piece { start: b, lead: window, ..r });
         }
         out.extend(rest);
     }
@@ -587,7 +837,13 @@ fn merge(pieces: Vec<Piece>) -> Vec<Piece> {
             continue;
         }
         match out.last_mut() {
-            Some(last) if (last.end - p.start).abs() < 1e-6 && last.tail == 0.0 && p.lead == 0.0 => {
+            Some(last)
+                if (last.end - p.start).abs() < 1e-6
+                    && last.tail == 0.0
+                    && p.lead == 0.0
+                    && last.fill.is_none()
+                    && p.fill.is_none() =>
+            {
                 last.end = p.end;
                 last.tail = p.tail;
             }
@@ -901,10 +1157,7 @@ mod tests {
 
     #[test]
     fn the_edit_map_runs_both_ways() {
-        let pieces = [
-            Piece { start: 0.0, end: 2.0, lead: 0.0, tail: 0.0 },
-            Piece { start: 5.0, end: 6.0, lead: 0.0, tail: 0.0 },
-        ];
+        let pieces = [Piece::span(0.0, 2.0), Piece::span(5.0, 6.0)];
         let map = EditMap::new(&pieces);
         assert_eq!(map.duration(), 3.0);
         assert_eq!(map.to_edit(5.5), Some(2.5));
@@ -912,7 +1165,65 @@ mod tests {
         assert_eq!(map.to_source(2.5), 5.5);
         assert_eq!(map.sources(1.5, 2.5), [(1.5, 2.0), (5.0, 5.5)]);
         let rest = map.from(&pieces, 2.5);
-        assert_eq!(rest, [Piece { start: 5.5, end: 6.0, lead: 0.0, tail: 0.0 }]);
+        assert_eq!(rest, [Piece::span(5.5, 6.0)]);
+    }
+
+    #[test]
+    fn a_long_pause_is_offered_and_tightened_from_its_middle() {
+        let (_, a) = analyse_said("The cat sat. It slept on the mat.", "the cat sat / / it slept on the mat");
+        let mut d = Decisions::default();
+        let long = d.pauses(&a, 1.0);
+        assert_eq!(long.len(), 1, "only the pause between the sentences: {long:?}");
+        let Pause { start, end, shortened } = long[0];
+        assert!(end - start > 1.5 && shortened.is_none(), "{long:?}");
+        let before = d.pieces(&a).iter().map(|p| p.end - p.start).sum::<f64>();
+
+        assert!(d.shorten(start, end, 0.5));
+        let pieces = d.pieces(&a);
+        assert_eq!(pieces.len(), 2, "{pieces:?}");
+        let after = pieces.iter().map(|p| p.end - p.start).sum::<f64>();
+        let kept = (end - start) - (before - after);
+        assert!((kept - 0.5).abs() <= PAUSE_WINDOW + 1e-9, "the pause keeps about half a second: {kept}");
+        assert!(pieces[0].end > start && pieces[1].start < end, "both sides keep some of the silence");
+        assert_eq!(d.pauses(&a, 1.0)[0].shortened, Some(0), "still offered, to be put back");
+        assert_eq!(d.pauses(&a, 10.0).len(), 1, "a tightened pause is offered whatever the threshold");
+
+        assert!(d.shorten(start, end, 0.8), "a new length replaces the old");
+        assert_eq!(d.shortened.len(), 1);
+        assert!(!d.shorten(start, end, 5.0), "longer than the pause is nothing to do");
+    }
+
+    #[test]
+    fn an_added_pause_plays_room_tone_and_maps_back_to_where_it_was_added() {
+        let (_, a) = analyse_said("The cat sat. It slept on the mat.", "the cat sat / it slept on the mat");
+        let mut d = Decisions::default();
+        let silence = silences(&a).into_iter().max_by(|x, y| (x.1 - x.0).total_cmp(&(y.1 - y.0))).expect("the pause");
+        // A cursor on “It” sits at the end of the silence; the pause goes in its middle.
+        let at = pause_point(&a, silence.1);
+        assert!((at - (silence.0 + silence.1) / 2.0).abs() < 1e-9);
+        let tone = room_tone(&a, &[], 0.01).expect("a silence long enough for tone");
+        assert!(tone.0 >= silence.0 && tone.1 <= silence.1);
+
+        let length = tone.1 - tone.0;
+        assert!(d.add_pause(at, length * 2.5, tone));
+        let pieces = d.pieces(&a);
+        let fills: Vec<&Piece> = pieces.iter().filter(|p| p.fill.is_some()).collect();
+        assert_eq!(fills.len(), 3, "the tone loops to fill the pause: {pieces:?}");
+        let added: f64 = fills.iter().map(|p| p.end - p.start).sum();
+        assert!((added - length * 2.5).abs() < 1e-9);
+
+        let map = EditMap::new(&pieces);
+        assert!((map.duration() - (a.duration + added)).abs() < 1e-9);
+        let start = map.to_edit(at).expect("the moment it was added");
+        assert!((map.to_source(start + 0.3) - at).abs() < 1e-9, "inside the pause is where it was added");
+        // Tone taken from just after the pause was added plays after it.
+        let own = map.to_edit(tone.1 - 0.05).expect("the tone's own place is still in the edit");
+        assert!(own > start + added, "and it plays there, not in the added pause: {own}");
+        assert!(map.sources(start, start + added).is_empty(), "the added pause holds none of the recording");
+
+        assert!(d.add_pause(at, 1.0, tone), "a second press at the same place lengthens it");
+        assert_eq!(d.added.len(), 1);
+        assert!((d.added[0].seconds - (length * 2.5 + 1.0)).abs() < 1e-9);
     }
 
     #[test]
