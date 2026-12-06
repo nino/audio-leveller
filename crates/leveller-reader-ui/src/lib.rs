@@ -712,12 +712,22 @@ impl Model {
             Msg::ShortenPause { start, end, keep } => {
                 let asked = keep.is_some();
                 let keep = keep.unwrap_or(self.settings.pauses.shorten_to);
+                // Longer than it was: filled with room tone, chosen once.
+                let tone = if asked && keep > end - start {
+                    edit::room_tone(&self.project.as_ref()?.analysis, &self.envelope, ENVELOPE_SEC)
+                } else {
+                    None
+                };
                 self.change(|p, notice| {
-                    if p.decisions.shorten(start, end, keep) {
+                    if p.decisions.shorten(start, end, keep) || tone.is_some_and(|tone| p.decisions.lengthen(start, end, keep, tone)) {
                         return true;
                     }
                     // Dragged out to its whole length: as it was recorded.
                     let before = p.decisions.shortened.len();
+                    if asked && tone.is_none() && keep > end - start + 0.05 {
+                        *notice = Some("The recording has no silence long enough to take room tone from.".into());
+                        return false;
+                    }
                     if asked {
                         p.decisions.shortened.retain(|s| (s.start - start).abs() > 1e-9 || (s.end - end).abs() > 1e-9);
                     } else {

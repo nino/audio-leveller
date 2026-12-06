@@ -474,7 +474,8 @@ ul.chain > li:last-child {
 }
 
 .disclose {
-  font: 10px/1 Monaco, Menlo, monospace;
+  font: 10px/1 "Lucida Grande", sans-serif;
+  font-variant-numeric: tabular-nums;
   width: 18px;
   height: 18px;
   min-height: 18px;
@@ -546,7 +547,8 @@ ul.chain > li:last-child {
 }
 
 .param .value {
-  font: 11px Monaco, Menlo, monospace;
+  font: 11px "Lucida Grande", sans-serif;
+  font-variant-numeric: tabular-nums;
   min-width: 74px;
   text-align: right;
   color: #222;

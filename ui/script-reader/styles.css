@@ -12,14 +12,16 @@
 @import "../audio-leveller/styles.css";
 
 kbd {
-  font: bold 10px Monaco, Menlo, monospace;
+  font: bold 10px "Lucida Grande", sans-serif;
+  font-variant-numeric: tabular-nums;
   background: rgba(0, 0, 0, 0.12);
   border-radius: 3px;
   padding: 1px 4px;
 }
 
-.mono {
-  font: 11px Monaco, Menlo, monospace;
+.figures {
+  font: 11px "Lucida Grande", sans-serif;
+  font-variant-numeric: tabular-nums;
 }
 
 .spacer {
@@ -136,7 +138,8 @@ kbd {
 }
 
 .timecode {
-  font: 13px Monaco, Menlo, monospace;
+  font: 13px "Lucida Grande", sans-serif;
+  font-variant-numeric: tabular-nums;
   min-width: 150px;
 }
 
@@ -480,7 +483,7 @@ kbd {
   margin-top: 8px;
 }
 
-.pause-handle-row .mono {
+.pause-handle-row .figures {
   flex: 1;
   white-space: nowrap;
 }
@@ -606,7 +609,8 @@ kbd {
 }
 
 .at {
-  font: 10px Monaco, Menlo, monospace;
+  font: 10px "Lucida Grande", sans-serif;
+  font-variant-numeric: tabular-nums;
   color: #555;
 }
 
@@ -768,7 +772,8 @@ kbd {
   height: 20px;
   margin-top: 4px;
   overflow: hidden;
-  font: 10px Monaco, Menlo, monospace;
+  font: 10px "Lucida Grande", sans-serif;
+  font-variant-numeric: tabular-nums;
   color: #9aa;
 }
 
@@ -1151,4 +1156,15 @@ body.inactive .toolbar {
   height: 1px;
   margin: 4px 0;
   background: #dcdcdc;
+}
+
+/* Where the pause was as recorded, on the handle's fixed scale. */
+.pause-recorded {
+  position: absolute;
+  top: -2px;
+  bottom: -2px;
+  width: 2px;
+  margin-left: -1px;
+  background: rgba(0, 0, 0, 0.45);
+  pointer-events: none;
 }

@@ -86,9 +86,11 @@ pub struct Decisions {
     pub added: Vec<AddedPause>,
 }
 
-/// A pause tightened to `keep` seconds. Kept as the silence it was, rather
-/// than as a cut, so it can be told from a cut in the list and so changing
-/// the length later is changing a number, not finding the cut again.
+/// A pause set to `keep` seconds. Kept as the silence it was, rather than as
+/// a cut, so it can be told from a cut in the list and so changing the
+/// length later is changing a number, not finding the cut again. Shorter
+/// than the silence, its middle goes; longer, room tone from `tone` fills
+/// the difference in its middle, as an added pause does.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Shortened {
@@ -96,6 +98,10 @@ pub struct Shortened {
     pub start: f64,
     pub end: f64,
     pub keep: f64,
+    /// For a pause made longer, the stretch of the recording its extra
+    /// length is filled from, chosen once as an added pause's is.
+    #[serde(default)]
+    pub tone: Option<(f64, f64)>,
 }
 
 /// `seconds` of room tone added at `at` seconds of the recording.
@@ -430,6 +436,7 @@ impl Decisions {
         let tightened: Vec<(f64, f64)> = self
             .shortened
             .iter()
+            .filter(|s| s.tone.is_none())
             .filter_map(|s| {
                 // The middle goes, so the breath before the next phrase and
                 // the decay of the last word both stay.
@@ -439,7 +446,15 @@ impl Decisions {
             })
             .collect();
         let pieces = merge(subtract(self.kept(analysis), &tightened, PAUSE_WINDOW));
-        add_pauses(pieces, &self.added)
+        // A pause made longer is room tone added in its middle.
+        let mut added = self.added.clone();
+        for s in &self.shortened {
+            if let Some(tone) = s.tone {
+                added.push(AddedPause { at: (s.start + s.end) / 2.0, seconds: s.keep - (s.end - s.start), tone });
+            }
+        }
+        added.sort_by(|x, y| x.at.total_cmp(&y.at));
+        add_pauses(pieces, &added)
     }
 
     /// What to keep of the recording, in order, before any pause is changed:
@@ -562,7 +577,7 @@ impl Decisions {
         if keep >= end - start - PAUSE_WINDOW {
             return false;
         }
-        let entry = Shortened { start, end, keep };
+        let entry = Shortened { start, end, keep, tone: None };
         match existing {
             Some(i) => self.shortened[i] = entry,
             None => {
@@ -575,6 +590,23 @@ impl Decisions {
 
     /// Add `seconds` of `tone` at `at` seconds of the recording, onto any
     /// pause already added there.
+    /// Make the silence `start..end` `keep` seconds long, filling the extra
+    /// with room tone from `tone`. False when that is no longer than it is.
+    pub fn lengthen(&mut self, start: f64, end: f64, keep: f64, tone: (f64, f64)) -> bool {
+        if keep < end - start + PAUSE_WINDOW || tone.1 - tone.0 < 0.05 {
+            return false;
+        }
+        let entry = Shortened { start, end, keep, tone: Some(tone) };
+        match self.shortened_at(start, end) {
+            Some(i) => self.shortened[i] = entry,
+            None => {
+                self.shortened.push(entry);
+                self.shortened.sort_by(|x, y| x.start.total_cmp(&y.start));
+            }
+        }
+        true
+    }
+
     pub fn add_pause(&mut self, at: f64, seconds: f64, tone: (f64, f64)) -> bool {
         if seconds < 0.05 || tone.1 - tone.0 < 0.05 {
             return false;
@@ -1368,6 +1400,25 @@ mod tests {
         // Short of 0.7 s on the map by no more than the join's guard and a
         // cut's window, which the render gives back as it settles the cuts.
         assert!(gap <= 0.7 + 1e-9 && 0.7 - gap <= JOIN_GUARD + PAUSE_WINDOW + 1e-6, "shortened: {gap}");
+    }
+
+    #[test]
+    fn a_pause_made_longer_is_filled_with_room_tone_in_its_middle() {
+        let (_, a) = analyse_said("The cat sat. It slept on the mat.", "the cat sat / / it slept on the mat");
+        let mut d = Decisions::default();
+        let Pause { start, end, .. } = d.pauses(&a, 0.5)[0];
+        let before = EditMap::new(&d.pieces(&a)).duration();
+        let tone = room_tone(&a, &[], 0.01).unwrap();
+        assert!(!d.lengthen(start, end, end - start, tone), "its own length is nothing to do");
+        assert!(d.lengthen(start, end, end - start + 1.5, tone));
+        let pieces = d.pieces(&a);
+        let fill = pieces.iter().find(|p| p.fill.is_some()).expect("room tone");
+        assert!((fill.fill.unwrap() - (start + end) / 2.0).abs() < 1e-9, "in the middle: {pieces:?}");
+        assert!((EditMap::new(&pieces).duration() - before - 1.5).abs() < 1e-6);
+        // Back below its length, it is shortened, with no tone.
+        assert!(d.shorten(start, end, 0.3));
+        assert!(d.pieces(&a).iter().all(|p| p.fill.is_none()));
+        assert_eq!(d.pauses(&a, 0.5).len(), 1);
     }
 
     #[test]

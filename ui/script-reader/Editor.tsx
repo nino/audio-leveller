@@ -362,7 +362,7 @@ function SelectionBar(props: {
     <div className="selbar">
       {s ? (
         <>
-          <span className="mono">
+          <span className="figures">
             {formatTime(s.from)}–{formatTime(s.to)}
             <span className="dim"> ({formatDuration(s.to - s.from)})</span>
           </span>
@@ -734,8 +734,6 @@ function Script(props: {
           playing={props.playing}
           onKeep={(keep) => {
             send({ kind: "shortenPause", start: handle.pause.start, end: handle.pause.end, keep });
-            // Dragged out to its whole length, it is no longer shortened.
-            if (keep >= handle.pause.was) setHandle(null);
           }}
           onPlay={() => {
             if (props.playing) return send({ kind: "stop" });
@@ -875,7 +873,10 @@ function PauseChip({
   );
 }
 
-/** The length a shortened pause keeps, as a handle to drag along the length it was. */
+/** The longest a pause can be dragged to. */
+const PAUSE_SCALE = 3;
+
+/** The length a changed pause has, as a handle to drag from nothing to three seconds. */
 function PauseHandle(props: {
   pause: PauseView;
   left: number;
@@ -915,13 +916,18 @@ function PauseHandle(props: {
       window.removeEventListener("keydown", key, true);
     };
   });
+  // One scale for every pause, so a place on the track is always the same
+  // length and the hand learns it. Past the recorded length, room tone
+  // fills the rest; near it, the knob settles on it, which puts it back.
   const MIN = 0.1;
   const at = (clientX: number) => {
     const r = track.current!.getBoundingClientRect();
     const f = Math.min(1, Math.max(0, (clientX - r.left) / r.width));
-    return Math.max(MIN, Math.round(f * pause.was * 20) / 20);
+    const seconds = Math.max(MIN, Math.round(f * PAUSE_SCALE * 20) / 20);
+    return Math.abs(seconds - pause.was) < 0.06 ? pause.was : seconds;
   };
-  const fraction = Math.min(1, keep / pause.was);
+  const fraction = Math.min(1, keep / PAUSE_SCALE);
+  const recorded = Math.min(1, pause.was / PAUSE_SCALE);
   return (
     <div className="pause-handle" ref={box} style={{ left: props.left, top: props.top }}>
       <div
@@ -942,11 +948,12 @@ function PauseHandle(props: {
         }}
       >
         <div className="pause-kept" style={{ width: `${fraction * 100}%` }} />
+        <div className="pause-recorded" style={{ left: `${recorded * 100}%` }} title={`As recorded: ${pause.was.toFixed(1)} s`} />
         <div className="pause-knob" style={{ left: `${fraction * 100}%` }} />
       </div>
       <div className="pause-handle-row">
-        <span className="mono">
-          {keep.toFixed(2)} s <span className="dim">of {pause.was.toFixed(1)} s</span>
+        <span className="figures">
+          {keep.toFixed(2)} s <span className="dim">· was {pause.was.toFixed(1)} s</span>
         </span>
         <button className="aqua-button small" onClick={props.onPlay}>
           {props.playing ? "■" : "▶"}
@@ -1166,19 +1173,19 @@ function Export({ view, editor, send, onClose }: { view: View; editor: EditorVie
       </div>
       <div className="row">
         <span>cut from the recording</span>
-        <span className="mono">{formatDuration(editor.removedSec)}</span>
+        <span className="figures">{formatDuration(editor.removedSec)}</span>
       </div>
       <div className="row">
         <span>the edit runs</span>
-        <span className="mono">{formatTime(editor.editDuration)}</span>
+        <span className="figures">{formatTime(editor.editDuration)}</span>
       </div>
       <div className="row">
         <span>script changed to match the reading</span>
-        <span className="mono">{editor.scriptEdits}</span>
+        <span className="figures">{editor.scriptEdits}</span>
       </div>
       <div className="row">
         <span>to record again</span>
-        <span className="mono">{editor.punchList.length}</span>
+        <span className="figures">{editor.punchList.length}</span>
       </div>
       <div className="acts">
         <button className="aqua-button small" disabled={ex.kind === "working"} onClick={() => send({ kind: "export", level: false })}>
@@ -1200,7 +1207,7 @@ function Export({ view, editor, send, onClose }: { view: View; editor: EditorVie
             .filter((p): p is string => !!p)
             .map((path) => (
               <div key={path} className="row">
-                <span className="mono path">{path.split(/[\\/]/).pop()}</span>
+                <span className="figures path">{path.split(/[\\/]/).pop()}</span>
                 <button className="aqua-button small" onClick={() => void shell.reveal(path)}>
                   Show
                 </button>
@@ -1220,7 +1227,7 @@ function Export({ view, editor, send, onClose }: { view: View; editor: EditorVie
         <ol className="pickups">
           {editor.punchList.map((p) => (
             <li key={p.id}>
-              <span className="mono">{formatTime(p.start)}</span> {p.text}
+              <span className="figures">{formatTime(p.start)}</span> {p.text}
             </li>
           ))}
         </ol>

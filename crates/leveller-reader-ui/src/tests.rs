@@ -414,6 +414,14 @@ fn a_long_pause_is_tightened_with_one_press_and_can_be_put_back() {
     );
     m.update(Msg::Undo);
 
+    // Dragged past its length, it grows with room tone.
+    let shortened = m.view().editor.unwrap().edit_duration;
+    m.update(Msg::ShortenPause { start: pause.start, end: pause.end, keep: Some(pause.seconds + 1.0) });
+    let grown = m.view().editor.unwrap().edit_duration - shortened;
+    assert!((grown - (pause.seconds + 1.0 - 0.4)).abs() < 0.06, "{grown}");
+    assert_eq!(long_pauses(&m).iter().find(|(w, _)| *w == word).unwrap().1.seconds, pause.seconds + 1.0);
+    m.update(Msg::Undo);
+
     m.update(Msg::RemoveEdit(listed.id.clone()));
     assert_eq!(m.view().editor.unwrap().edit_duration, before);
     m.update(Msg::Undo);

@@ -99,7 +99,7 @@ export function Setup({ view, send, choose }: { view: View; send: Send; choose: 
       <section className="panel glass analyse-panel">
         {!view.modelInstalled && (
           <p className="warning">
-            The speech model is not installed yet. Run <span className="mono">cargo xtask fetch-model wav2vec2-base-960h</span>{" "}
+            The speech model is not installed yet. Run <span className="figures">cargo xtask fetch-model wav2vec2-base-960h</span>{" "}
             (378 MB, from Hugging Face) and come back to this window.
           </p>
         )}

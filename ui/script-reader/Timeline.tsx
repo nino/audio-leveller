@@ -192,7 +192,7 @@ export function Timeline(props: Props) {
   return (
     <div className="timeline">
       <div className="tl-head">
-        <span className="mono dim">
+        <span className="figures dim">
           {formatTime(l)} – {formatTime(Math.min(duration, l + span))}
         </span>
         <span className="spacer" />
