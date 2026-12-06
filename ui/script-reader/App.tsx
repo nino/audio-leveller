@@ -14,6 +14,7 @@ import { shell, type Input, type View } from "./ipc";
 import { Chapters } from "./Chapters";
 import { Setup } from "./Setup";
 import { Editor } from "./Editor";
+import { reuse } from "./live";
 
 export type Send = (input: Input) => void;
 
@@ -24,7 +25,7 @@ function useShell(): [View | null, Send, (script: boolean) => void] {
   // view and the model's revision, so the newest is drawn and an older one
   // that turns up late is dropped.
   const show = useCallback((next: View) => {
-    setView((current) => (current && current.revision > next.revision ? current : next));
+    setView((current) => (current && current.revision > next.revision ? current : reuse(current, next)));
   }, []);
   const apply = useCallback(
     (promise: Promise<View>) => {
@@ -44,18 +45,6 @@ function useShell(): [View | null, Send, (script: boolean) => void] {
   const send = useCallback((input: Input) => apply(shell.send(input)), [apply]);
   const choose = useCallback((script: boolean) => apply(shell.chooseFile(script)), [apply]);
   return [view, send, choose];
-}
-
-/** Where playback is, in seconds of the recording; null when nothing plays. */
-export function usePlayhead(): number | null {
-  const [at, setAt] = useState<number | null>(null);
-  useEffect(() => {
-    const unlisten = shell.onPlayhead(setAt);
-    return () => {
-      void unlisten.then((stop) => stop());
-    };
-  }, []);
-  return at;
 }
 
 export function App() {

@@ -11,11 +11,12 @@
  * to another word.
  */
 
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import type { EditorView, TakeFolder, TakeLane } from "./ipc";
 import type { Send } from "./App";
 import { classColor, columnAt, formatTime, passHue } from "./format";
 import { type Axis, peakIn, peakOnAxis, tickStep } from "./geometry";
+import { currentPlayhead, onPlayhead, usePlayhead, useStable } from "./live";
 
 /** The closest zoom, in pixels per second: a word is then a hand wide. */
 const MAX_ZOOM = 600;
@@ -53,7 +54,6 @@ interface Props {
   envelope: Uint8Array | null;
   positions: ([number, number] | null)[];
   cursor: number;
-  playhead: number | null;
   selection: Selection | null;
   /** A time to bring into view when it changes. */
   reveal: Reveal | null;
@@ -100,7 +100,7 @@ function useCanvas(
 }
 
 export function Timeline(props: Props) {
-  const { editor, axis, envelope, cursor, playhead, selection, reveal, onCursor, onSelect, send } = props;
+  const { editor, axis, envelope, cursor, selection, reveal, onCursor, onSelect, send } = props;
   const box = useRef<HTMLDivElement>(null);
   const width = useWidth(box);
   const duration = Math.max(axis.duration, 0.1);
@@ -112,11 +112,24 @@ export function Timeline(props: Props) {
   const l = Math.min(Math.max(0, left), Math.max(0, duration - span));
   const x = (t: number) => (t - l) * scale;
 
-  // Keep the playhead on screen, a page at a time, as a DAW does.
-  useEffect(() => {
-    if (playhead === null) return;
-    if (playhead < l || playhead > l + span * 0.95) setLeft(playhead - span * 0.05);
-  }, [playhead, l, span]);
+  // Keep the playhead on screen, a page at a time, as a DAW does. Followed
+  // outside React's render: the timeline is drawn again only when it pages.
+  const page = useRef({ l, span, axis });
+  page.current = { l, span, axis };
+  useEffect(
+    () =>
+      onPlayhead((source) => {
+        const { l, span, axis } = page.current;
+        const at = source === null ? null : axis.toAxis(source);
+        if (at !== null && (at < l || at > l + span * 0.95)) setLeft(at - span * 0.05);
+      }),
+    [],
+  );
+  // Where to zoom about: the playhead while playing, the cursor otherwise.
+  const centre = () => {
+    const source = currentPlayhead();
+    return (source === null ? null : axis.toAxis(source)) ?? cursor;
+  };
   // Zoom so a stretch fills most of the width: what clicking a retake does,
   // so its takes open out.
   const focusRange = (a: number, b: number) => {
@@ -160,12 +173,14 @@ export function Timeline(props: Props) {
   }, []);
 
   const zoomBy = (factor: number) => {
-    const centre = playhead ?? cursor;
     const next = Math.min(MAX_ZOOM, Math.max(fit, scale * factor));
     setZoom(next);
-    setLeft(centre - (width / next) / 2);
+    setLeft(centre() - (width / next) / 2);
   };
 
+  const focus = useStable(focusRange);
+  const jump = useStable((t: number) => setLeft(t - span / 2));
+  const raw = useMemo(() => editor.words.map((w) => w.raw), [editor.words]);
   const issues = editor.issues;
   const marks = useMemo(
     () =>
@@ -199,9 +214,8 @@ export function Timeline(props: Props) {
           value={Math.log(scale / fit) / Math.log(MAX_ZOOM / fit || 1) || 0}
           onChange={(e) => {
             const next = fit * Math.pow(MAX_ZOOM / fit, Number(e.target.value));
-            const centre = playhead ?? cursor;
             setZoom(next);
-            setLeft(centre - width / next / 2);
+            setLeft(centre() - width / next / 2);
           }}
         />
         <button className="aqua-button small" aria-label="Zoom in" onClick={() => zoomBy(1.6)}>
@@ -214,11 +228,11 @@ export function Timeline(props: Props) {
           axis={axis}
           envelope={envelope}
           width={width}
-          view={[l, l + span]}
-          playhead={playhead}
-          onJump={(t) => setLeft(t - span / 2)}
+          from={l}
+          to={l + span}
+          onJump={jump}
         />
-        <Ruler width={width} l={l} scale={scale} positions={props.positions} words={editor.words.map((w) => w.raw)} />
+        <Ruler width={width} l={l} scale={scale} positions={props.positions} words={raw} />
         <Lane
           editor={editor}
           axis={axis}
@@ -227,7 +241,6 @@ export function Timeline(props: Props) {
           l={l}
           scale={scale}
           cursor={cursor}
-          playhead={playhead}
           selection={selection}
           marks={marks}
           onCursor={onCursor}
@@ -235,27 +248,25 @@ export function Timeline(props: Props) {
           send={send}
         />
         {axis.edit && (
-          <Takes editor={editor} envelope={envelope} width={width} l={l} scale={scale} onFocus={focusRange} send={send} />
+          <Takes editor={editor} envelope={envelope} width={width} l={l} scale={scale} onFocus={focus} send={send} />
         )}
-        {playhead !== null && playhead >= l && playhead <= l + span && (
-          <div className="tl-playhead" style={{ left: x(playhead) }} />
-        )}
+        <Playhead axis={axis} at={(t) => (t >= l && t <= l + span ? x(t) : null)} />
       </div>
     </div>
   );
 }
 
 /** The whole chapter at a glance, with the part in view boxed. */
-function Overview(props: {
+const Overview = memo(function Overview(props: {
   editor: EditorView;
   axis: Axis;
   envelope: Uint8Array | null;
   width: number;
-  view: [number, number];
-  playhead: number | null;
+  from: number;
+  to: number;
   onJump: (t: number) => void;
 }) {
-  const { editor, axis, envelope, width, view, onJump } = props;
+  const { editor, axis, envelope, width, from, to, onJump } = props;
   const height = 22;
   const duration = Math.max(axis.duration, 0.1);
   const ref = useCanvas(
@@ -299,14 +310,26 @@ function Overview(props: {
       <canvas ref={ref} style={{ width, height }} />
       <div
         className="tl-viewport"
-        style={{ left: (view[0] / duration) * width, width: Math.max(4, ((view[1] - view[0]) / duration) * width) }}
+        style={{ left: (from / duration) * width, width: Math.max(4, ((to - from) / duration) * width) }}
       />
-      {props.playhead !== null && <div className="tl-playhead" style={{ left: (props.playhead / duration) * width }} />}
+      <Playhead axis={axis} at={(t) => (t / duration) * width} />
     </div>
   );
+});
+
+/**
+ * The playhead's line, drawn by itself so that following it redraws one
+ * element, not the timeline. `at` places a time on the axis, or hides the
+ * line with null.
+ */
+function Playhead({ axis, at }: { axis: Axis; at: (t: number) => number | null }) {
+  const source = usePlayhead();
+  const t = source === null ? null : axis.toAxis(source);
+  const px = t === null ? null : at(t);
+  return px === null ? null : <div className="tl-playhead" style={{ left: px }} />;
 }
 
-function Ruler(props: { width: number; l: number; scale: number; positions: ([number, number] | null)[]; words: string[] }) {
+const Ruler = memo(function Ruler(props: { width: number; l: number; scale: number; positions: ([number, number] | null)[]; words: string[] }) {
   const { width, l, scale, positions, words } = props;
   const step = tickStep(scale);
   const ticks: number[] = [];
@@ -340,7 +363,7 @@ function Ruler(props: { width: number; l: number; scale: number; positions: ([nu
       ))}
     </div>
   );
-}
+});
 
 interface Mark {
   issue: EditorView["issues"][number];
@@ -357,7 +380,6 @@ function Lane(props: {
   l: number;
   scale: number;
   cursor: number;
-  playhead: number | null;
   selection: Selection | null;
   marks: Mark[];
   onCursor: (t: number) => void;
@@ -470,7 +492,7 @@ function Lane(props: {
 }
 
 /** Every retake in view, its takes lined up under the comp. */
-function Takes(props: {
+const Takes = memo(function Takes(props: {
   editor: EditorView;
   envelope: Uint8Array | null;
   width: number;
@@ -526,7 +548,7 @@ function Takes(props: {
       })}
     </div>
   );
-}
+});
 
 function Folder(props: {
   folder: TakeFolder;

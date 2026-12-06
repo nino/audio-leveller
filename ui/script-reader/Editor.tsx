@@ -15,7 +15,7 @@
  * and on a suggestion a, s, i, x, k, r, n as its buttons say.
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   shell,
   type EditorView,
@@ -25,9 +25,10 @@ import {
   type View,
   type WordView,
 } from "./ipc";
-import { typingIn, usePlayhead, type Send } from "./App";
+import { typingIn, type Send } from "./App";
+import { onPlayhead, usePlayhead, useStable } from "./live";
 import { classColor, formatDuration, formatTime, pluralize } from "./format";
-import { axisOf, nearestOnAxis, wordAt, wordPositions, wordsRange } from "./geometry";
+import { axisOf, nearestOnAxis, wordAt, wordPositions, wordsRange, type Axis } from "./geometry";
 import { folderSpan, Timeline, type Reveal, type Selection } from "./Timeline";
 
 interface Props {
@@ -60,8 +61,6 @@ export function Editor({ view, editor, send }: Props) {
   const axis = useMemo(() => axisOf(editor), [editor.hear, editor.map, editor.duration, editor.editDuration]);
   const positions = useMemo(() => wordPositions(editor.words, axis), [editor.words, axis]);
   const envelope = useEnvelope(view.recording, editor.envelope);
-  const source = usePlayhead();
-  const playhead = source === null ? null : axis.toAxis(source);
 
   // The cursor is kept as a time in the recording, so it stays on the same
   // word when the timeline switches between the edit and the original.
@@ -97,6 +96,23 @@ export function Editor({ view, editor, send }: Props) {
     revealAt(t, range?.[1]);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editor.selected]);
+
+  const scriptCursor = useStable((t: number) => {
+    setSelection(null);
+    setCursor(t);
+    revealAt(t);
+  });
+  const scriptSelect = useStable((s: Selection | null) => {
+    setSelection(s);
+    if (s) revealAt(s.from);
+  });
+  const goToEdit = useStable((edit: EditView) => {
+    setFocusEdit(edit.id);
+    const t = nearestOnAxis(axis, editor.map, edit.at);
+    setSelection(null);
+    setCursor(t);
+    revealAt(t);
+  });
 
   const play = useCallback(() => {
     if (view.playing) send({ kind: "stop" });
@@ -220,8 +236,6 @@ export function Editor({ view, editor, send }: Props) {
     return () => window.removeEventListener("keydown", onKey);
   });
 
-  const shownTime = playhead ?? cursor;
-
   return (
     <>
       <div className="toolbar">
@@ -246,10 +260,7 @@ export function Editor({ view, editor, send }: Props) {
             {view.playing ? "■" : "▶"}
           </button>
         </div>
-        <span className="timecode">
-          {formatTime(shownTime)}
-          <span className="dim"> / {formatTime(axis.duration)}</span>
-        </span>
+        <Timecode axis={axis} cursor={cursor} />
         <div className="segmented" title="Hear the edit, or the recording as it was (o)">
           <button className={`seg ${axis.edit ? "on" : ""}`} onClick={() => send({ kind: "hear", hear: "edit" })}>
             Edit
@@ -289,37 +300,20 @@ export function Editor({ view, editor, send }: Props) {
           />
           <Script
             editor={editor}
+            axis={axis}
             positions={positions}
             cursor={cursor}
-            playhead={playhead}
+            playing={view.playing}
             selection={selection}
-            onCursor={(t) => {
-              setSelection(null);
-              setCursor(t);
-              revealAt(t);
-            }}
-            onSelect={(s) => {
-              setSelection(s);
-              if (s) revealAt(s.from);
-            }}
+            onCursor={scriptCursor}
+            onSelect={scriptSelect}
             onMark={setFocusEdit}
             send={send}
           />
         </div>
         <div className="side">
           <Suggestions editor={editor} selected={selected} playing={view.playing} send={send} />
-          <Edits
-            edits={editor.edits}
-            focus={focusEdit}
-            onGo={(edit) => {
-              setFocusEdit(edit.id);
-              const t = nearestOnAxis(axis, editor.map, edit.at);
-              setSelection(null);
-              setCursor(t);
-              revealAt(t);
-            }}
-            send={send}
-          />
+          <Edits edits={editor.edits} focus={focusEdit} onGo={goToEdit} send={send} />
         </div>
       </div>
       <Timeline
@@ -328,7 +322,6 @@ export function Editor({ view, editor, send }: Props) {
         envelope={envelope}
         positions={positions}
         cursor={cursor}
-        playhead={playhead}
         selection={selection}
         reveal={reveal}
         onCursor={setCursor}
@@ -383,31 +376,57 @@ function SelectionBar(props: {
   );
 }
 
-/** The script as the author wrote it, marked. */
+interface ScriptHandlers {
+  down: (i: number, e: { button: number; shiftKey: boolean; preventDefault: () => void }) => void;
+  enter: (i: number) => void;
+  up: (i: number) => void;
+  play: (i: number) => void;
+  issue: (id: string) => void;
+  mark: (edit: string | null) => void;
+}
+
+/**
+ * The script as the author wrote it, marked.
+ *
+ * The words are drawn once per change to the edit (`Words`, memoised), and
+ * what moves over them (the cursor, the selection, the word being heard) is
+ * set on the drawn spans directly. Drawing a chapter's words takes tens of
+ * milliseconds; moving a class from one span to another takes none, and the
+ * word being heard moves several times a second.
+ */
 function Script(props: {
   editor: EditorView;
+  axis: Axis;
   positions: ([number, number] | null)[];
   cursor: number;
-  playhead: number | null;
+  playing: boolean;
   selection: Selection | null;
   onCursor: (t: number) => void;
   onSelect: (s: Selection | null) => void;
   onMark: (edit: string | null) => void;
   send: Send;
 }) {
-  const { editor, positions, selection, send } = props;
+  const { editor, axis, positions, selection, send } = props;
   const box = useRef<HTMLDivElement>(null);
+  const spans = useRef<HTMLElement[]>([]);
   const cursorWord = wordAt(positions, props.cursor + 1e-3);
-  const playingWord = props.playhead === null ? null : wordAt(positions, props.playhead);
   const drag = useRef<{ anchor: number; moved: boolean } | null>(null);
 
-  // Keep the word being played, or the selected suggestion, in view.
-  useEffect(() => {
-    box.current?.querySelector(".w.play")?.scrollIntoView({ block: "nearest" });
-  }, [playingWord]);
-  useEffect(() => {
-    box.current?.querySelector(".w.sel, .ins.sel")?.scrollIntoView({ block: "center", behavior: "smooth" });
-  }, [editor.selected]);
+  // The selected suggestion's words, marked and brought into view. Set on
+  // the spans for the same reason as the cursor: choosing the next
+  // suggestion should not draw the chapter again.
+  const scrolledTo = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    const root = box.current;
+    if (!root) return;
+    for (const el of root.querySelectorAll(".sel[data-issue]")) el.classList.remove("sel");
+    if (!editor.selected) return;
+    const marked = root.querySelectorAll(`[data-issue="${CSS.escape(editor.selected)}"]`);
+    for (const el of marked) el.classList.add("sel");
+    // Only when the choice changes, not when a decision redraws the words.
+    if (scrolledTo.current !== editor.selected) marked[0]?.scrollIntoView({ block: "center", behavior: "smooth" });
+    scrolledTo.current = editor.selected;
+  }, [editor.selected, editor.words]);
   useEffect(() => {
     const up = () => (drag.current = null);
     window.addEventListener("mouseup", up);
@@ -416,67 +435,119 @@ function Script(props: {
 
   const selectWords = (a: number, b: number) => {
     const range = wordsRange(positions, a, b);
-    props.onSelect(range ? { from: range[0], to: range[1], words: [Math.min(a, b), Math.max(a, b)] } : { from: 0, to: 0, words: [Math.min(a, b), Math.max(a, b)] });
+    const words: [number, number] = [Math.min(a, b), Math.max(a, b)];
+    props.onSelect(range ? { from: range[0], to: range[1], words } : { from: 0, to: 0, words });
   };
 
-  const onDown = (i: number) => (e: MouseEvent) => {
-    if (e.button !== 0) return;
-    e.preventDefault();
-    if (e.shiftKey && (selection?.words || cursorWord !== null)) {
-      const anchor = selection?.words ? selection.words[0] : (cursorWord ?? i);
-      selectWords(anchor, i);
-      drag.current = { anchor, moved: true };
-      return;
-    }
-    drag.current = { anchor: i, moved: false };
+  const handlers: ScriptHandlers = {
+    down: useStable((i: number, e: { button: number; shiftKey: boolean; preventDefault: () => void }) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      if (e.shiftKey && (selection?.words || cursorWord !== null)) {
+        const anchor = selection?.words ? selection.words[0] : (cursorWord ?? i);
+        selectWords(anchor, i);
+        drag.current = { anchor, moved: true };
+        return;
+      }
+      drag.current = { anchor: i, moved: false };
+    }),
+    enter: useStable((i: number) => {
+      const d = drag.current;
+      if (!d || (!d.moved && d.anchor === i)) return;
+      d.moved = true;
+      selectWords(d.anchor, i);
+    }),
+    up: useStable((i: number) => {
+      const d = drag.current;
+      if (!d || d.moved) return;
+      drag.current = null;
+      const p = positions[i];
+      if (p) props.onCursor(p[0]);
+      else props.onSelect(null);
+      const word = editor.words[i];
+      if (word?.issue) send({ kind: "selectIssue", id: word.issue });
+      else if (word?.group != null) {
+        const folder = editor.takes[word.group];
+        if (folder) send({ kind: "selectIssue", id: folder.id });
+      }
+    }),
+    play: useStable((i: number) => {
+      const p = positions[i];
+      if (p) send({ kind: "playFrom", seconds: p[0] });
+    }),
+    issue: useStable((id: string) => send({ kind: "selectIssue", id })),
+    mark: useStable((edit: string | null) => props.onMark(edit)),
   };
-  const onEnter = (i: number) => () => {
-    const d = drag.current;
-    if (!d || (!d.moved && d.anchor === i)) return;
-    d.moved = true;
-    selectWords(d.anchor, i);
-  };
-  const onUp = (word: WordView, i: number) => () => {
-    const d = drag.current;
-    if (!d || d.moved) return;
-    drag.current = null;
-    const p = positions[i];
-    if (p) props.onCursor(p[0]);
-    else props.onSelect(null);
-    if (word.issue) send({ kind: "selectIssue", id: word.issue });
-    else if (word.group != null) {
-      const folder = editor.takes[word.group];
-      if (folder) send({ kind: "selectIssue", id: folder.id });
-    }
-  };
+  const stable = useRef(handlers).current;
 
-  const inSelection = (i: number) => {
-    const w = selection?.words;
-    return w ? i >= w[0] && i <= w[1] : false;
-  };
+  // The drawn spans, by word.
+  useLayoutEffect(() => {
+    spans.current = Array.from(box.current?.querySelectorAll<HTMLElement>(".w") ?? []);
+  }, [editor.words]);
+
+  // The selection and the cursor, as classes on the spans.
+  const shown = useRef<{ chosen: [number, number] | null; cur: number | null }>({ chosen: null, cur: null });
+  useLayoutEffect(() => {
+    const all = spans.current;
+    const was = shown.current;
+    if (was.chosen) for (let i = was.chosen[0]; i <= was.chosen[1]; i++) all[i]?.classList.remove("chosen");
+    if (was.cur !== null) all[was.cur]?.classList.remove("cur");
+    const chosen = selection?.words ?? null;
+    if (chosen) for (let i = chosen[0]; i <= chosen[1]; i++) all[i]?.classList.add("chosen");
+    const cur = !props.playing && !selection ? cursorWord : null;
+    if (cur !== null) all[cur]?.classList.add("cur");
+    shown.current = { chosen, cur };
+  });
+
+  // The word being heard, followed on the spans as the playhead moves.
+  useEffect(() => {
+    let heard: number | null = null;
+    const follow = (source: number | null) => {
+      const at = source === null ? null : axis.toAxis(source);
+      const i = at === null ? null : wordAt(positions, at);
+      if (i === heard) return;
+      if (heard !== null) spans.current[heard]?.classList.remove("play");
+      heard = i;
+      if (i !== null) {
+        const span = spans.current[i];
+        span?.classList.add("play");
+        span?.scrollIntoView({ block: "nearest" });
+      }
+    };
+    const stop = onPlayhead(follow);
+    return () => {
+      stop();
+      if (heard !== null) spans.current[heard]?.classList.remove("play");
+    };
+  }, [axis, positions]);
 
   return (
     <div className="script" ref={box}>
-      {editor.words.map((word, i) => {
+      <Words words={editor.words} after={editor.after} on={stable} />
+    </div>
+  );
+}
+
+const Words = memo(function Words({ words, after, on }: { words: WordView[]; after: string; on: ScriptHandlers }) {
+  return (
+    <>
+      {words.map((word, i) => {
         const classes = ["w", `s-${word.state}`];
         if (word.class) classes.push(`c-${word.class}`);
-        if (word.issue && word.issue === editor.selected && word.class !== null) classes.push("sel");
         if (word.wildcard) classes.push("wild");
         if (word.pickup) classes.push("pickup");
-        if (inSelection(i)) classes.push("chosen");
-        if (i === playingWord) classes.push("play");
-        if (i === cursorWord && props.playhead === null && !selection) classes.push("cur");
         return (
           <span key={i}>
             {word.before}
-            {word.mark && <Mark mark={word.mark} onMark={props.onMark} />}
+            {word.mark && <Mark mark={word.mark} onMark={on.mark} />}
             {word.inserted && (
               <span
-                className={`ins ${word.issue === editor.selected ? "sel" : ""} ${word.insertedCut ? "gone" : ""}`}
+                className={`ins ${word.insertedCut ? "gone" : ""}`}
+                data-issue={word.issue ?? undefined}
                 title={word.insertedCut ? `Cut: “${word.inserted}”` : `Added: “${word.inserted}”`}
                 onMouseDown={(e) => {
                   e.preventDefault();
-                  if (word.issue) send({ kind: "selectIssue", id: word.issue });
+                  if (word.issue) on.issue(word.issue);
                 }}
               >
                 {word.inserted}
@@ -484,13 +555,11 @@ function Script(props: {
             )}
             <span
               className={classes.join(" ")}
-              onMouseDown={onDown(i)}
-              onMouseEnter={onEnter(i)}
-              onMouseUp={onUp(word, i)}
-              onDoubleClick={() => {
-                const p = positions[i];
-                if (p) send({ kind: "playFrom", seconds: p[0] });
-              }}
+              data-issue={word.issue && word.class !== null ? word.issue : undefined}
+              onMouseDown={(e) => on.down(i, e)}
+              onMouseEnter={() => on.enter(i)}
+              onMouseUp={() => on.up(i)}
+              onDoubleClick={() => on.play(i)}
               title={word.heard ? `Heard “${word.heard}”` : word.state === "cut" ? "Cut from the edit" : undefined}
             >
               {word.heard !== null && <span className="ghost">{word.heard || "—"}</span>}
@@ -499,8 +568,20 @@ function Script(props: {
           </span>
         );
       })}
-      {editor.after}
-    </div>
+      {after}
+    </>
+  );
+});
+
+/** The time shown in the toolbar: the playhead while playing, the cursor otherwise. */
+function Timecode({ axis, cursor }: { axis: Axis; cursor: number }) {
+  const source = usePlayhead();
+  const playhead = source === null ? null : axis.toAxis(source);
+  return (
+    <span className="timecode">
+      {formatTime(playhead ?? cursor)}
+      <span className="dim"> / {formatTime(axis.duration)}</span>
+    </span>
   );
 }
 
@@ -529,7 +610,7 @@ function Mark({ mark, onMark }: { mark: NonNullable<WordView["mark"]>; onMark: (
   );
 }
 
-function Suggestions({ editor, selected, playing, send }: { editor: EditorView; selected: IssueView | null; playing: boolean; send: Send }) {
+const Suggestions = memo(function Suggestions({ editor, selected, playing, send }: { editor: EditorView; selected: IssueView | null; playing: boolean; send: Send }) {
   const list = useRef<HTMLUListElement>(null);
   useEffect(() => {
     list.current?.querySelector(".issue.sel")?.scrollIntoView({ block: "nearest" });
@@ -560,7 +641,7 @@ function Suggestions({ editor, selected, playing, send }: { editor: EditorView; 
       )}
     </section>
   );
-}
+});
 
 function decided(issue: IssueView): boolean {
   return issue.status ? issue.status !== "open" : issue.resolution !== "open";
@@ -655,7 +736,7 @@ function IssueActions({ issue, playing, send }: { issue: IssueView; playing: boo
   );
 }
 
-function Edits({ edits, focus, onGo, send }: { edits: EditView[]; focus: string | null; onGo: (edit: EditView) => void; send: Send }) {
+const Edits = memo(function Edits({ edits, focus, onGo, send }: { edits: EditView[]; focus: string | null; onGo: (edit: EditView) => void; send: Send }) {
   const list = useRef<HTMLUListElement>(null);
   useEffect(() => {
     list.current?.querySelector(".edit.focus")?.scrollIntoView({ block: "nearest" });
@@ -687,7 +768,7 @@ function Edits({ edits, focus, onGo, send }: { edits: EditView[]; focus: string 
       )}
     </section>
   );
-}
+});
 
 /** Writing the edit, and what to do about everything it cannot fix. */
 function Export({ view, editor, send, onClose }: { view: View; editor: EditorView; send: Send; onClose: () => void }) {

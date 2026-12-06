@@ -288,8 +288,11 @@ kbd {
   box-shadow: 0 0 0 2px rgba(90, 150, 240, 0.55);
 }
 
-/* The cursor: a caret before the word it is in. */
-.w.cur::before {
+/* The cursor: a caret before the word it is in. Every word carries the
+   caret, hidden, so moving the cursor only repaints two words; making the
+   caret's box when a word gets the cursor would lay the whole chapter's
+   text out again on every arrow key. */
+.w::before {
   content: "";
   position: absolute;
   left: -2px;
@@ -297,6 +300,11 @@ kbd {
   bottom: 0.1em;
   width: 2px;
   background: #2f74e6;
+  visibility: hidden;
+}
+
+.w.cur::before {
+  visibility: visible;
   animation: blink 1.1s steps(1) infinite;
 }
 
