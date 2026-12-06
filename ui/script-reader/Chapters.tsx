@@ -21,7 +21,6 @@ function progress(c: Chapter): { fraction: number; text: string } {
 export function Chapters({ view, send, choose }: { view: View; send: Send; choose: (script: boolean) => void }) {
   const now = Date.now() / 1000;
   const chapters = view.chapters;
-  const last = chapters.find((c) => c.exists && c.checked);
   return (
     <>
       <div className="toolbar">
@@ -59,9 +58,9 @@ export function Chapters({ view, send, choose }: { view: View; send: Send; choos
                       >
                         <td>
                           <b>{c.name}</b>
-                          <div className="mono dim">{c.folder}</div>
+                          <div className="hint small">{c.folder}</div>
                         </td>
-                        <td className="mono">{c.checked ? formatTime(c.duration).replace(/\.\d$/, "") : "—"}</td>
+                        <td>{c.checked ? formatTime(c.duration).replace(/\.\d$/, "") : "—"}</td>
                         <td>
                           <div className="meter">
                             <span style={{ width: `${Math.round(p.fraction * 100)}%` }} />
@@ -104,19 +103,6 @@ export function Chapters({ view, send, choose }: { view: View; send: Send; choos
               <h1>New chapter</h1>
               <div className="sub">or drop a recording here</div>
             </section>
-            {last && (
-              <section className="panel metal-inset">
-                <h2>Carry on</h2>
-                <p>
-                  <b>{last.name}</b>
-                  <br />
-                  <span className="hint small">{progress(last).text}</span>
-                </p>
-                <button className="aqua-button primary" onClick={() => send({ kind: "openChapter", path: last.recording })}>
-                  Open
-                </button>
-              </section>
-            )}
           </div>
         </div>
       </div>

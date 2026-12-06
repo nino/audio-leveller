@@ -344,7 +344,7 @@ kbd {
   font-style: italic;
   padding: 1px 3px;
   margin-right: 3px;
-  cursor: pointer;
+  cursor: default;
 }
 
 .ins.gone {
@@ -362,7 +362,7 @@ kbd {
   margin: 0 3px 0 1px;
   padding: 2px 4px;
   border-radius: 7px;
-  cursor: pointer;
+  cursor: default;
   white-space: nowrap;
   color: #fff;
   background: #c2413a;
@@ -397,7 +397,7 @@ kbd {
   margin: 0 3px 0 1px;
   padding: 2px 0;
   border-radius: 7px;
-  cursor: pointer;
+  cursor: default;
   white-space: nowrap;
   color: #6b4f12;
   background: #efe2c4;
@@ -539,7 +539,7 @@ kbd {
   padding: 1px 9px;
   border-radius: 10px;
   border: 1px solid #7a7a7a;
-  cursor: pointer;
+  cursor: default;
   background: linear-gradient(to bottom, #fdfdfd, #e2e2e2);
   box-shadow: 0 1px 1px rgba(0, 0, 0, 0.25);
 }
@@ -570,7 +570,7 @@ kbd {
 
 .issue-line {
   padding: 5px 9px;
-  cursor: pointer;
+  cursor: default;
   display: grid;
   grid-template-columns: 52px minmax(0, 1fr);
   gap: 7px;
@@ -638,7 +638,7 @@ kbd {
   padding: 4px 9px;
   border-bottom: 1px solid rgba(0, 0, 0, 0.1);
   font-size: 12px;
-  cursor: pointer;
+  cursor: default;
 }
 
 .edit:hover {
@@ -660,7 +660,7 @@ kbd {
   border: none;
   background: none;
   color: #888;
-  cursor: pointer;
+  cursor: default;
   padding: 0;
 }
 
@@ -750,7 +750,7 @@ kbd {
   height: 22px;
   border-radius: 3px;
   overflow: hidden;
-  cursor: pointer;
+  cursor: default;
 }
 
 .tl-viewport {
@@ -811,7 +811,7 @@ kbd {
   bottom: 0;
   height: 6px;
   opacity: 0.85;
-  cursor: pointer;
+  cursor: default;
 }
 
 .tl-issue.sel {
@@ -920,7 +920,7 @@ kbd {
 }
 
 .tl-take canvas {
-  cursor: pointer;
+  cursor: default;
 }
 
 .tl-take-name {
@@ -932,7 +932,7 @@ kbd {
   border: none;
   border-radius: 3px;
   padding: 1px 4px;
-  cursor: pointer;
+  cursor: default;
   white-space: nowrap;
 }
 
@@ -968,7 +968,7 @@ kbd {
   border: 1px solid #6b5a8f;
   border-radius: 8px;
   padding: 1px 7px;
-  cursor: pointer;
+  cursor: default;
   white-space: nowrap;
 }
 
@@ -993,7 +993,7 @@ kbd {
 
 .new-chapter {
   min-height: 140px;
-  cursor: pointer;
+  cursor: default;
 }
 
 .chapter-list table {
@@ -1018,10 +1018,6 @@ kbd {
   padding: 8px 10px;
   border-bottom: 1px solid #e4e4e4;
   vertical-align: middle;
-}
-
-.chapter-list tbody tr {
-  cursor: pointer;
 }
 
 .chapter-list tbody tr:hover {
@@ -1052,7 +1048,7 @@ kbd {
   border: none;
   background: none;
   color: #999;
-  cursor: pointer;
+  cursor: default;
   visibility: hidden;
 }
 
