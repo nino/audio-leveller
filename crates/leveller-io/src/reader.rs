@@ -17,6 +17,7 @@ use leveller_reader::ctc::{self, Emissions, Heard};
 use leveller_reader::edit::Decisions;
 use leveller_reader::render;
 use leveller_reader::script::ScriptDoc;
+use leveller_reader::vocabulary;
 use leveller_wav::Audio;
 use serde::{Deserialize, Serialize};
 
@@ -315,7 +316,7 @@ pub fn analyse_recording(
     let e = emissions(recording, &input, progress)?;
     progress(Phase::Aligning, 0.0);
     let doc = ScriptDoc::parse(script);
-    let heard = ctc::greedy(&e);
+    let heard = vocabulary::boost(&e, &ctc::greedy(&e), &vocabulary::rare_words(&doc));
     let levels = frame_levels(&input);
     // Decisions are kept by id, and the ids name groups and words by their
     // place in the script, so they only mean the same thing against the same

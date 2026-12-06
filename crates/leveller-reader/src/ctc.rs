@@ -283,6 +283,43 @@ pub fn spell(token: &str) -> Option<Vec<usize>> {
     token.chars().map(symbol).collect()
 }
 
+/// How much better the greedy reading explains frames `f0..f1` than the
+/// given spelling does, in nats per written letter. Small means the
+/// spelling fits: the analysis asks it about the script's word, to tell a
+/// misreading from the decoder's spelling, and [`crate::vocabulary`] asks it
+/// about the script's rare words, to decide whether to hear one.
+///
+/// Per letter rather than per frame, because most frames of any word are
+/// blanks that both readings share: averaged over frames, "cold" for "old"
+/// would vanish into the silence around it.
+pub fn margin(emissions: &Emissions, f0: usize, f1: usize, spelled: &[Vec<usize>]) -> Option<f32> {
+    let letters: usize = spelled.iter().map(Vec::len).sum();
+    // A little room either side: the pinned span is tight around the letters.
+    let lo = f0.saturating_sub(2);
+    let hi = (f1 + 2).min(emissions.frames);
+    let placed = force_align(emissions, lo, hi, spelled)?;
+    let script_total: f32 = placed.iter().map(|p| p.score * (p.end - p.start) as f32).sum();
+    let best_total: f32 = placed
+        .iter()
+        .map(|p| emissions.clarity(p.start, p.end) * (p.end - p.start) as f32)
+        .sum();
+    // The greedy reading may have put letters outside the script word's own
+    // frames (the "c" of "cold" before the "o" of "old"); count the clearest
+    // frames of the heard word that the forced path spent on blanks. Only the
+    // heard word's own frames: the padding may hold a neighbour's letters.
+    let outside: Vec<f32> = (f0..f1)
+        .filter(|&t| !placed.iter().any(|p| t >= p.start && t < p.end))
+        .map(|t| {
+            let row = emissions.row(t);
+            let best_letter = row[SEPARATOR + 1..].iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            best_letter - row[BLANK]
+        })
+        .filter(|gain| *gain > 0.0)
+        .collect();
+    let missed: f32 = outside.iter().sum();
+    Some(((best_total - script_total).max(0.0) + missed) / letters.max(1) as f32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
