@@ -1,0 +1,861 @@
+//! The model as the webview sees it, and what the webview can send back.
+//!
+//! Everything the frontend draws is worked out here, once: which words carry
+//! which marks, what the edit took out between two words, where each take of
+//! a retake lands in the edit. The frontend keeps only what is fleeting and
+//! local to a gesture (the cursor, a selection, the zoom, a drag in progress)
+//! and sends the decision when the gesture ends.
+//!
+//! Times in the view are times in the recording. The view also carries the
+//! edit as a map ([`Placed`] pieces), and the frontend places what it draws
+//! on whichever timeline is shown with it; a time the frontend sends back is
+//! on that timeline, and the model maps it to the recording.
+
+use leveller_io::reader::{PauseSettings, Project};
+use leveller_reader::analysis::{Class, Divergence, Kind};
+use leveller_reader::edit::{self, EditMap, GroupStatus, Placed, PunchItem, Resolution};
+use leveller_reader::script::ScriptDoc;
+use serde::{Deserialize, Serialize};
+
+use crate::{Chapter, ExportStatus, Hear, Model, Msg, Screen, Status, edit_time_near};
+
+/// Script words in a label before it is cut short.
+const LABEL_WORDS: usize = 6;
+/// Less taken out between two words than this is the edit's own crossfade
+/// margin, not something the person would call a cut.
+const MARK_MIN_SEC: f64 = 0.05;
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct View {
+    pub revision: u64,
+    pub screen: &'static str,
+    pub recording: Option<String>,
+    pub recording_name: Option<String>,
+    pub script: String,
+    pub model_installed: bool,
+    /// An analysis is open, so the setup screen can go back to it.
+    pub has_project: bool,
+    pub status: StatusView,
+    pub notice: Option<String>,
+    pub export: ExportView,
+    pub playing: bool,
+    pub window_active: bool,
+    pub drag_over: bool,
+    pub chapters: Vec<Chapter>,
+    pub editor: Option<EditorView>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum StatusView {
+    Idle,
+    Working { label: &'static str, fraction: f64 },
+    Failed { message: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ExportView {
+    Idle,
+    Working,
+    Done { edited: String, processed: Option<String> },
+    Failed { message: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditorView {
+    /// The recording's length.
+    pub duration: f64,
+    /// The edit's length.
+    pub edit_duration: f64,
+    pub hear: Hear,
+    /// Where each piece of the recording lands in the edit.
+    pub map: Vec<Placed>,
+    /// Stretches of the recording the edit leaves out, for drawing on the
+    /// original.
+    pub removed: Vec<(f64, f64)>,
+    /// Of those, the ones the person cut by hand.
+    pub cuts: Vec<(f64, f64)>,
+    /// How many peaks the shell holds for the recording; the frontend asks
+    /// for them again when this changes.
+    pub envelope: usize,
+    pub model: String,
+    pub word_count: usize,
+    pub words: Vec<WordView>,
+    pub after: String,
+    pub issues: Vec<IssueView>,
+    /// Divergences in the classes filtered out of the list. Their words are
+    /// still marked, and a right-click on one still offers its decisions.
+    pub hidden_issues: Vec<IssueView>,
+    pub selected: Option<String>,
+    pub filters: Vec<FilterView>,
+    pub open: usize,
+    pub resolved: usize,
+    pub takes: Vec<TakeFolder>,
+    pub edits: Vec<EditView>,
+    pub can_undo: bool,
+    pub can_redo: bool,
+    pub punch_list: Vec<PunchItem>,
+    pub script_edits: usize,
+    pub removed_sec: f64,
+    pub unread_words: usize,
+    /// How well the model could hear the recording at all, 0 to 1.
+    pub clarity: f32,
+    pub pause_settings: PauseSettings,
+    /// Long pauses not yet tightened.
+    pub long_pauses: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WordView {
+    pub raw: String,
+    pub before: String,
+    /// "read", "unread" (no pass read it), "cut" (the edit leaves its
+    /// reading out), "issue", "resolved", "retake" (in a comp not yet
+    /// listened to).
+    pub state: &'static str,
+    pub class: Option<Class>,
+    /// What was heard instead, drawn as a ghost above the word.
+    pub heard: Option<String>,
+    /// Words added before this one, as heard.
+    pub inserted: Option<String>,
+    /// And the edit leaves them out.
+    pub inserted_cut: bool,
+    pub issue: Option<String>,
+    pub group: Option<usize>,
+    /// The reading the edit keeps, in the recording.
+    pub span: Option<(f64, f64)>,
+    /// To be recorded again.
+    pub pickup: bool,
+    /// What the edit takes out between the kept word before this one and
+    /// this one.
+    pub mark: Option<MarkView>,
+    /// The pauses just before this word: a long one, a tightened one, or one
+    /// the person added.
+    pub pauses: Vec<PauseView>,
+    pub wildcard: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PauseView {
+    /// "long" (can be tightened), "shortened", "added".
+    pub kind: &'static str,
+    /// How long it is in the edit now.
+    pub seconds: f64,
+    /// How long it was as recorded; for an added pause, nothing.
+    pub was: f64,
+    /// The silence, in the recording.
+    pub start: f64,
+    pub end: f64,
+    /// The edit in the list that made it, when one did.
+    pub edit: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarkView {
+    /// "cut" (by hand), "added" (added words cut), "retake" (earlier takes
+    /// cut), "join" (the comp switches takes).
+    pub kind: &'static str,
+    pub seconds: f64,
+    /// The edit in the list that made it, when one did.
+    pub edit: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IssueView {
+    pub id: String,
+    /// "divergence" or "retake".
+    pub kind: &'static str,
+    pub class: Option<Class>,
+    pub label: String,
+    pub start: f64,
+    pub end: f64,
+    pub from: usize,
+    pub to: usize,
+    pub expected: String,
+    pub heard: String,
+    pub confidence: f32,
+    pub resolution: Resolution,
+    pub status: Option<GroupStatus>,
+    pub why: String,
+    /// Added words, which can be cut.
+    pub can_cut: bool,
+    /// Added words the person can say were a retake after all.
+    pub can_retake: bool,
+    pub group: Option<usize>,
+    /// Open divergences just like this one, itself included, which one
+    /// decision can settle together.
+    pub alike: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FilterView {
+    pub class: Class,
+    pub label: &'static str,
+    pub shown: bool,
+    pub count: usize,
+}
+
+/// A retake as the timeline shows it: every take of its words, lined up
+/// under where the comp puts them in the edit.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TakeFolder {
+    pub group: usize,
+    pub id: String,
+    pub status: GroupStatus,
+    pub label: String,
+    /// Script words `from..to`.
+    pub from: usize,
+    pub to: usize,
+    /// Where the group starts in the edit.
+    pub at: f64,
+    /// Per word, the stretch of the edit it fills, or none where the comp has
+    /// no reading of it (or every take is kept, and there is no comp).
+    pub columns: Vec<Option<(f64, f64)>>,
+    pub lanes: Vec<TakeLane>,
+    /// Per word, the lane the comp takes it from.
+    pub owner: Vec<Option<usize>>,
+    pub suggested: Vec<Option<usize>>,
+    /// Script indices of the first word after each change of take.
+    pub joins: Vec<usize>,
+    pub doubtful: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TakeLane {
+    pub member: usize,
+    pub number: usize,
+    /// Per word, the stretch of the recording this take spent on it, up to
+    /// the next word it read; none where it did not read it.
+    pub reads: Vec<Option<(f64, f64)>>,
+    /// Script indices of words this take misread or skipped.
+    pub misread: Vec<usize>,
+    pub truncated: bool,
+    pub level_offset_db: f32,
+}
+
+/// One thing the person decided, as the list of edits shows it.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditView {
+    pub id: String,
+    /// "cut", "script", "pickup", "takes", "retake", "pause".
+    pub kind: &'static str,
+    pub label: String,
+    /// In the recording.
+    pub at: f64,
+}
+
+/// What a person can do in the window. Times are on the timeline shown;
+/// word indices are script indices, and `take`'s `to` is the last word
+/// taken, not one past it.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum Input {
+    ShowChapters,
+    OpenChapter { path: String },
+    ForgetChapter { path: String },
+    NewChapter,
+    SetScript { text: String },
+    Analyse,
+    EditScript,
+    BackToEditor,
+    SelectIssue { id: Option<String> },
+    #[serde(rename_all = "camelCase")]
+    Step { delta: i32, open_only: bool },
+    Resolve { id: String, resolution: Resolution },
+    ResolveAlike { id: String, resolution: Resolution },
+    MarkRetake { id: String },
+    NotRetake { group: usize },
+    ToggleFilter { class: Class },
+    Take { group: usize, member: usize, from: usize, to: usize },
+    TakeAll { group: usize, member: usize },
+    Nudge { group: usize, at: usize, direction: i32 },
+    ResetGroup { group: usize },
+    SetGroupStatus { group: usize, status: GroupStatus },
+    Hear { hear: Hear },
+    Cut { from: f64, to: f64 },
+    Restore { from: f64, to: f64 },
+    Pickup { from: usize, to: usize },
+    ShortenPause { start: f64, end: f64, keep: Option<f64> },
+    ShortenAllPauses,
+    AddPause { at: f64 },
+    SetPauseSettings { settings: PauseSettings },
+    RemoveEdit { id: String },
+    Undo,
+    Redo,
+    PlayIssue { id: String },
+    PlayFrom { seconds: f64 },
+    PlayRange { from: f64, to: f64 },
+    Stop,
+    Export { level: bool },
+    DismissNotice,
+}
+
+impl From<Input> for Msg {
+    fn from(input: Input) -> Self {
+        match input {
+            Input::ShowChapters => Msg::ShowChapters,
+            Input::OpenChapter { path } => Msg::OpenChapter(path.into()),
+            Input::ForgetChapter { path } => Msg::ForgetChapter(path.into()),
+            Input::NewChapter => Msg::NewChapter,
+            Input::SetScript { text } => Msg::SetScript(text),
+            Input::Analyse => Msg::Analyse,
+            Input::EditScript => Msg::EditScript,
+            Input::BackToEditor => Msg::BackToEditor,
+            Input::SelectIssue { id } => Msg::SelectIssue(id),
+            Input::Step { delta, open_only } => Msg::Step { delta, open_only },
+            Input::Resolve { id, resolution } => Msg::Resolve { id, resolution },
+            Input::ResolveAlike { id, resolution } => Msg::ResolveAlike { id, resolution },
+            Input::MarkRetake { id } => Msg::MarkRetake(id),
+            Input::NotRetake { group } => Msg::NotRetake(group),
+            Input::ToggleFilter { class } => Msg::ToggleFilter(class),
+            Input::Take { group, member, from, to } => Msg::Take { group, member, from, to },
+            Input::TakeAll { group, member } => Msg::TakeAll { group, member },
+            Input::Nudge { group, at, direction } => Msg::Nudge { group, at, direction },
+            Input::ResetGroup { group } => Msg::ResetGroup(group),
+            Input::SetGroupStatus { group, status } => Msg::SetGroupStatus { group, status },
+            Input::Hear { hear } => Msg::Hear(hear),
+            Input::Cut { from, to } => Msg::Cut { from, to },
+            Input::Restore { from, to } => Msg::Restore { from, to },
+            Input::Pickup { from, to } => Msg::Pickup { from, to },
+            Input::ShortenPause { start, end, keep } => Msg::ShortenPause { start, end, keep },
+            Input::ShortenAllPauses => Msg::ShortenAllPauses,
+            Input::AddPause { at } => Msg::AddPause { at },
+            Input::SetPauseSettings { settings } => Msg::SetPauseSettings(settings),
+            Input::RemoveEdit { id } => Msg::RemoveEdit(id),
+            Input::Undo => Msg::Undo,
+            Input::Redo => Msg::Redo,
+            Input::PlayIssue { id } => Msg::PlayIssue(id),
+            Input::PlayFrom { seconds } => Msg::PlayFrom(seconds),
+            Input::PlayRange { from, to } => Msg::PlayRange { from, to },
+            Input::Stop => Msg::Stop,
+            Input::Export { level } => Msg::Export { level },
+            Input::DismissNotice => Msg::DismissNotice,
+        }
+    }
+}
+
+pub(crate) fn build(model: &Model) -> View {
+    let name = |p: &std::path::PathBuf| p.file_name().map(|n| n.to_string_lossy().into_owned());
+    View {
+        revision: model.revision,
+        screen: match model.screen {
+            Screen::Chapters => "chapters",
+            Screen::Setup => "setup",
+            Screen::Editor => "editor",
+        },
+        recording: model.recording.as_ref().map(|p| p.to_string_lossy().into_owned()),
+        recording_name: model.recording.as_ref().and_then(name),
+        script: model.script.clone(),
+        model_installed: model.model_installed,
+        has_project: model.project.is_some(),
+        status: match &model.status {
+            Status::Idle => StatusView::Idle,
+            Status::Working { phase, fraction } => StatusView::Working { label: phase.label(), fraction: *fraction },
+            Status::Failed(message) => StatusView::Failed { message: message.clone() },
+        },
+        notice: model.notice.clone(),
+        export: match &model.export {
+            ExportStatus::Idle => ExportView::Idle,
+            ExportStatus::Working => ExportView::Working,
+            ExportStatus::Done { edited, processed } => ExportView::Done {
+                edited: edited.to_string_lossy().into_owned(),
+                processed: processed.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            },
+            ExportStatus::Failed(message) => ExportView::Failed { message: message.clone() },
+        },
+        playing: model.playing,
+        window_active: model.window_active,
+        drag_over: model.drag_over,
+        chapters: if model.screen == Screen::Chapters { model.chapters.clone() } else { Vec::new() },
+        editor: match (&model.project, &model.doc) {
+            (Some(p), Some(doc)) if model.screen == Screen::Editor => Some(editor(model, p, doc)),
+            _ => None,
+        },
+    }
+}
+
+fn editor(model: &Model, p: &Project, doc: &ScriptDoc) -> EditorView {
+    let a = &p.analysis;
+    let d = &p.decisions;
+    let map = &model.map;
+    let owners = d.owners(a, doc.words.len());
+    let live: Vec<&Divergence> = a.divergences.iter().filter(|x| d.live(a, x, &owners)).collect();
+    let kept = |s: f64, e: f64| map.to_edit((s + e) / 2.0).is_some();
+
+    let mut words: Vec<WordView> = doc
+        .words
+        .iter()
+        .enumerate()
+        .map(|(w, sw)| {
+            let span = owners[w].and_then(|k| a.passes[k].read(w)).map(|r| (r.start, r.end));
+            WordView {
+                raw: sw.raw.clone(),
+                before: sw.before.clone(),
+                state: match span {
+                    None => "unread",
+                    Some((s, e)) if !kept(s, e) => "cut",
+                    Some(_) => "read",
+                },
+                class: None,
+                heard: None,
+                inserted: None,
+                inserted_cut: false,
+                issue: None,
+                group: None,
+                span,
+                pickup: d.pickups.iter().any(|&(f, t)| (f..t).contains(&w)),
+                mark: None,
+                pauses: Vec::new(),
+                wildcard: sw.wildcard,
+            }
+        })
+        .collect();
+    for (k, g) in a.groups.iter().enumerate() {
+        for word in &mut words[g.from..g.to] {
+            word.group = Some(k);
+            if d.status(g) == GroupStatus::Open && word.state == "read" {
+                word.state = "retake";
+            }
+        }
+    }
+    for x in &live {
+        let resolution = d.resolution(&x.id);
+        if resolution == Resolution::Misheard {
+            // Read as written: the words keep their state and lose the
+            // flag, and only the id stays, so a click still finds it.
+            if x.kind != Kind::Insertion {
+                for word in &mut words[x.from..x.to] {
+                    word.issue = Some(x.id.clone());
+                }
+            }
+            continue;
+        }
+        let state = if resolution == Resolution::Open { "issue" } else { "resolved" };
+        match x.kind {
+            Kind::Insertion => {
+                if let Some(word) = words.get_mut(x.from) {
+                    word.inserted = Some(x.heard.clone());
+                    word.inserted_cut = !kept(x.start, x.end);
+                    word.issue.get_or_insert_with(|| x.id.clone());
+                }
+            }
+            Kind::Substitution | Kind::Deletion => {
+                for word in &mut words[x.from..x.to] {
+                    if word.state != "cut" {
+                        word.state = state;
+                    }
+                    word.class = Some(x.class);
+                    word.issue = Some(x.id.clone());
+                    word.pickup |= resolution == Resolution::KeepScript;
+                    if x.kind == Kind::Substitution {
+                        word.heard = Some(x.heard.clone());
+                    }
+                }
+            }
+        }
+    }
+    marks(&mut words, p, map, &owners);
+    pauses(&mut words, p, &model.pauses);
+
+    // How many open divergences share each kind and words, counted once
+    // rather than per issue, which on a long chapter would be quadratic.
+    let mut open_alike: std::collections::HashMap<(Kind, String, String), usize> = std::collections::HashMap::new();
+    for x in &live {
+        if d.resolution(&x.id) == Resolution::Open {
+            *open_alike.entry(crate::alike_key(doc, x)).or_default() += 1;
+        }
+    }
+    let alike = |x: &Divergence| {
+        let open = open_alike.get(&crate::alike_key(doc, x)).copied().unwrap_or(0);
+        open + usize::from(d.resolution(&x.id) != Resolution::Open)
+    };
+    let divergence = |x: &&Divergence| IssueView {
+        id: x.id.clone(),
+        kind: "divergence",
+        class: Some(x.class),
+        label: x.class.label().to_string(),
+        start: x.start,
+        end: x.end,
+        from: x.from,
+        to: x.to,
+        expected: if x.from < x.to { doc.excerpt(x.from, x.to) } else { String::new() },
+        heard: x.heard.clone(),
+        confidence: x.confidence,
+        resolution: d.resolution(&x.id),
+        status: None,
+        why: x.why.clone(),
+        can_cut: x.kind == Kind::Insertion,
+        can_retake: x.kind == Kind::Insertion && x.class != Class::Disfluency,
+        group: None,
+        alike: alike(x),
+    };
+    let (shown, hidden): (Vec<&Divergence>, Vec<&Divergence>) = live.iter().partition(|x| !model.hidden.contains(&x.class));
+    let mut issues: Vec<IssueView> = shown.iter().map(divergence).collect();
+    let hidden_issues: Vec<IssueView> = hidden.iter().map(divergence).collect();
+    for (k, g) in a.groups.iter().enumerate() {
+        let (start, end) = edit::group_region(a, g).unwrap_or((0.0, 0.0));
+        issues.push(IssueView {
+            id: g.id.clone(),
+            kind: "retake",
+            class: None,
+            label: format!("retake · {} takes", g.passes.len()),
+            start,
+            end,
+            from: g.from,
+            to: g.to,
+            expected: doc.excerpt(g.from, g.to),
+            heard: String::new(),
+            confidence: g.confidence,
+            resolution: Resolution::Open,
+            status: Some(d.status(g)),
+            why: g.notes.join(" "),
+            can_cut: false,
+            can_retake: false,
+            group: Some(k),
+            alike: 1,
+        });
+    }
+    issues.sort_by(|x, y| x.start.total_cmp(&y.start));
+
+    let open = issues
+        .iter()
+        .filter(|i| match i.status {
+            Some(s) => s == GroupStatus::Open,
+            None => i.resolution == Resolution::Open,
+        })
+        .count();
+    let filters = Class::ALL
+        .iter()
+        .map(|&class| FilterView {
+            class,
+            label: class.label(),
+            shown: !model.hidden.contains(&class),
+            count: live.iter().filter(|x| x.class == class).count(),
+        })
+        .collect();
+    let script_edits = a
+        .divergences
+        .iter()
+        .filter(|x| d.resolution(&x.id) == Resolution::AcceptRead)
+        .count();
+
+    EditorView {
+        duration: a.duration,
+        edit_duration: map.duration(),
+        hear: model.hear,
+        map: map.placed.clone(),
+        removed: removed(map, a.duration),
+        cuts: d.cuts.clone(),
+        envelope: model.envelope.len(),
+        model: p.model.clone(),
+        word_count: doc.words.len(),
+        words,
+        after: doc.after.clone(),
+        open,
+        resolved: issues.len() - open,
+        issues,
+        hidden_issues,
+        selected: model.selected.clone(),
+        filters,
+        takes: takes(p, doc, map, &owners),
+        edits: edits(p, doc),
+        can_undo: !model.undo.is_empty(),
+        can_redo: !model.redo.is_empty(),
+        punch_list: edit::punch_list(doc, a, d),
+        script_edits,
+        removed_sec: (a.duration - map.duration()).max(0.0),
+        unread_words: a.unread.iter().map(|(x, y)| y - x).sum(),
+        clarity: a.clarity.exp().clamp(0.0, 1.0),
+        pause_settings: model.settings.pauses,
+        long_pauses: model.pauses.iter().filter(|x| x.shortened.is_none()).count(),
+    }
+}
+
+/// The stretches of `0..duration` no piece of the edit plays. Room tone in
+/// an added pause does not count as playing the stretch it came from.
+fn removed(map: &EditMap, duration: f64) -> Vec<(f64, f64)> {
+    let mut kept: Vec<(f64, f64)> = map.placed.iter().filter(|p| p.fill.is_none()).map(|p| (p.start, p.end)).collect();
+    kept.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let mut out = Vec::new();
+    let mut cursor = 0.0;
+    for (s, e) in kept {
+        if s > cursor + 1e-3 {
+            out.push((cursor, s));
+        }
+        cursor = f64::max(cursor, e);
+    }
+    if duration > cursor + 1e-3 {
+        out.push((cursor, duration));
+    }
+    out
+}
+
+/// Mark each kept word with what the edit took out just before it: a cut in
+/// the text is otherwise invisible, and the person needs to see where the
+/// edit joins to judge it.
+fn marks(words: &mut [WordView], p: &Project, map: &EditMap, owners: &[Option<usize>]) {
+    let a = &p.analysis;
+    let d = &p.decisions;
+    let mut previous: Option<(usize, f64)> = None;
+    for w in 0..words.len() {
+        let Some((start, end)) = words[w].span else { continue };
+        if words[w].state == "cut" {
+            continue;
+        }
+        if let Some((pw, prev_end)) = previous {
+            let same_pass = owners[pw] == owners[w];
+            let mark = if same_pass && start >= prev_end {
+                let in_edit = map.to_edit(start).zip(map.to_edit(prev_end)).map_or(0.0, |(b, a)| b - a);
+                // A tightened pause shows as a pause, not as a cut.
+                let tightened: f64 = d
+                    .shortened
+                    .iter()
+                    .filter(|s| s.start >= prev_end - 0.05 && s.end <= start + 0.05)
+                    .map(|s| (s.end - s.start - s.keep).max(0.0))
+                    .sum();
+                let taken = (start - prev_end) - in_edit - tightened;
+                (taken > MARK_MIN_SEC).then(|| {
+                    let between = |x: f64, y: f64| x < start && y > prev_end;
+                    let (kind, edit) = if let Some(i) = d.cuts.iter().position(|&(x, y)| between(x, y)) {
+                        ("cut", Some(format!("cut:{i}")))
+                    } else if let Some(x) = a.divergences.iter().find(|x| {
+                        x.kind == Kind::Insertion && d.resolution(&x.id) == Resolution::Cut && between(x.start, x.end)
+                    }) {
+                        ("added", Some(format!("res:{}", x.id)))
+                    } else if let Some(g) = a.groups.iter().find(|g| (g.from..g.to).contains(&w)) {
+                        ("retake", Some(format!("group:{}", g.id)))
+                    } else {
+                        ("cut", None)
+                    };
+                    MarkView { kind, seconds: taken, edit }
+                })
+            } else {
+                let group = a.groups.iter().find(|g| (g.from..g.to).contains(&w));
+                Some(MarkView { kind: "join", seconds: 0.0, edit: group.map(|g| format!("group:{}", g.id)) })
+            };
+            words[w].mark = mark;
+        }
+        previous = Some((w, end));
+    }
+}
+
+/// Put each pause on the word it comes before: the kept word that starts
+/// first once the silence is over.
+fn pauses(words: &mut [WordView], p: &Project, pauses: &[edit::Pause]) {
+    let mut starts: Vec<(f64, usize)> = words
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| w.state != "cut")
+        .filter_map(|(i, w)| w.span.map(|s| (s.0, i)))
+        .collect();
+    starts.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let word_after = |t: f64| starts.get(starts.partition_point(|s| s.0 < t)).map(|s| s.1);
+    let d = &p.decisions;
+    for x in pauses {
+        let Some(w) = word_after(x.end - 0.05) else { continue };
+        let view = match x.shortened.and_then(|i| d.shortened.get(i).map(|s| (i, s))) {
+            Some((i, s)) => PauseView {
+                kind: "shortened",
+                seconds: s.keep,
+                was: s.end - s.start,
+                start: s.start,
+                end: s.end,
+                edit: Some(format!("pause:{i}")),
+            },
+            None => PauseView { kind: "long", seconds: x.end - x.start, was: x.end - x.start, start: x.start, end: x.end, edit: None },
+        };
+        words[w].pauses.push(view);
+    }
+    for (i, x) in d.added.iter().enumerate() {
+        let Some(w) = word_after(x.at - 1e-3) else { continue };
+        words[w].pauses.push(PauseView {
+            kind: "added",
+            seconds: x.seconds,
+            was: 0.0,
+            start: x.at,
+            end: x.at,
+            edit: Some(format!("added:{i}")),
+        });
+    }
+}
+
+fn takes(p: &Project, doc: &ScriptDoc, map: &EditMap, owners: &[Option<usize>]) -> Vec<TakeFolder> {
+    let a = &p.analysis;
+    let d = &p.decisions;
+    a.groups
+        .iter()
+        .enumerate()
+        .map(|(k, g)| {
+            let status = d.status(g);
+            let owner = d.owner(g);
+            let comped = status != GroupStatus::Rejected;
+            // Each comp word fills the edit from where it starts to where
+            // the next one does, so the columns tile the comp with its
+            // pauses, and a take drawn into them keeps its own pauses too.
+            let starts: Vec<Option<f64>> = (g.from..g.to)
+                .map(|w| {
+                    let r = owners[w].and_then(|o| a.passes[o].read(w))?;
+                    map.to_edit(r.start)
+                })
+                .collect();
+            let columns: Vec<Option<(f64, f64)>> = (g.from..g.to)
+                .enumerate()
+                .map(|(i, w)| {
+                    if !comped {
+                        return None;
+                    }
+                    let start = starts[i]?;
+                    let r = owners[w].and_then(|o| a.passes[o].read(w))?;
+                    let end = starts.get(i + 1).copied().flatten().filter(|&e| e > start).or_else(|| map.to_edit(r.end))?;
+                    Some((start, end.max(start + 0.01)))
+                })
+                .collect();
+            let lanes = g
+                .passes
+                .iter()
+                .enumerate()
+                .map(|(m, &pk)| {
+                    let pass = &a.passes[pk];
+                    TakeLane {
+                        member: m,
+                        number: pass.number,
+                        reads: (g.from..g.to)
+                            .map(|w| {
+                                let r = pass.read(w)?;
+                                let next = pass.read(w + 1).map(|n| n.start).filter(|&n| n > r.end);
+                                Some((r.start, next.unwrap_or(r.end + r.gap_after.min(0.3))))
+                            })
+                            .collect(),
+                        misread: a
+                            .divergences
+                            .iter()
+                            .filter(|x| x.pass == pk && x.kind != Kind::Insertion && x.from >= g.from && x.from < g.to)
+                            .flat_map(|x| x.from..x.to.max(x.from + 1))
+                            .collect(),
+                        truncated: pass.truncated,
+                        level_offset_db: pass.level_offset_db,
+                    }
+                })
+                .collect();
+            let joins = (1..owner.len())
+                .filter(|&i| matches!((owner[i - 1], owner[i]), (Some(x), Some(y)) if x != y))
+                .map(|i| g.from + i)
+                .collect();
+            let at = starts.iter().flatten().copied().fold(f64::INFINITY, f64::min);
+            let at = if at.is_finite() {
+                at
+            } else {
+                edit::group_region(a, g).map_or(0.0, |(s, _)| edit_time_near(map, s))
+            };
+            TakeFolder {
+                group: k,
+                id: g.id.clone(),
+                status,
+                label: short(doc, g.from, g.to),
+                from: g.from,
+                to: g.to,
+                at,
+                columns,
+                lanes,
+                owner,
+                suggested: g.suggested.clone(),
+                joins,
+                doubtful: g.doubtful,
+            }
+        })
+        .collect()
+}
+
+/// Script words as a short quotation.
+///
+/// The script's own quotation marks are trimmed off the ends, because every
+/// label puts the excerpt in quotation marks of its own: Cut ““Slavery,”” is
+/// harder to read than Cut “Slavery,”. Single quotation marks stay, because
+/// they cannot be told from the apostrophe of “the boys’” or “’Tis”.
+fn short(doc: &ScriptDoc, from: usize, to: usize) -> String {
+    let quotes: &[char] = &['"', '“', '”'];
+    if to - from <= LABEL_WORDS {
+        doc.excerpt(from, to).trim_matches(quotes).to_string()
+    } else {
+        format!("{}…", doc.excerpt(from, from + LABEL_WORDS).trim_start_matches(quotes))
+    }
+}
+
+/// Every decision the person made that changes the edit or the script, in
+/// recording order, each with the id that takes it back.
+pub(crate) fn edits(p: &Project, doc: &ScriptDoc) -> Vec<EditView> {
+    let a = &p.analysis;
+    let d = &p.decisions;
+    let owners = d.owners(a, doc.words.len());
+    let mut out = Vec::new();
+    for (i, &(s, e)) in d.cuts.iter().enumerate() {
+        let inside: Vec<usize> = (0..doc.words.len())
+            .filter(|&w| {
+                owners[w].and_then(|k| a.passes[k].read(w)).is_some_and(|r| (r.start + r.end) / 2.0 > s && (r.start + r.end) / 2.0 < e)
+            })
+            .collect();
+        let label = match (inside.first(), inside.last()) {
+            (Some(&f), Some(&l)) => format!("Cut “{}”", short(doc, f, l + 1)),
+            _ => format!("Cut {:.1} s", e - s),
+        };
+        out.push(EditView { id: format!("cut:{i}"), kind: "cut", label, at: s });
+    }
+    for x in &a.divergences {
+        let resolution = d.resolution(&x.id);
+        let expected = || short(doc, x.from, x.to.max(x.from));
+        let (kind, label) = match (resolution, x.kind) {
+            (Resolution::Cut, _) => ("cut", format!("Cut “{}”", x.heard)),
+            (Resolution::AcceptRead, Kind::Deletion) => ("script", format!("Script drops “{}”", expected())),
+            (Resolution::AcceptRead, Kind::Insertion) => ("script", format!("Script adds “{}”", x.heard)),
+            (Resolution::AcceptRead, Kind::Substitution) => ("script", format!("Script reads “{}”", x.heard)),
+            (Resolution::KeepScript, Kind::Insertion) => ("pickup", format!("Pick-up around “{}”", x.heard)),
+            (Resolution::KeepScript, _) => ("pickup", format!("Pick-up “{}”", expected())),
+            (Resolution::Misheard, Kind::Insertion) => ("heard", format!("Not said: “{}”", x.heard)),
+            (Resolution::Misheard, _) => ("heard", format!("Read right: “{}”", expected())),
+            (Resolution::Open | Resolution::Ignore, _) => continue,
+        };
+        out.push(EditView { id: format!("res:{}", x.id), kind, label, at: x.start });
+    }
+    for g in &a.groups {
+        let Some(decision) = d.groups.get(&g.id) else { continue };
+        let changed = d.owner(g) != g.suggested;
+        let label = match (decision.status, changed) {
+            (GroupStatus::Rejected, _) => format!("Kept every take of “{}”", short(doc, g.from, g.to)),
+            (_, true) => format!("Takes changed in “{}”", short(doc, g.from, g.to)),
+            _ => continue,
+        };
+        let at = edit::group_region(a, g).map_or(0.0, |r| r.0);
+        out.push(EditView { id: format!("group:{}", g.id), kind: "takes", label, at });
+    }
+    for (i, &(f, t)) in d.pickups.iter().enumerate() {
+        let at = (f..t).find_map(|w| owners[w].and_then(|k| a.passes[k].read(w))).map_or(0.0, |r| r.start);
+        out.push(EditView { id: format!("pickup:{i}"), kind: "pickup", label: format!("Pick-up “{}”", short(doc, f, t)), at });
+    }
+    for (i, &t) in d.overrides.retakes.iter().enumerate() {
+        out.push(EditView { id: format!("retake:{i}"), kind: "retake", label: "Marked as a retake".into(), at: t });
+    }
+    for (i, x) in d.shortened.iter().enumerate() {
+        let label = format!("Pause {:.1} s → {:.1} s", x.end - x.start, x.keep);
+        out.push(EditView { id: format!("pause:{i}"), kind: "pause", label, at: x.start });
+    }
+    for (i, x) in d.added.iter().enumerate() {
+        let label = format!("Added a {:.1} s pause", x.seconds);
+        out.push(EditView { id: format!("added:{i}"), kind: "pause", label, at: x.at });
+    }
+    for (i, &(t, _)) in d.overrides.not_retakes.iter().enumerate() {
+        out.push(EditView { id: format!("notRetake:{i}"), kind: "retake", label: "Marked as read once".into(), at: t });
+    }
+    out.sort_by(|x, y| x.at.total_cmp(&y.at));
+    out
+}
