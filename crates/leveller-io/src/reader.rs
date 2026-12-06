@@ -130,6 +130,71 @@ pub fn save_project(recording: &Path, project: &Project) -> Result<(), ReaderErr
     std::fs::rename(&partial, &path).map_err(|source| ReaderError::Write { path, source })
 }
 
+/// The recording a `.reader` folder belongs to, so the folder can be opened
+/// as readily as the recording beside it.
+pub fn recording_for(dir: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(dir.join("project.json")).ok()?;
+    #[derive(Deserialize)]
+    struct Named {
+        recording: String,
+    }
+    let named: Named = serde_json::from_str(&text).ok()?;
+    Some(dir.parent()?.join(named.recording))
+}
+
+/// A chapter opened before, newest first in the list.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Recent {
+    pub recording: PathBuf,
+    /// Seconds since 1970.
+    pub opened: u64,
+}
+
+/// How many chapters the list remembers: a book, and then some.
+const RECENT_LIMIT: usize = 40;
+
+/// Where the list of chapters lives: beside the model weights, because it
+/// belongs to this machine rather than to any one book.
+pub fn recents_file() -> PathBuf {
+    leveller_model::registry::model_directory()
+        .parent()
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+        .join("script-reader-recent.json")
+}
+
+pub fn load_recents(file: &Path) -> Vec<Recent> {
+    std::fs::read_to_string(file)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+/// Put a recording at the top of the list, and write the list.
+pub fn remember(file: &Path, recording: &Path, now: u64) -> Result<Vec<Recent>, ReaderError> {
+    let mut list = load_recents(file);
+    list.retain(|r| r.recording != recording);
+    list.insert(0, Recent { recording: recording.to_path_buf(), opened: now });
+    list.truncate(RECENT_LIMIT);
+    save_recents(file, &list)?;
+    Ok(list)
+}
+
+/// Take a recording off the list, and write the list.
+pub fn forget(file: &Path, recording: &Path) -> Result<Vec<Recent>, ReaderError> {
+    let mut list = load_recents(file);
+    list.retain(|r| r.recording != recording);
+    save_recents(file, &list)?;
+    Ok(list)
+}
+
+fn save_recents(file: &Path, list: &[Recent]) -> Result<(), ReaderError> {
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).map_err(|source| ReaderError::Write { path: dir.to_path_buf(), source })?;
+    }
+    let text = serde_json::to_string_pretty(list).map_err(|e| ReaderError::Project(e.to_string()))?;
+    std::fs::write(file, text).map_err(|source| ReaderError::Write { path: file.to_path_buf(), source })
+}
+
 /// The recording as the model wants it: mono, 16 kHz.
 pub fn model_input(audio: &Audio) -> Vec<f32> {
     let mono = audio.signal.to_mono();
@@ -294,6 +359,20 @@ fn read_emissions(path: &Path, fingerprint: u64) -> Option<Emissions> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_chapter_list_keeps_the_newest_first_and_each_once() {
+        let dir = std::env::temp_dir().join(format!("reader-recents-{}", std::process::id()));
+        let file = dir.join("recent.json");
+        let _ = std::fs::remove_file(&file);
+        remember(&file, Path::new("/a/one.wav"), 1).unwrap();
+        remember(&file, Path::new("/a/two.wav"), 2).unwrap();
+        let list = remember(&file, Path::new("/a/one.wav"), 3).unwrap();
+        assert_eq!(list.iter().map(|r| r.opened).collect::<Vec<_>>(), [3, 2]);
+        assert_eq!(load_recents(&file), list);
+        assert_eq!(forget(&file, Path::new("/a/one.wav")).unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("leveller-reader-io-{name}-{}", std::process::id()));

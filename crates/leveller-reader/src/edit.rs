@@ -32,11 +32,15 @@ pub enum Resolution {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum GroupStatus {
+    /// Not looked at yet. The comp is already in the edit: a recording with
+    /// every take left in is never what anyone wants to hear, so a retake's
+    /// comp is the edit's starting point and the person reviews it, rather
+    /// than the recording being the starting point and every retake a chore.
     #[default]
     Open,
-    /// The comp is accepted: the edit keeps only what it takes.
+    /// The person listened and the comp stands.
     Applied,
-    /// Not a retake (a deliberate repetition, say): everything stays.
+    /// Keep every take as recorded (a deliberate repetition, say).
     Rejected,
 }
 
@@ -58,7 +62,99 @@ pub struct Decisions {
     /// these change the analysis itself, which runs again when they do.
     #[serde(default)]
     pub overrides: Overrides,
+    /// Stretches of the recording the person cut by hand, in seconds of the
+    /// recording rather than script words, so a breath, a page turn or half
+    /// a word can go as easily as a sentence.
+    #[serde(default)]
+    pub cuts: Vec<(f64, f64)>,
+    /// Script words `from..to` the person wants recorded again, beyond the
+    /// misreadings they sent to the list.
+    #[serde(default)]
+    pub pickups: Vec<(usize, usize)>,
 }
+
+/// A piece of the edit and where it lands in it: `start..end` of the
+/// recording plays from `at` seconds into the edit.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct Placed {
+    pub start: f64,
+    pub end: f64,
+    pub at: f64,
+}
+
+/// The edit as a map between the recording's time and the edit's.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EditMap {
+    pub placed: Vec<Placed>,
+}
+
+impl EditMap {
+    /// Crossfades overlap neighbouring pieces by milliseconds, which no
+    /// display or cursor can show, so the map ignores them.
+    pub fn new(pieces: &[Piece]) -> Self {
+        let mut at = 0.0;
+        let placed = pieces
+            .iter()
+            .map(|p| {
+                let placed = Placed { start: p.start, end: p.end, at };
+                at += p.end - p.start;
+                placed
+            })
+            .collect();
+        Self { placed }
+    }
+
+    pub fn duration(&self) -> f64 {
+        self.placed.last().map_or(0.0, |p| p.at + p.end - p.start)
+    }
+
+    /// Where a moment of the recording is in the edit, if the edit keeps it.
+    pub fn to_edit(&self, source: f64) -> Option<f64> {
+        self.placed
+            .iter()
+            .find(|p| source >= p.start - 1e-6 && source <= p.end + 1e-6)
+            .map(|p| p.at + (source - p.start).clamp(0.0, p.end - p.start))
+    }
+
+    /// Where a moment of the edit comes from in the recording.
+    pub fn to_source(&self, edit: f64) -> f64 {
+        let p = self.placed.iter().rev().find(|p| p.at <= edit + 1e-9).or(self.placed.first());
+        p.map_or(edit, |p| p.start + (edit - p.at).clamp(0.0, p.end - p.start))
+    }
+
+    /// The stretches of the recording that make up `from..to` of the edit.
+    pub fn sources(&self, from: f64, to: f64) -> Vec<(f64, f64)> {
+        self.placed
+            .iter()
+            .filter_map(|p| {
+                let a = from.max(p.at);
+                let b = to.min(p.at + p.end - p.start);
+                (b > a + 1e-6).then(|| (p.start + a - p.at, p.start + b - p.at))
+            })
+            .collect()
+    }
+
+    /// The pieces that play the edit from `from` seconds on.
+    pub fn from(&self, pieces: &[Piece], from: f64) -> Vec<Piece> {
+        pieces
+            .iter()
+            .zip(&self.placed)
+            .filter(|(_, p)| p.at + p.end - p.start > from)
+            .map(|(piece, p)| {
+                if p.at >= from {
+                    *piece
+                } else {
+                    Piece { start: p.start + from - p.at, lead: 0.0, ..*piece }
+                }
+            })
+            .collect()
+    }
+}
+
+/// How far either edge of a hand cut may move to find a quiet place: less
+/// than a word's own margin, because the person put the edge where they want
+/// it.
+const CUT_WINDOW: f64 = 0.03;
 
 /// A run of words a comp takes from one pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,7 +187,11 @@ const MAX_WINDOW: f64 = 0.4;
 
 impl Decisions {
     pub fn is_empty(&self) -> bool {
-        self.resolutions.is_empty() && self.groups.is_empty() && self.overrides.is_empty()
+        self.resolutions.is_empty()
+            && self.groups.is_empty()
+            && self.overrides.is_empty()
+            && self.cuts.is_empty()
+            && self.pickups.is_empty()
     }
 
     pub fn resolution(&self, id: &str) -> Resolution {
@@ -223,7 +323,7 @@ impl Decisions {
     pub fn pieces(&self, analysis: &Analysis) -> Vec<Piece> {
         let mut replacements: Vec<(f64, f64, Vec<Piece>)> = Vec::new();
         for g in &analysis.groups {
-            if self.status(g) != GroupStatus::Applied {
+            if self.status(g) == GroupStatus::Rejected {
                 continue;
             }
             // The comp goes where the first stretch of the group was; the
@@ -268,7 +368,32 @@ impl Decisions {
             cursor = r1;
         }
         out.push(Piece { start: cursor, end: analysis.duration, lead: 0.0, tail: 0.0 });
-        merge(out)
+        merge(subtract(merge(out), &self.cuts))
+    }
+
+    /// Cut `start..end` of the recording, merged with any cut it touches.
+    pub fn cut(&mut self, start: f64, end: f64) {
+        let (mut a, mut b) = (start.min(end), start.max(end));
+        if b - a < 0.01 {
+            return;
+        }
+        self.cuts.retain(|&(x, y)| {
+            let touches = x <= b && y >= a;
+            if touches {
+                a = a.min(x);
+                b = b.max(y);
+            }
+            !touches
+        });
+        self.cuts.push((a, b));
+        self.cuts.sort_by(|x, y| x.0.total_cmp(&y.0));
+    }
+
+    /// Put back whatever hand cuts overlap `start..end` of the recording.
+    pub fn restore(&mut self, start: f64, end: f64) -> bool {
+        let before = self.cuts.len();
+        self.cuts.retain(|&(x, y)| !(x < end && y > start));
+        self.cuts.len() != before
     }
 
     /// Seconds the edit removes.
@@ -401,6 +526,26 @@ pub fn comp_pieces(analysis: &Analysis, group: &RetakeGroup, owner: &[Option<usi
             })
         })
         .collect()
+}
+
+/// The pieces with the hand cuts taken out of them.
+fn subtract(pieces: Vec<Piece>, cuts: &[(f64, f64)]) -> Vec<Piece> {
+    let mut out = Vec::new();
+    for p in pieces {
+        let mut rest = Some(p);
+        for &(a, b) in cuts {
+            let Some(r) = rest else { break };
+            if b <= r.start || a >= r.end {
+                continue;
+            }
+            if a > r.start {
+                out.push(Piece { end: a, tail: CUT_WINDOW, ..r });
+            }
+            rest = (b < r.end).then_some(Piece { start: b, lead: CUT_WINDOW, ..r });
+        }
+        out.extend(rest);
+    }
+    out
 }
 
 /// Join pieces that continue straight on from each other.
@@ -575,7 +720,26 @@ pub struct PunchItem {
 }
 
 pub fn punch_list(script: &ScriptDoc, analysis: &Analysis, decisions: &Decisions) -> Vec<PunchItem> {
-    analysis
+    let owners = decisions.owners(analysis, script.words.len());
+    let span = |from: usize, to: usize| -> (f64, f64) {
+        let read = |w: usize| owners.get(w).copied().flatten().and_then(|k| analysis.passes[k].read(w));
+        let a = (from..to).find_map(read).map_or(0.0, |r| r.start);
+        let b = (from..to).rev().find_map(read).map_or(a, |r| r.end);
+        (a, b)
+    };
+    let picked = decisions.pickups.iter().map(|&(from, to)| {
+        let (start, end) = span(from, to);
+        PunchItem {
+            id: format!("pickup-{from}-{to}"),
+            from,
+            to,
+            text: script.excerpt(from, to),
+            start,
+            end,
+            class: Class::Misreading,
+        }
+    });
+    let mut out: Vec<PunchItem> = analysis
         .divergences
         .iter()
         .filter(|d| decisions.resolution(&d.id) == Resolution::KeepScript)
@@ -602,7 +766,10 @@ pub fn punch_list(script: &ScriptDoc, analysis: &Analysis, decisions: &Decisions
                 class: d.class,
             }
         })
-        .collect()
+        .collect();
+    out.extend(picked);
+    out.sort_by(|a, b| a.from.cmp(&b.from));
+    out
 }
 
 #[cfg(test)]
@@ -646,12 +813,13 @@ mod tests {
     }
 
     #[test]
-    fn an_applied_group_keeps_only_its_comp() {
+    fn a_retake_is_comped_until_the_person_keeps_every_take() {
         let (_, a) = analyse_said(SENTENCE, SAID);
         let g = &a.groups[0];
         let mut d = Decisions::default();
-        assert_eq!(d.pieces(&a).len(), 1, "nothing applied, nothing cut");
-        d.set_status(g, GroupStatus::Applied);
+        d.set_status(g, GroupStatus::Rejected);
+        assert_eq!(d.pieces(&a).len(), 1, "every take kept, nothing cut");
+        d.set_status(g, GroupStatus::Open);
         let pieces = d.pieces(&a);
         let kept: f64 = pieces.iter().map(|p| p.end - p.start).sum();
         let pass = |k: usize| &a.passes[k];
@@ -681,6 +849,39 @@ mod tests {
             "the second sentence stays in the edit: {pieces:?}"
         );
         assert_eq!(group_cuts(&a, g).len(), 2, "two stretches, with the second sentence between them");
+    }
+
+    #[test]
+    fn a_hand_cut_comes_out_of_the_edit_and_can_be_put_back() {
+        let (_, a) = analyse_said("The cat sat on the mat.", "the cat sat on the mat");
+        let mut d = Decisions::default();
+        let whole = d.pieces(&a);
+        assert_eq!(whole.len(), 1);
+        d.cut(0.5, 0.9);
+        d.cut(0.8, 1.2);
+        assert_eq!(d.cuts, [(0.5, 1.2)], "touching cuts merge");
+        let pieces = d.pieces(&a);
+        assert_eq!(pieces.len(), 2);
+        assert!((pieces[0].end - 0.5).abs() < 1e-9 && (pieces[1].start - 1.2).abs() < 1e-9);
+        assert!((d.removed(&a) - 0.7).abs() < 1e-6);
+        assert!(d.restore(1.0, 1.1));
+        assert_eq!(d.pieces(&a), whole);
+    }
+
+    #[test]
+    fn the_edit_map_runs_both_ways() {
+        let pieces = [
+            Piece { start: 0.0, end: 2.0, lead: 0.0, tail: 0.0 },
+            Piece { start: 5.0, end: 6.0, lead: 0.0, tail: 0.0 },
+        ];
+        let map = EditMap::new(&pieces);
+        assert_eq!(map.duration(), 3.0);
+        assert_eq!(map.to_edit(5.5), Some(2.5));
+        assert_eq!(map.to_edit(3.0), None, "cut");
+        assert_eq!(map.to_source(2.5), 5.5);
+        assert_eq!(map.sources(1.5, 2.5), [(1.5, 2.0), (5.0, 5.5)]);
+        let rest = map.from(&pieces, 2.5);
+        assert_eq!(rest, [Piece { start: 5.5, end: 6.0, lead: 0.0, tail: 0.0 }]);
     }
 
     #[test]
