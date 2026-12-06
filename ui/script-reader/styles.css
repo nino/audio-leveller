@@ -215,10 +215,15 @@ kbd {
   cursor: text;
 }
 
+/* Words are marked with underlines, not bottom borders: a border on a
+   highlighted word curls up at the ends wherever the highlight is rounded,
+   and an underline sits on the baseline as type does. */
 .w {
   padding: 1px 0;
-  border-radius: 2px;
   position: relative;
+  text-decoration-thickness: 2px;
+  text-underline-offset: 4px;
+  text-decoration-skip-ink: none;
 }
 
 .w.s-unread {
@@ -230,6 +235,7 @@ kbd {
   color: #9a9a9a;
   text-decoration: line-through;
   text-decoration-color: rgba(194, 65, 58, 0.7);
+  text-decoration-thickness: auto;
 }
 
 .w:hover {
@@ -237,24 +243,26 @@ kbd {
 }
 
 .w.wild {
-  border-bottom: 1px dashed rgba(0, 0, 0, 0.3);
+  text-decoration: underline dashed rgba(0, 0, 0, 0.3);
+  text-decoration-thickness: 1px;
 }
 
 .w.s-issue.c-misreading,
 .w.s-issue.c-minor,
 .w.s-issue.c-uncertain {
-  border-bottom: 2px solid #d98a12;
+  text-decoration: underline solid #d98a12;
 }
 
 .w.s-issue.c-minor,
 .w.s-issue.c-uncertain {
-  border-bottom-color: #b5b5b5;
+  text-decoration-color: #b5b5b5;
 }
 
 .w.s-issue.c-skip,
 .w.s-issue.c-falseStart {
   text-decoration: line-through;
   text-decoration-color: #c2413a;
+  text-decoration-thickness: auto;
   color: #8d8d8d;
 }
 
@@ -264,11 +272,11 @@ kbd {
 }
 
 .w.s-resolved {
-  border-bottom: 2px solid rgba(60, 150, 70, 0.55);
+  text-decoration: underline solid rgba(60, 150, 70, 0.55);
 }
 
 .w.pickup {
-  border-bottom: 2px dotted #c0392b;
+  text-decoration: underline dotted #c0392b;
 }
 
 .w.chosen {
@@ -278,7 +286,6 @@ kbd {
 .w.sel,
 .ins.sel {
   box-shadow: 0 0 0 2px rgba(90, 150, 240, 0.55);
-  border-radius: 3px;
 }
 
 /* The cursor: a caret before the word it is in. */
@@ -321,19 +328,21 @@ kbd {
 .ins {
   color: #a3160f;
   background: rgba(220, 120, 110, 0.14);
-  border-bottom: 2px solid #c2413a;
+  text-decoration: underline solid #c2413a;
+  text-decoration-thickness: 2px;
+  text-underline-offset: 4px;
+  text-decoration-skip-ink: none;
   font-style: italic;
   padding: 1px 3px;
   margin-right: 3px;
-  border-radius: 2px;
   cursor: pointer;
 }
 
 .ins.gone {
   color: #9a9a9a;
   background: none;
-  border-bottom: none;
   text-decoration: line-through;
+  text-decoration-thickness: auto;
 }
 
 /* Where the edit takes something out, in the text. */
