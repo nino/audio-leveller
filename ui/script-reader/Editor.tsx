@@ -26,7 +26,7 @@ import {
   type WordView,
 } from "./ipc";
 import { typingIn, type Send } from "./App";
-import { onPlayhead, usePlayhead, useStable } from "./live";
+import { currentPlayhead, onPlayhead, usePlayhead, useStable } from "./live";
 import { classColor, formatDuration, formatTime, pluralize } from "./format";
 import { axisOf, nearestOnAxis, wordAt, wordPositions, wordsRange, type Axis } from "./geometry";
 import { folderSpan, Timeline, type Reveal, type Selection } from "./Timeline";
@@ -515,6 +515,8 @@ function Script(props: {
       }
     };
     const stop = onPlayhead(follow);
+    // Straight away too: new words drawn during playback lose the class.
+    follow(currentPlayhead());
     return () => {
       stop();
       if (heard !== null) spans.current[heard]?.classList.remove("play");

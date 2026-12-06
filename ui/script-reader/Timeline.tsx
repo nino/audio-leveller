@@ -224,7 +224,7 @@ export function Timeline(props: Props) {
       </div>
       <div className="tl-body" ref={box}>
         <Overview
-          editor={editor}
+          issues={editor.issues}
           axis={axis}
           envelope={envelope}
           width={width}
@@ -258,7 +258,7 @@ export function Timeline(props: Props) {
 
 /** The whole chapter at a glance, with the part in view boxed. */
 const Overview = memo(function Overview(props: {
-  editor: EditorView;
+  issues: EditorView["issues"];
   axis: Axis;
   envelope: Uint8Array | null;
   width: number;
@@ -266,7 +266,7 @@ const Overview = memo(function Overview(props: {
   to: number;
   onJump: (t: number) => void;
 }) {
-  const { editor, axis, envelope, width, from, to, onJump } = props;
+  const { issues, axis, envelope, width, from, to, onJump } = props;
   const height = 22;
   const duration = Math.max(axis.duration, 0.1);
   const ref = useCanvas(
@@ -282,7 +282,7 @@ const Overview = memo(function Overview(props: {
           ctx.fillRect(px, h / 2 - p, 1, Math.max(1, p * 2));
         }
       }
-      for (const i of editor.issues) {
+      for (const i of issues) {
         const t = axis.toAxis(i.start);
         if (t === null) continue;
         ctx.fillStyle = classColor(i.kind === "retake" ? "retake" : i.class);
@@ -291,7 +291,7 @@ const Overview = memo(function Overview(props: {
     },
     width,
     height,
-    [envelope, axis, editor.issues, duration],
+    [envelope, axis, issues, duration],
   );
   const drag = useRef(false);
   const at = (e: ReactPointerEvent<HTMLDivElement>) =>

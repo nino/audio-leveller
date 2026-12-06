@@ -250,7 +250,9 @@ pub fn emissions(
 /// `decisions`, when given, are the ones to keep: the app passes what it
 /// holds, which is newer than the saved project whenever a save is still on
 /// its way to the disk, and a correction to the retakes is passed in them.
-/// Without them, the saved project's are kept.
+/// The caller vouches that they were made against this script and this
+/// version of the analysis. Without them, the saved project's are kept when
+/// they were.
 pub fn analyse_recording(
     recording: &Path,
     script: &str,

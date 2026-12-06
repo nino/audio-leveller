@@ -76,11 +76,15 @@ export function reuse(previous: View | null, next: View): View {
   if (!a || !b) return next;
   const editor = { ...b } as Record<string, unknown>;
   const old = a as unknown as Record<string, unknown>;
+  let same = Object.keys(old).length === Object.keys(editor).length;
   for (const key of Object.keys(editor)) {
     const value = editor[key];
     if (value !== null && typeof value === "object" && JSON.stringify(value) === JSON.stringify(old[key])) {
       editor[key] = old[key];
     }
+    same &&= editor[key] === old[key];
   }
-  return { ...next, editor: editor as unknown as View["editor"] };
+  // An editor that did not change at all is the old one, so a piece of the
+  // screen memoised on the whole of it holds too.
+  return { ...next, editor: same ? a : (editor as unknown as View["editor"]) };
 }
