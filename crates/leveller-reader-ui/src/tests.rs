@@ -28,15 +28,23 @@ fn project() -> Project {
     }
 }
 
-fn opened() -> Model {
+/// A model with the aligner installed, as on any machine that has checked
+/// a chapter.
+fn ready() -> Model {
     let mut m = Model::new();
+    m.update(Msg::ModelsInstalled(vec![WAV2VEC2_READING.id.to_string()]));
+    m
+}
+
+fn opened() -> Model {
+    let mut m = ready();
     m.update(Msg::Opened { recording: PathBuf::from("/tmp/take.wav"), project: Some(Box::new(project())) });
     m
 }
 
 #[test]
 fn a_new_recording_asks_for_its_script_and_an_old_one_opens_its_project() {
-    let mut m = Model::new();
+    let mut m = ready();
     m.update(Msg::Opened { recording: PathBuf::from("/tmp/new.wav"), project: None });
     assert_eq!(m.view().screen, "setup");
     assert_eq!(m.update(Msg::Analyse), None, "no script yet");
@@ -146,7 +154,7 @@ fn added_words_can_be_called_a_retake_and_a_group_can_be_called_one_reading() {
 
 #[test]
 fn the_window_opens_on_the_chapters_and_lists_them_again_on_the_way_back() {
-    let mut m = Model::new();
+    let mut m = ready();
     assert_eq!(m.view().screen, "chapters");
     let mut m2 = opened();
     assert_eq!(m2.update(Msg::ShowChapters), Some(Effect::ListChapters));
@@ -341,7 +349,7 @@ fn another_recording_does_not_inherit_the_last_chapters_script() {
     assert_eq!(m.view().screen, "setup");
     assert!(m.view().script.is_empty());
     // A script dropped before the recording is kept for it.
-    let mut m = Model::new();
+    let mut m = ready();
     m.update(Msg::SetScript(SCRIPT.into()));
     m.update(Msg::Opened { recording: PathBuf::from("/tmp/next.wav"), project: None });
     assert_eq!(m.view().script, SCRIPT);
@@ -354,7 +362,7 @@ fn long_pauses(m: &Model) -> Vec<(usize, view::PauseView)> {
 
 fn loosely(m: &mut Model) {
     let settings = PauseSettings { longer_than: 0.8, ..PauseSettings::default() };
-    assert_eq!(m.update(Msg::SetPauseSettings(settings)), Some(Effect::SaveSettings(Settings { pauses: settings })));
+    assert_eq!(m.update(Msg::SetPauseSettings(settings)), Some(Effect::SaveSettings(Settings { pauses: settings, ..Settings::default() })));
 }
 
 #[test]
@@ -496,7 +504,7 @@ fn misheard() -> Model {
         analysis,
         ..project()
     };
-    let mut m = Model::new();
+    let mut m = ready();
     m.update(Msg::Opened {
         recording: PathBuf::from("/tmp/take.wav"),
         project: Some(Box::new(project)),
@@ -599,4 +607,65 @@ fn one_decision_settles_every_like_mishearing_but_not_one_already_decided() {
     m.update(Msg::Undo);
     let d = &m.project().unwrap().decisions;
     assert_eq!(d.resolution(&ids[1]), Resolution::Open);
+}
+
+#[test]
+fn a_check_waits_for_the_models_it_needs() {
+    let mut m = Model::new();
+    m.update(Msg::Opened { recording: PathBuf::from("/tmp/new.wav"), project: None });
+    m.update(Msg::SetScript("Hello.".into()));
+    assert!(!m.view().model_installed);
+    assert_eq!(m.update(Msg::Analyse), None, "no aligner");
+    assert!(m.view().notice.is_some());
+    m.update(Msg::ModelsInstalled(vec![WAV2VEC2_READING.id.into()]));
+    assert!(m.view().model_installed);
+    let Some(Effect::Analyse { transcriber, .. }) = m.update(Msg::Analyse) else {
+        panic!("a check with the aligner's own reading");
+    };
+    assert_eq!(transcriber.id, WAV2VEC2_READING.id);
+}
+
+#[test]
+fn a_model_is_downloaded_chosen_and_kept_while_chosen() {
+    use leveller_model::transcriber::PARAKEET_V3;
+    let mut m = ready();
+    let id = PARAKEET_V3.id.to_string();
+    let row = |m: &Model| m.view().models.into_iter().find(|r| r.id == PARAKEET_V3.id).unwrap();
+    assert_eq!(row(&m).state, "missing");
+    assert_eq!(m.update(Msg::ChooseTranscriber(id.clone())), None, "not until it is there");
+
+    assert_eq!(m.update(Msg::DownloadModel(id.clone())), Some(Effect::Download(&PARAKEET_V3)));
+    assert_eq!(m.update(Msg::DownloadModel(id.clone())), None, "once at a time");
+    m.update(Msg::DownloadProgress { id: id.clone(), fraction: 0.5 });
+    assert_eq!((row(&m).state, row(&m).fraction), ("downloading", 0.5));
+    m.update(Msg::Downloaded { id: id.clone(), result: Err("offline".into()) });
+    assert_eq!((row(&m).state, row(&m).error), ("failed", Some("offline".to_string())));
+
+    m.update(Msg::DownloadModel(id.clone()));
+    m.update(Msg::Downloaded { id: id.clone(), result: Ok(()) });
+    assert_eq!(row(&m).state, "installed");
+
+    let Some(Effect::SaveSettings(settings)) = m.update(Msg::ChooseTranscriber(id.clone())) else {
+        panic!("the choice is saved");
+    };
+    assert_eq!(settings.transcriber, id);
+    assert!(row(&m).chosen);
+    assert_eq!(m.update(Msg::RemoveModel(id.clone())), None, "not while chosen");
+    assert_eq!(m.update(Msg::RemoveModel(WAV2VEC2_READING.id.into())), None, "never the aligner");
+
+    m.update(Msg::ChooseTranscriber(WAV2VEC2_READING.id.into()));
+    assert_eq!(m.update(Msg::RemoveModel(id.clone())), Some(Effect::RemoveModel(&PARAKEET_V3)));
+    assert_eq!(row(&m).state, "missing");
+}
+
+#[test]
+fn a_stopped_download_is_forgotten_not_failed() {
+    use leveller_model::transcriber::FLUID_SPEECH_PRO;
+    let mut m = ready();
+    let id = FLUID_SPEECH_PRO.id.to_string();
+    m.update(Msg::DownloadModel(id.clone()));
+    assert_eq!(m.update(Msg::CancelDownload(id.clone())), Some(Effect::CancelDownload(&FLUID_SPEECH_PRO)));
+    m.update(Msg::Downloaded { id: id.clone(), result: Err("stopped".into()) });
+    let row = m.view().models.into_iter().find(|r| r.id == FLUID_SPEECH_PRO.id).unwrap();
+    assert_eq!(row.state, "missing");
 }

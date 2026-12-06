@@ -17,7 +17,8 @@ use leveller_reader::edit::{self, EditMap, GroupStatus, Placed, PunchItem, Resol
 use leveller_reader::script::ScriptDoc;
 use serde::{Deserialize, Serialize};
 
-use crate::{Chapter, ExportStatus, Hear, Model, Msg, Screen, Status, edit_time_near};
+use crate::{Chapter, ExportStatus, Fetch, Hear, Model, Msg, Screen, Status, edit_time_near};
+use leveller_model::transcriber::{TRANSCRIBERS, WAV2VEC2_READING, transcriber};
 
 /// Script words in a label before it is cut short.
 const LABEL_WORDS: usize = 6;
@@ -33,7 +34,9 @@ pub struct View {
     pub recording: Option<String>,
     pub recording_name: Option<String>,
     pub script: String,
+    /// The models a check needs are installed.
     pub model_installed: bool,
+    pub models: Vec<ModelView>,
     /// An analysis is open, so the setup screen can go back to it.
     pub has_project: bool,
     pub status: StatusView,
@@ -44,6 +47,27 @@ pub struct View {
     pub drag_over: bool,
     pub chapters: Vec<Chapter>,
     pub editor: Option<EditorView>,
+}
+
+/// A speech model, as the settings window lists it.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelView {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub maker: &'static str,
+    pub summary: &'static str,
+    pub licence: &'static str,
+    pub source: &'static str,
+    pub bytes: u64,
+    /// "installed", "missing", "downloading" or "failed".
+    pub state: &'static str,
+    pub fraction: f64,
+    pub error: Option<String>,
+    /// Transcribes the next check.
+    pub chosen: bool,
+    /// The aligner, which every check needs whichever model transcribes.
+    pub aligner: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -261,6 +285,11 @@ pub struct EditView {
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Input {
+    OpenSettings,
+    DownloadModel { id: String },
+    CancelDownload { id: String },
+    RemoveModel { id: String },
+    ChooseTranscriber { id: String },
     ShowChapters,
     OpenChapter { path: String },
     ForgetChapter { path: String },
@@ -304,6 +333,11 @@ pub enum Input {
 impl From<Input> for Msg {
     fn from(input: Input) -> Self {
         match input {
+            Input::OpenSettings => Msg::OpenSettings,
+            Input::DownloadModel { id } => Msg::DownloadModel(id),
+            Input::CancelDownload { id } => Msg::CancelDownload(id),
+            Input::RemoveModel { id } => Msg::RemoveModel(id),
+            Input::ChooseTranscriber { id } => Msg::ChooseTranscriber(id),
             Input::ShowChapters => Msg::ShowChapters,
             Input::OpenChapter { path } => Msg::OpenChapter(path.into()),
             Input::ForgetChapter { path } => Msg::ForgetChapter(path.into()),
@@ -345,6 +379,35 @@ impl From<Input> for Msg {
     }
 }
 
+fn models(model: &Model) -> Vec<ModelView> {
+    let chosen = transcriber(&model.settings.transcriber).unwrap_or(&WAV2VEC2_READING).id;
+    TRANSCRIBERS
+        .iter()
+        .map(|t| {
+            let (state, fraction, error) = match model.fetching.get(t.id) {
+                Some(Fetch::Running(f)) => ("downloading", *f, None),
+                Some(Fetch::Failed(message)) => ("failed", 0.0, Some(message.clone())),
+                None if model.installed.contains(t.id) => ("installed", 1.0, None),
+                None => ("missing", 0.0, None),
+            };
+            ModelView {
+                id: t.id,
+                name: t.name,
+                maker: t.maker,
+                summary: t.summary,
+                licence: t.licence,
+                source: t.source,
+                bytes: t.bytes(),
+                state,
+                fraction,
+                error,
+                chosen: t.id == chosen,
+                aligner: t.id == WAV2VEC2_READING.id,
+            }
+        })
+        .collect()
+}
+
 pub(crate) fn build(model: &Model) -> View {
     let name = |p: &std::path::PathBuf| p.file_name().map(|n| n.to_string_lossy().into_owned());
     View {
@@ -357,7 +420,8 @@ pub(crate) fn build(model: &Model) -> View {
         recording: model.recording.as_ref().map(|p| p.to_string_lossy().into_owned()),
         recording_name: model.recording.as_ref().and_then(name),
         script: model.script.clone(),
-        model_installed: model.model_installed,
+        model_installed: model.ready_transcriber().is_some(),
+        models: models(model),
         has_project: model.project.is_some(),
         status: match &model.status {
             Status::Idle => StatusView::Idle,

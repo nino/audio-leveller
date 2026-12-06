@@ -14,12 +14,15 @@
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use leveller_audio::{Clip, Player};
 use leveller_io::reader::{self, Phase};
-use leveller_model::wav2vec2::{self, WAV2VEC2};
+use leveller_io::models;
+use leveller_model::transcriber::{self, TRANSCRIBERS, TranscriberSpec};
 use leveller_reader::edit::{Decisions, PunchItem};
 use leveller_reader::render;
 use leveller_reader_ui::{Chapter, ENVELOPE_SEC, Effect, Input, Model, Msg, Playback, View};
@@ -48,6 +51,8 @@ struct Shell {
     model: Mutex<Model>,
     audio: Mutex<Option<Open>>,
     player: Sender<Sound>,
+    /// The downloads running, by model id, and the switch that stops each.
+    downloads: Mutex<HashMap<&'static str, Arc<AtomicBool>>>,
     /// Counts the plays and stops asked for. A play is rendered on a thread
     /// of its own and only sent to the player if nothing was asked for since,
     /// so a stop, or a later play, is never overtaken by an earlier play that
@@ -110,7 +115,9 @@ fn is_working(app: &AppHandle) -> bool {
 
 fn run(app: &AppHandle, effect: Effect) {
     match effect {
-        Effect::Analyse { recording, script, decisions } => analyse(app.clone(), recording, script, decisions.map(|d| *d)),
+        Effect::Analyse { recording, script, decisions, transcriber } => {
+            analyse(app.clone(), recording, script, decisions.map(|d| *d), transcriber)
+        }
         Effect::Save(project) => {
             // Written here, before the click is answered: a save of a long
             // chapter takes a millisecond or two, and writing in order with
@@ -146,7 +153,105 @@ fn run(app: &AppHandle, effect: Effect) {
                 std::thread::spawn(move || publish(&app, Msg::Notice(format!("Could not save the settings: {e}"))));
             }
         }
+        Effect::Download(spec) => download(app.clone(), spec),
+        Effect::CancelDownload(spec) => {
+            if let Some(cancel) = app.state::<Shell>().downloads.lock().expect("the downloads lock").get(spec.id) {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        }
+        Effect::RemoveModel(spec) => {
+            let app = app.clone();
+            std::thread::spawn(move || {
+                if let Err(e) = models::remove(spec) {
+                    publish(&app, Msg::Notice(format!("Could not remove {}: {e}", spec.name)));
+                }
+                publish(&app, Msg::ModelsInstalled(installed_models()));
+            });
+        }
+        // From a thread: this runs inside a command, and a window built inside
+        // a synchronous command deadlocks on Windows.
+        Effect::OpenSettings => {
+            let app = app.clone();
+            std::thread::spawn(move || open_settings(&app));
+        }
     }
+}
+
+/// The ids of the speech models whose files are all present. Sizes only, so
+/// it is cheap enough to ask whenever a window comes forward.
+fn installed_models() -> Vec<String> {
+    TRANSCRIBERS.iter().filter(|t| transcriber::installed(t)).map(|t| t.id.to_string()).collect()
+}
+
+/// Fetch a model on a thread of its own, reporting progress at most 20 times
+/// a second, as the analysis does.
+fn download(app: AppHandle, spec: &'static TranscriberSpec) {
+    let cancel = Arc::new(AtomicBool::new(false));
+    app.state::<Shell>()
+        .downloads
+        .lock()
+        .expect("the downloads lock")
+        .insert(spec.id, cancel.clone());
+    std::thread::spawn(move || {
+        let last: Mutex<Option<Instant>> = Mutex::new(None);
+        let progress = |done: u64, total: u64| {
+            let mut last = last.lock().expect("the progress lock");
+            if last.is_some_and(|at| at.elapsed() < REPAINT_INTERVAL) {
+                return;
+            }
+            *last = Some(Instant::now());
+            publish(&app, Msg::DownloadProgress { id: spec.id.to_string(), fraction: done as f64 / total.max(1) as f64 });
+        };
+        let result = models::download(spec, &progress, &cancel).map_err(|e| e.to_string());
+        app.state::<Shell>().downloads.lock().expect("the downloads lock").remove(spec.id);
+        publish(&app, Msg::Downloaded { id: spec.id.to_string(), result });
+        publish(&app, Msg::ModelsInstalled(installed_models()));
+    });
+}
+
+/// The settings window: one of it, brought forward if it is open already.
+/// It draws the same view as the main window, from the same model, so a
+/// download started there shows in both.
+fn open_settings(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window(SETTINGS) {
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+        return;
+    }
+    let builder = tauri::WebviewWindowBuilder::new(app, SETTINGS, tauri::WebviewUrl::App("index.html?window=settings".into()))
+        .title("Settings")
+        .inner_size(620.0, 380.0)
+        .resizable(false)
+        .minimizable(false)
+        .maximizable(false)
+        .background_color(tauri::window::Color(0xc3, 0xc3, 0xc3, 0xff));
+    // The same frame as the main window's: the page draws the title strip.
+    #[cfg(target_os = "macos")]
+    let builder = builder.title_bar_style(tauri::TitleBarStyle::Overlay).hidden_title(true);
+    let built = builder.build();
+    match built {
+        #[cfg(target_os = "macos")]
+        Ok(window) => chrome::hide_system_buttons(&window),
+        #[cfg(not(target_os = "macos"))]
+        Ok(_) => {}
+        Err(e) => publish(app, Msg::Notice(format!("Could not open the settings: {e}"))),
+    }
+}
+
+const SETTINGS: &str = "settings";
+
+/// The platform's standard menus, with Settings… in the application menu
+/// where every Mac app has it, on ⌘,.
+fn menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    use tauri::menu::{Menu, MenuItem, MenuItemKind, PredefinedMenuItem};
+    let menu = Menu::default(app)?;
+    let settings = MenuItem::with_id(app, SETTINGS, "Settings…", true, Some("CmdOrCtrl+,"))?;
+    if let Some(MenuItemKind::Submenu(application)) = menu.items()?.first() {
+        // After About and before Services, as AppKit lays it out.
+        application.insert(&PredefinedMenuItem::separator(app)?, 1)?;
+        application.insert(&settings, 2)?;
+    }
+    Ok(menu)
 }
 
 /// Open what was dropped or named, recordings before scripts: a recording
@@ -245,7 +350,7 @@ fn open(app: &AppHandle, path: PathBuf) {
     if let Some(e) = unreadable {
         publish(app, Msg::Notice(format!("The saved project could not be read ({e}), so this opens as a new chapter.")));
     }
-    publish(app, Msg::ModelInstalled(wav2vec2::installed(&WAV2VEC2)));
+    publish(app, Msg::ModelsInstalled(installed_models()));
 
     // The audio is read off the main thread: an hour takes a few seconds.
     let app = app.clone();
@@ -288,7 +393,7 @@ fn audio(app: &AppHandle) -> Option<Arc<Audio>> {
     app.state::<Shell>().audio.lock().expect("the audio lock").as_ref().map(|o| o.audio.clone())
 }
 
-fn analyse(app: AppHandle, recording: PathBuf, script: String, decisions: Option<Decisions>) {
+fn analyse(app: AppHandle, recording: PathBuf, script: String, decisions: Option<Decisions>, transcriber: &'static TranscriberSpec) {
     std::thread::spawn(move || {
         let last: Mutex<Option<Instant>> = Mutex::new(None);
         let progress = |phase: Phase, fraction: f64| {
@@ -305,7 +410,7 @@ fn analyse(app: AppHandle, recording: PathBuf, script: String, decisions: Option
         // A panic must still end the run, or the window would show it
         // working for good and refuse every file after it.
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            reader::analyse_recording(&recording, &script, decisions.clone(), &progress).map_err(|e| e.to_string())
+            reader::analyse_recording(&recording, &script, decisions.clone(), transcriber, &progress).map_err(|e| e.to_string())
         }))
         .unwrap_or_else(|panic| Err(panic_message(panic.as_ref())));
         match result {
@@ -557,6 +662,7 @@ fn main() {
             model: Mutex::new(Model::new()),
             audio: Mutex::new(None),
             player,
+            downloads: Mutex::new(HashMap::new()),
             asked: Mutex::new(0),
         })
         .invoke_handler(tauri::generate_handler![view, send, choose_file, notes, reveal, envelope_bytes])
@@ -565,18 +671,32 @@ fn main() {
             if let Some(window) = app.get_webview_window("main") {
                 chrome::hide_system_buttons(&window);
             }
+            app.set_menu(menu(app.handle())?)?;
             let handle = app.handle().clone();
             std::thread::spawn(move || audio_thread(handle, commands));
             publish(app.handle(), Msg::Settings(reader::load_settings(&reader::settings_file())));
-            publish(app.handle(), Msg::ModelInstalled(wav2vec2::installed(&WAV2VEC2)));
+            publish(app.handle(), Msg::ModelsInstalled(installed_models()));
             publish(app.handle(), Msg::ShowChapters);
             // A file named on the command line, which is also how Windows and
             // Linux hand over a file opened from the file manager.
             open_all(app.handle(), std::env::args_os().skip(1).map(PathBuf::from).collect());
             Ok(())
         })
+        .on_menu_event(|app, event| {
+            if event.id() == SETTINGS {
+                open_settings(app);
+            }
+        })
         .on_window_event(|window, event| {
             let app = window.app_handle();
+            if window.label() == SETTINGS {
+                // Downloads are what it is for; a file dropped on it, or its
+                // focus, says nothing about the chapter.
+                if let WindowEvent::Focused(true) = event {
+                    publish(app, Msg::ModelsInstalled(installed_models()));
+                }
+                return;
+            }
             match event {
                 WindowEvent::DragDrop(DragDropEvent::Enter { paths, .. }) => {
                     let useful = paths.iter().any(|p| is_wav(p) || is_script(p) || is_reader_folder(p));
@@ -589,10 +709,10 @@ fn main() {
                 WindowEvent::DragDrop(DragDropEvent::Leave) => publish(app, Msg::DragOver(false)),
                 WindowEvent::Focused(active) => {
                     publish(app, Msg::WindowActive(*active));
-                    // Cheap, and the weights are usually fetched from a
-                    // terminal while the window waits.
+                    // Cheap, and weights may have been fetched from a
+                    // terminal while the window waited.
                     if *active {
-                        publish(app, Msg::ModelInstalled(wav2vec2::installed(&WAV2VEC2)));
+                        publish(app, Msg::ModelsInstalled(installed_models()));
                     }
                 }
                 _ => {}

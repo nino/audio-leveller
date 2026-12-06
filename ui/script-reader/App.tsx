@@ -19,7 +19,7 @@ import { reuse } from "./live";
 export type Send = (input: Input) => void;
 
 /** The latest view, and a way to send an input and draw its reply. */
-function useShell(): [View | null, Send, (script: boolean) => void] {
+export function useShell(): [View | null, Send, (script: boolean) => void] {
   const [view, setView] = useState<View | null>(null);
   // Replies and events can arrive in either order. Each carries the whole
   // view and the model's revision, so the newest is drawn and an older one
@@ -66,7 +66,7 @@ export function App() {
 
   return (
     <div className={`window ${view?.dragOver ? "drag-over" : ""}`}>
-      <TitleBar name={view?.recordingName ?? null} />
+      <TitleBar title={`Script Reader${view?.recordingName ? ` — ${view.recordingName}` : ""}`} />
       {view && (
         <>
           {view.screen === "chapters" && <Chapters view={view} send={send} choose={choose} />}
@@ -79,7 +79,7 @@ export function App() {
   );
 }
 
-function TitleBar({ name }: { name: string | null }) {
+export function TitleBar({ title }: { title: string }) {
   const window = getCurrentWindow();
   return (
     <div className="titlebar" data-tauri-drag-region>
@@ -89,7 +89,7 @@ function TitleBar({ name }: { name: string | null }) {
         <button className="light green" aria-label="Zoom" onClick={() => void window.toggleMaximize()} />
       </div>
       <span className="title" data-tauri-drag-region>
-        Script Reader{name ? ` — ${name}` : ""}
+        {title}
       </span>
     </div>
   );

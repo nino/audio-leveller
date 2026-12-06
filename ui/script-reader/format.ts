@@ -90,3 +90,9 @@ export function columnAt(columns: ([number, number] | null)[], t: number): numbe
   }
   return null;
 }
+
+/** A download's size, to two figures: "378 MB", "2.7 GB". */
+export function formatBytes(bytes: number): string {
+  if (bytes >= 1e9) return `${(bytes / 1e9).toFixed(1)} GB`;
+  return `${Math.max(1, Math.round(bytes / 1e6))} MB`;
+}

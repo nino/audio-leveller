@@ -29,7 +29,7 @@ pub enum Kind {
 }
 
 /// One file to download.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Download {
     pub name: &'static str,
     pub url: &'static str,
@@ -37,7 +37,7 @@ pub struct Download {
     pub bytes: u64,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TranscriberSpec {
     /// Stable: saved in the settings file.
     pub id: &'static str,
@@ -168,7 +168,7 @@ pub const FLUID_SPEECH_PRO: TranscriberSpec = TranscriberSpec {
     files: &FLUID_PRO_FILES,
     source: "https://huggingface.co/FluidVoice-Labs/fluid-speech-pro",
     licence: "CC-BY-4.0",
-    summary: "Parakeet v3 fine-tuned by FluidVoice: the most accurate open model under 1B. A large download.",
+    summary: "Parakeet v3 fine-tuned by FluidVoice: the most accurate open model under 1B.",
 };
 
 pub const TRANSCRIBERS: [TranscriberSpec; 3] = [WAV2VEC2_READING, PARAKEET_V3, FLUID_SPEECH_PRO];

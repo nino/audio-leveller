@@ -98,10 +98,12 @@ export function Setup({ view, send, choose }: { view: View; send: Send; choose: 
 
       <section className="panel glass analyse-panel">
         {!view.modelInstalled && (
-          <p className="warning">
-            The speech model is not installed yet. Run <span className="figures">cargo xtask fetch-model wav2vec2-base-960h</span>{" "}
-            (378 MB, from Hugging Face) and come back to this window.
-          </p>
+          <div className="acts warning-row">
+            <p className="warning">The speech model is not downloaded yet.</p>
+            <button className="aqua-button" onClick={() => send({ kind: "openSettings" })}>
+              Open Settings…
+            </button>
+          </div>
         )}
         <Status view={view} />
         <div className="acts">

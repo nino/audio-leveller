@@ -206,10 +206,21 @@ fn save_recents(file: &Path, list: &[Recent]) -> Result<(), ReaderError> {
 }
 
 /// The person's settings, the same for every chapter.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
     pub pauses: PauseSettings,
+    /// The id of the model that says which words were heard.
+    pub transcriber: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            pauses: PauseSettings::default(),
+            transcriber: WAV2VEC2.id.to_string(),
+        }
+    }
 }
 
 /// What a long pause is, what to shorten one to, and how long a pause to add.
@@ -528,7 +539,7 @@ mod tests {
         let dir = scratch("settings");
         let file = dir.join("settings.json");
         assert_eq!(load_settings(&file), Settings::default());
-        let settings = Settings { pauses: PauseSettings { longer_than: 1.5, ..PauseSettings::default() } };
+        let settings = Settings { pauses: PauseSettings { longer_than: 1.5, ..PauseSettings::default() }, transcriber: "parakeet-tdt-0.6b-v3".into() };
         save_settings(&file, &settings).unwrap();
         assert_eq!(load_settings(&file), settings);
         std::fs::write(&file, r#"{"pauses":{"shortenTo":0.4}}"#).unwrap();

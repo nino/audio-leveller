@@ -1168,3 +1168,77 @@ body.inactive .toolbar {
   background: rgba(0, 0, 0, 0.45);
   pointer-events: none;
 }
+
+/* ---- settings ---- */
+
+.settings h2 {
+  margin-bottom: 10px;
+}
+
+.small {
+  font-size: 11px;
+}
+
+.error {
+  color: #9b1c1c;
+}
+
+.warning-row .warning {
+  margin: 0;
+}
+
+.model-list {
+  margin-top: 0;
+  padding: 0;
+  overflow: hidden;
+}
+
+.model-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 4px 10px;
+  align-items: start;
+  padding: 11px 14px;
+}
+
+.model-row + .model-row {
+  border-top: 1px solid rgba(60, 80, 120, 0.2);
+}
+
+.model-row input[type="radio"] {
+  margin: 2px 0 0;
+}
+
+.model-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.model-name {
+  margin-bottom: 1px;
+}
+
+.model-action {
+  align-self: center;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  min-width: 120px;
+}
+
+.downloading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.downloading .bar {
+  width: 90px;
+  margin-top: 0;
+}
+
+.downloading .figures {
+  min-width: 30px;
+  text-align: right;
+}
