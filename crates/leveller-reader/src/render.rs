@@ -12,7 +12,9 @@
 //!    segmenter at a much finer grain and with no minimum duration; at the
 //!    segmenter's defaults it would find nothing here.
 //! 2. **Zero crossing.** Within 2 ms, snap to a crossing, which removes most of
-//!    the step a crossfade would otherwise have to hide.
+//!    the step a crossfade would otherwise have to hide. Every cut gets this,
+//!    including the edges with no room to search: the far side of a comp,
+//!    where an added pause opens the recording, and each loop of its tone.
 //! 3. **Crossfade.** Equal-power, 10 ms: short enough not to smear a
 //!    consonant, long enough to kill the click.
 //!
@@ -56,16 +58,27 @@ pub fn render_placed(channels: &[Vec<f32>], sample_rate: u32, pieces: &[Piece]) 
     let length = channels.first().map_or(0, Vec::len);
     let at = |seconds: f64| ((seconds * rate).round().max(0.0) as usize).min(length);
 
+    // An edge that carries straight on from its neighbour is not a cut, and
+    // neither are the recording's own ends; every other edge is, window or
+    // not, and lands on a zero crossing.
+    let continues = |a: &Piece, b: &Piece| (a.end - b.start).abs() < 1e-9;
     let spans: Vec<(usize, usize, Option<f64>)> = pieces
         .iter()
-        .map(|p| {
+        .enumerate()
+        .map(|(i, p)| {
             let mut start = at(p.start);
             let mut end = at(p.end);
+            let cut_before = start > 0 && !(i > 0 && continues(&pieces[i - 1], p));
+            let cut_after = end < length && !pieces.get(i + 1).is_some_and(|next| continues(p, next));
             if p.lead > 0.0 {
                 start = settle(channels, at(p.start - p.lead), start, rate);
+            } else if cut_before {
+                start = settle(channels, start, start, rate);
             }
             if p.tail > 0.0 {
                 end = settle(channels, end, at(p.end + p.tail), rate);
+            } else if cut_after {
+                end = settle(channels, end, end, rate);
             }
             (start, end.max(start), p.fill)
         })
@@ -221,8 +234,27 @@ mod tests {
     }
 
     #[test]
+    fn a_cut_with_no_room_to_move_still_lands_on_a_zero_crossing() {
+        // Crossings a sample or two from where each cut is asked for.
+        let signal: Vec<f32> = (0..3000)
+            .map(|i| {
+                let centre = if i < 1000 { 501.5 } else { 1498.5 };
+                ((i as f32 - centre) * 0.02).sin()
+            })
+            .collect();
+        let (_, placed) = render_placed(std::slice::from_ref(&signal), RATE, &[piece(0.0, 0.5, 0.0, 0.0), piece(1.5, 3.0, 0.0, 0.0)]);
+        let end = ((placed[0].start + placed[0].length) * f64::from(RATE)).round() as usize;
+        let start = (placed[1].start * f64::from(RATE)).round() as usize;
+        assert_eq!((end, start), (502, 1499), "both edges moved onto their crossings");
+        // Its ends are the recording's own, and are left alone.
+        assert_eq!(placed[0].start, 0.0);
+        assert!((placed[1].start + placed[1].length - 3.0).abs() < 1e-9);
+    }
+
+    #[test]
     fn the_places_are_where_the_pieces_landed() {
-        let signal: Vec<f32> = (0..3000).map(|i| ((i as f32) * 0.37).sin()).collect();
+        // No crossings, so the edges stay where they were asked to be.
+        let signal: Vec<f32> = (0..3000).map(|i| if i % 2 == 0 { 0.5 } else { 0.25 }).collect();
         let (out, placed) = render_placed(&[signal], RATE, &[piece(0.0, 0.5, 0.0, 0.0), piece(1.5, 2.0, 0.0, 0.0)]);
         assert_eq!(placed[0], Placed { at: 0.0, start: 0.0, length: 0.5, fill: None });
         // The second fades in over the last 10 ms of the first.
