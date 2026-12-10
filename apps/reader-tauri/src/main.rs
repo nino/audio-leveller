@@ -21,7 +21,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use leveller_audio::{Clip, Player};
 use leveller_io::reader::{self, Phase};
 use leveller_io::models;
-use leveller_model::transcriber::{self, TRANSCRIBERS, TranscriberSpec};
+use leveller_model::transcriber::{self, TRANSCRIBERS, TranscriberSpec, WAV2VEC2_READING};
 use leveller_reader::edit::{Decisions, PunchItem};
 use leveller_reader::render;
 use leveller_reader_ui::{Chapter, ENVELOPE_SEC, Effect, Input, Model, Msg, Playback, View};
@@ -49,6 +49,10 @@ struct Open {
 struct Shell {
     model: Mutex<Model>,
     audio: Mutex<Option<Open>>,
+    /// What the open chapter's analysis is worked out from, kept so that a
+    /// correction to the retakes runs the alignment alone instead of reading
+    /// the recording and its caches again, which is what made it slow.
+    inputs: Mutex<Option<Arc<reader::Inputs>>>,
     player: Sender<Sound>,
     /// The downloads running, by model id, and the switch that stops each.
     downloads: Mutex<Vec<Job>>,
@@ -376,6 +380,7 @@ fn open(app: &AppHandle, path: PathBuf) {
         Err(e) => (None, Some(e)),
     };
     *app.state::<Shell>().audio.lock().expect("the audio lock") = None;
+    *app.state::<Shell>().inputs.lock().expect("the inputs lock") = None;
     app.state::<Shell>().stop();
     // A project from another version of the analysis opens as its script.
     let (project, stale_script) = match project {
@@ -398,9 +403,59 @@ fn open(app: &AppHandle, path: PathBuf) {
     // The audio is read off the main thread: an hour takes a few seconds.
     let app = app.clone();
     std::thread::spawn(move || match reader::read_recording(&path) {
-        Ok(audio) => hold(&app, path, audio),
+        Ok(audio) => {
+            hold(&app, path.clone(), audio);
+            get_ready(&app, &path);
+        }
         Err(e) => eprintln!("reader: {e}"),
     });
+}
+
+/// Work out the open project's analysis inputs from what is cached beside
+/// it, so the first correction to its retakes is as quick as the rest. Only
+/// from the caches: a project whose caches are gone gets its models run when
+/// a correction asks for them, with the progress shown, not unasked here.
+fn get_ready(app: &AppHandle, path: &Path) {
+    let Some(audio) = audio(app) else { return };
+    let wanted = {
+        let shell = app.state::<Shell>();
+        let model = shell.model.lock().expect("the model lock");
+        model
+            .project()
+            .filter(|_| model.recording().map(PathBuf::as_path) == Some(path))
+            .map(|p| (p.script.clone(), transcriber::transcriber(&p.model).unwrap_or(&WAV2VEC2_READING)))
+    };
+    let Some((script, spec)) = wanted else { return };
+    if inputs_for(app, path, &script, spec.id).is_some() {
+        return;
+    }
+    match reader::prepare(path, &audio, &script, spec, &|_, _| {}, false) {
+        Ok(Some(inputs)) => keep_inputs(app, inputs),
+        Ok(None) => {}
+        Err(e) => eprintln!("reader: {e}"),
+    }
+}
+
+/// The kept inputs, if they are the ones an analysis of `script` in
+/// `recording` with `model` starts from.
+fn inputs_for(app: &AppHandle, recording: &Path, script: &str, model: &str) -> Option<Arc<reader::Inputs>> {
+    app.state::<Shell>()
+        .inputs
+        .lock()
+        .expect("the inputs lock")
+        .as_ref()
+        .filter(|i| i.are_for(recording, script, model))
+        .cloned()
+}
+
+/// Keep inputs, unless another recording was opened while they were worked
+/// out.
+fn keep_inputs(app: &AppHandle, inputs: reader::Inputs) {
+    let shell = app.state::<Shell>();
+    let current = shell.model.lock().expect("the model lock").recording().cloned();
+    if current.as_deref() == Some(inputs.recording.as_path()) {
+        *shell.inputs.lock().expect("the inputs lock") = Some(Arc::new(inputs));
+    }
 }
 
 /// Keep the recording for playback and draw its waveform, unless another one
@@ -450,15 +505,29 @@ fn analyse(app: AppHandle, recording: PathBuf, script: String, decisions: Option
             }
             publish(&app, Msg::Progress { phase, fraction });
         };
+        // A correction to the retakes changes only the decisions, so it
+        // starts from the kept inputs when there are any. A fresh check of
+        // the script reads everything again: the caches may have been
+        // replaced, and the time is lost in the listening anyway.
+        let kept = decisions.as_ref().and_then(|_| inputs_for(&app, &recording, &script, transcriber.id));
         // A panic must still end the run, or the window would show it
         // working for good and refuse every file after it.
-        let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            reader::analyse_recording(&recording, &script, decisions.clone(), transcriber, &progress).map_err(|e| e.to_string())
-        }))
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| match &kept {
+            Some(inputs) => reader::analyse_inputs(inputs, decisions.clone()).map(|project| (project, None)),
+            None => reader::analyse_recording(&recording, &script, decisions.clone(), transcriber, &progress).map(
+                |(project, audio, inputs)| {
+                    keep_inputs(&app, inputs);
+                    (project, Some(audio))
+                },
+            ),
+        }
+        .map_err(|e| e.to_string())))
         .unwrap_or_else(|panic| Err(panic_message(panic.as_ref())));
         match result {
             Ok((project, audio)) => {
-                if audio_missing(&app, &recording) {
+                if let Some(audio) = audio
+                    && audio_missing(&app, &recording)
+                {
                     hold(&app, recording, audio);
                 }
                 publish(&app, Msg::Analysed(Ok(Box::new(project))));
@@ -704,6 +773,7 @@ fn main() {
         .manage(Shell {
             model: Mutex::new(Model::new()),
             audio: Mutex::new(None),
+            inputs: Mutex::new(None),
             player,
             downloads: Mutex::new(Vec::new()),
             asked: Mutex::new(0),

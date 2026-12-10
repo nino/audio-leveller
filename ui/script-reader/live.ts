@@ -8,7 +8,10 @@
  *
  * - The playhead is a small store of its own, read only by the few things
  *   that move with it (the timecode, the line on the timeline, the word being
- *   heard), never by the editor as a whole.
+ *   heard), never by the editor as a whole. It is passed on at most once a
+ *   frame, the latest position only: the shell sends it twenty times a
+ *   second whatever the window is doing, and a window that handled every one
+ *   in turn fell further behind the audio with every frame it was slow.
  * - Each view from the shell reuses the parts of the last one that did not
  *   change, so the memoised pieces of the screen see the same arrays and skip
  *   their work.
@@ -32,14 +35,22 @@ export interface Playhead {
 let playhead: Playhead | null = null;
 const listeners = new Set<() => void>();
 let subscribed = false;
+/** The latest position from the shell, not yet passed on. */
+let arrived: Playhead | null | undefined;
 
 function subscribe(listener: () => void): () => void {
   if (!subscribed) {
     // One listener on the shell for the life of the window, fanned out here.
     subscribed = true;
     void shell.onPlayhead((p) => {
-      playhead = p && { source: p[0], into: p[1] };
-      for (const l of listeners) l();
+      const waiting = arrived !== undefined;
+      arrived = p && { source: p[0], into: p[1] };
+      if (waiting) return;
+      requestAnimationFrame(() => {
+        playhead = arrived ?? null;
+        arrived = undefined;
+        for (const l of listeners) l();
+      });
     });
   }
   listeners.add(listener);
@@ -86,8 +97,10 @@ export function useStable<A extends unknown[], R>(f: (...args: A) => R): (...arg
 
 /**
  * `next`, with every part of `previous.editor` that is the same in value put
- * back in place of its copy, so a memo keyed on it holds. Comparing as JSON
- * costs a millisecond or two on a long chapter, far less than drawing the
+ * back in place of its copy, so a memo keyed on it holds. Lists of objects
+ * (the words, the suggestions) are reused item by item too, so a decision
+ * about one word draws that word again and not the chapter. Comparing as
+ * JSON costs a few milliseconds on a long chapter, far less than drawing the
  * script again.
  */
 export function reuse(previous: View | null, next: View): View {
@@ -98,13 +111,25 @@ export function reuse(previous: View | null, next: View): View {
   const old = a as unknown as Record<string, unknown>;
   let same = Object.keys(old).length === Object.keys(editor).length;
   for (const key of Object.keys(editor)) {
-    const value = editor[key];
-    if (value !== null && typeof value === "object" && JSON.stringify(value) === JSON.stringify(old[key])) {
-      editor[key] = old[key];
-    }
+    editor[key] = sameOr(old[key], editor[key]);
     same &&= editor[key] === old[key];
   }
   // An editor that did not change at all is the old one, so a piece of the
   // screen memoised on the whole of it holds too.
   return { ...next, editor: same ? a : (editor as unknown as View["editor"]) };
+}
+
+/** `previous` if it is the same in value as `next`, otherwise `next`, with a list's unchanged items reused. */
+function sameOr(previous: unknown, next: unknown): unknown {
+  if (next === null || typeof next !== "object") return next;
+  if (Array.isArray(next) && Array.isArray(previous)) {
+    let same = next.length === previous.length;
+    const items = next.map((item, i) => {
+      const kept = i < previous.length && JSON.stringify(item) === JSON.stringify(previous[i]) ? previous[i] : item;
+      same &&= kept === previous[i];
+      return kept;
+    });
+    return same ? previous : items;
+  }
+  return JSON.stringify(next) === JSON.stringify(previous) ? previous : next;
 }

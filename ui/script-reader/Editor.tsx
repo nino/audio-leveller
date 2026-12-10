@@ -677,19 +677,51 @@ function Script(props: {
     spans.current = Array.from(box.current?.querySelectorAll<HTMLElement>(".w") ?? []);
   }, [editor.words]);
 
-  // The selection and the cursor, as classes on the spans.
+  // The selection, as classes on the spans, and the cursor, as one caret
+  // placed before its word.
+  const caret = useRef<HTMLDivElement>(null);
   const shown = useRef<{ chosen: [number, number] | null; cur: number | null }>({ chosen: null, cur: null });
+  // The words it was placed among: new words can move it without moving the cursor.
+  const placed = useRef<HTMLElement[]>([]);
+  const placeCaret = useStable(() => {
+    const el = caret.current;
+    const root = box.current;
+    const span = shown.current.cur !== null ? spans.current[shown.current.cur] : undefined;
+    const rect = span?.getClientRects()[0];
+    if (!el || !root || !rect) {
+      if (el) el.style.display = "none";
+      return;
+    }
+    const r = root.getBoundingClientRect();
+    // From a quarter of an em below the word's top to a tenth above its
+    // bottom, as the caret on each word used to be.
+    const em = parseFloat(getComputedStyle(span).fontSize);
+    el.style.display = "";
+    el.style.left = `${rect.left - r.left + root.scrollLeft - root.clientLeft - 2}px`;
+    el.style.top = `${rect.top - r.top + root.scrollTop - root.clientTop + 0.25 * em}px`;
+    el.style.height = `${Math.max(0, rect.height - 0.35 * em)}px`;
+    // Solid as soon as it lands, as a text caret is, then blinking again.
+    for (const a of el.getAnimations()) a.currentTime = 0;
+  });
   useLayoutEffect(() => {
     const all = spans.current;
     const was = shown.current;
     if (was.chosen) for (let i = was.chosen[0]; i <= was.chosen[1]; i++) all[i]?.classList.remove("chosen");
-    if (was.cur !== null) all[was.cur]?.classList.remove("cur");
     const chosen = selection?.words ?? null;
     if (chosen) for (let i = chosen[0]; i <= chosen[1]; i++) all[i]?.classList.add("chosen");
     const cur = !props.playing && !selection ? cursorWord : null;
-    if (cur !== null) all[cur]?.classList.add("cur");
     shown.current = { chosen, cur };
+    if (cur !== was.cur || all !== placed.current) placeCaret();
+    placed.current = all;
   });
+  // A narrower or wider window wraps the lines again.
+  useEffect(() => {
+    const root = box.current;
+    if (!root) return;
+    const observer = new ResizeObserver(() => placeCaret());
+    observer.observe(root);
+    return () => observer.disconnect();
+  }, [placeCaret]);
 
   // The word being heard, followed on the spans as the playhead moves.
   useEffect(() => {
@@ -729,6 +761,7 @@ function Script(props: {
       }}
     >
       <Words words={editor.words} after={editor.after} shortenTo={editor.pauseSettings.shortenTo} on={stable} />
+      <div className="caret" ref={caret} style={{ display: "none" }} />
       {handle && (
         <PauseHandle
           key={handle.pause.start}
@@ -759,6 +792,11 @@ function Script(props: {
   );
 }
 
+/**
+ * The script's words. Each is drawn by a memoised [`Word`], and the view
+ * keeps the objects of words that did not change (see `reuse`), so an edit
+ * draws again only the words it touched, not the chapter.
+ */
 const Words = memo(function Words({
   words,
   after,
@@ -772,48 +810,53 @@ const Words = memo(function Words({
 }) {
   return (
     <>
-      {words.map((word, i) => {
-        const classes = ["w", `s-${word.state}`];
-        if (word.class) classes.push(`c-${word.class}`);
-        if (word.wildcard) classes.push("wild");
-        if (word.pickup) classes.push("pickup");
-        return (
-          <span key={i}>
-            {word.before}
-            {word.pauses.map((p, k) => (
-              <PauseChip key={`${p.kind}${p.start}`} word={i} index={k} pause={p} shortenTo={shortenTo} onPause={on.pause} />
-            ))}
-            {word.mark && <Mark mark={word.mark} onMark={on.mark} />}
-            {word.inserted && (
-              <span
-                className={`ins ${word.insertedCut ? "gone" : ""}`}
-                data-issue={word.issue ?? undefined}
-                title={word.insertedCut ? `Cut: “${word.inserted}”` : `Added: “${word.inserted}”`}
-                onMouseDown={(e) => {
-                  e.preventDefault();
-                  if (e.button === 0 && !e.ctrlKey && word.issue) on.issue(word.issue);
-                }}
-              >
-                {word.inserted}
-              </span>
-            )}
-            <span
-              className={classes.join(" ")}
-              data-issue={word.issue && word.class !== null ? word.issue : undefined}
-              onMouseDown={(e) => on.down(i, e)}
-              onMouseEnter={() => on.enter(i)}
-              onMouseUp={() => on.up(i)}
-              onDoubleClick={() => on.play(i)}
-              title={word.heard ? `Heard “${word.heard}”` : word.state === "cut" ? "Cut from the edit" : undefined}
-            >
-              {word.heard !== null && <span className="ghost">{word.heard || "—"}</span>}
-              {word.raw}
-            </span>
-          </span>
-        );
-      })}
+      {words.map((word, i) => (
+        <Word key={i} word={word} i={i} shortenTo={shortenTo} on={on} />
+      ))}
       {after}
     </>
+  );
+});
+
+const Word = memo(function Word({ word, i, shortenTo, on }: { word: WordView; i: number; shortenTo: number; on: ScriptHandlers }) {
+  const classes = ["w", `s-${word.state}`];
+  if (word.class) classes.push(`c-${word.class}`);
+  if (word.wildcard) classes.push("wild");
+  if (word.pickup) classes.push("pickup");
+  if (word.heard !== null) classes.push("heard");
+  return (
+    <span>
+      {word.before}
+      {word.pauses.map((p, k) => (
+        <PauseChip key={`${p.kind}${p.start}`} word={i} index={k} pause={p} shortenTo={shortenTo} onPause={on.pause} />
+      ))}
+      {word.mark && <Mark mark={word.mark} onMark={on.mark} />}
+      {word.inserted && (
+        <span
+          className={`ins ${word.insertedCut ? "gone" : ""}`}
+          data-issue={word.issue ?? undefined}
+          title={word.insertedCut ? `Cut: “${word.inserted}”` : `Added: “${word.inserted}”`}
+          onMouseDown={(e) => {
+            e.preventDefault();
+            if (e.button === 0 && !e.ctrlKey && word.issue) on.issue(word.issue);
+          }}
+        >
+          {word.inserted}
+        </span>
+      )}
+      <span
+        className={classes.join(" ")}
+        data-issue={word.issue && word.class !== null ? word.issue : undefined}
+        onMouseDown={(e) => on.down(i, e)}
+        onMouseEnter={() => on.enter(i)}
+        onMouseUp={() => on.up(i)}
+        onDoubleClick={() => on.play(i)}
+        title={word.heard ? `Heard “${word.heard}”` : word.state === "cut" ? "Cut from the edit" : undefined}
+      >
+        {word.heard !== null && <span className="ghost">{word.heard || "—"}</span>}
+        {word.raw}
+      </span>
+    </span>
   );
 });
 
