@@ -337,6 +337,13 @@ pub fn route_with(
     restarts(steps, heard, targets, &hints)
 }
 
+/// A first pass shorter than this many words that is followed by a jump back
+/// of more than [`OPENING_JUMP`] tokens to before it is taken for words said
+/// before the script began (see [`unearned_rows`]). Thirty words is longer
+/// than any title or remark, and far shorter than a take worth re-reading.
+const OPENING_PASS: usize = 30;
+const OPENING_JUMP: usize = 50;
+
 /// Whether a heard word is the written one, allowing for the apostrophes
 /// the decoder drops ("im" for "i'm") and, in longer words, a letter or so of
 /// its own spelling.
@@ -357,7 +364,17 @@ pub fn same_word(heard: &str, written: &str) -> bool {
 /// going back reads the words again, near enough as written. A pass where
 /// fewer than half the words routed onto the script are close to it is taken
 /// for words that were not the script, and routed again without the jumps that
-/// let it in. A jump the person forced is left alone.
+/// let it in.
+///
+/// The same goes for a first pass far into the script that is followed by a
+/// jump back to well before it. The route may start anywhere so that an
+/// excerpt routes, but a recording that opens with a few words matching the
+/// script's last line ("please look after this bear", said as a title) and
+/// then goes back to the beginning is not a reader who read the end first: it
+/// is words said before the script began. A long first pass, a whole take
+/// read before a second, keeps its jump.
+///
+/// A jump the person forced is left alone.
 fn unearned_rows(
     steps: &[Step],
     heard: &[&str],
@@ -371,8 +388,13 @@ fn unearned_rows(
     if segments.len() < 2 {
         return Vec::new();
     }
+    let first_jump_to = steps.iter().find_map(|s| match *s {
+        Step::Jump { to, .. } => Some(to),
+        _ => None,
+    });
     let mut rows = Vec::new();
-    for segment in segments {
+    for (k, segment) in segments.into_iter().enumerate() {
+        let mut first_token = usize::MAX;
         let mut reads = 0;
         let mut good = 0;
         let (mut first, mut last) = (usize::MAX, 0);
@@ -381,6 +403,7 @@ fn unearned_rows(
             // lands on is forbidden even when the pass opens with an aside.
             match *step {
                 Step::Read { heard: h, token } => {
+                    first_token = first_token.min(token);
                     first = first.min(h);
                     last = last.max(h);
                     if targets[token].wildcard {
@@ -398,7 +421,10 @@ fn unearned_rows(
                 _ => {}
             }
         }
-        if reads == 0 || good * 2 >= reads {
+        let ahead_of_itself = k == 0
+            && reads < OPENING_PASS
+            && first_jump_to.is_some_and(|to| to + OPENING_JUMP < first_token);
+        if reads == 0 || (good * 2 >= reads && !ahead_of_itself) {
             continue;
         }
         let span = first..=last + 1;
@@ -830,6 +856,33 @@ mod tests {
             "{text}"
         );
         assert!(text.starts_with("+this +is +gonna"), "{text}");
+    }
+
+    #[test]
+    fn a_title_said_before_the_chapter_is_not_a_read_of_its_last_line() {
+        // From the same recording: the title, said before chapter one,
+        // ends with the chapter's last line and was routed onto it, with a
+        // jump back to the start.
+        let mut script: Vec<&str> = ["mister", "and", "missus", "brown", "first", "met", "paddington", "on", "a", "railway", "platform"]
+            .repeat(6);
+        script.extend(["please", "look", "after", "this", "bear", "thank", "you"]);
+        let mut heard = vec!["a", "bear", "called", "paddington", "chapter", "one", "please", "look", "after", "this", "bear"];
+        heard.extend_from_slice(&script);
+        let mut t = targets(&script);
+        for k in 0..66 {
+            t[k].repeated_nearby = true;
+        }
+        let steps = route(&heard, &t, Costs::default());
+        let text = summary(&steps, &heard, &script);
+        assert!(!steps.iter().any(|s| matches!(s, Step::Jump { .. })), "{text}");
+        assert!(text.starts_with("+a +bear +called"), "{text}");
+
+        // A whole take read before a second one keeps its jump.
+        let script = ["the", "cat", "sat", "on", "the", "mat"].repeat(12);
+        let mut heard: Vec<&str> = script[40..].to_vec();
+        heard.extend_from_slice(&script);
+        let steps = route(&heard, &targets(&script), Costs::default());
+        assert!(steps.iter().any(|s| matches!(s, Step::Jump { .. })));
     }
 
     #[test]
