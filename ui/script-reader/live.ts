@@ -45,9 +45,19 @@ function subscribe(listener: () => void): () => void {
     void shell.onPlayhead((p) => {
       const waiting = arrived !== undefined;
       arrived = p && { source: p[0], into: p[1] };
+      // A stop is passed on at once: a window in the background draws no
+      // frames, and its playhead would stay up until it came forward.
+      if (arrived === null) {
+        playhead = null;
+        arrived = undefined;
+        for (const l of listeners) l();
+        return;
+      }
       if (waiting) return;
       requestAnimationFrame(() => {
-        playhead = arrived ?? null;
+        // Passed on already, by a stop that came after it.
+        if (arrived === undefined) return;
+        playhead = arrived;
         arrived = undefined;
         for (const l of listeners) l();
       });

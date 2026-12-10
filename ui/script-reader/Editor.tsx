@@ -681,8 +681,6 @@ function Script(props: {
   // placed before its word.
   const caret = useRef<HTMLDivElement>(null);
   const shown = useRef<{ chosen: [number, number] | null; cur: number | null }>({ chosen: null, cur: null });
-  // The words it was placed among: new words can move it without moving the cursor.
-  const placed = useRef<HTMLElement[]>([]);
   const placeCaret = useStable(() => {
     const el = caret.current;
     const root = box.current;
@@ -711,8 +709,9 @@ function Script(props: {
     if (chosen) for (let i = chosen[0]; i <= chosen[1]; i++) all[i]?.classList.add("chosen");
     const cur = !props.playing && !selection ? cursorWord : null;
     shown.current = { chosen, cur };
-    if (cur !== was.cur || all !== placed.current) placeCaret();
-    placed.current = all;
+    // Every time, not only when the cursor moves: any change to the text
+    // (a pause chip's length, a word cut) can move its word.
+    placeCaret();
   });
   // A narrower or wider window wraps the lines again.
   useEffect(() => {

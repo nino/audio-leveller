@@ -120,7 +120,18 @@ pub enum Effect {
     /// `decisions`, when given, are the ones to keep: the model's own, which
     /// may be newer than the saved project's, with any new corrections to
     /// the retakes in them. None keeps the saved project's.
-    Analyse { recording: PathBuf, script: String, decisions: Option<Box<Decisions>>, transcriber: &'static TranscriberSpec },
+    ///
+    /// `correction` says that only the corrections to the retakes changed,
+    /// so the shell may start from what it kept of the last analysis rather
+    /// than reading the recording again. A check of the script reads it
+    /// again, in case the file changed.
+    Analyse {
+        recording: PathBuf,
+        script: String,
+        decisions: Option<Box<Decisions>>,
+        transcriber: &'static TranscriberSpec,
+        correction: bool,
+    },
     /// Write the project (the person's decisions changed).
     Save(Box<Project>),
     Play(Playback),
@@ -683,7 +694,7 @@ impl Model {
                     .as_ref()
                     .filter(|p| p.script == self.script)
                     .map(|p| Box::new(p.decisions.clone()));
-                Some(Effect::Analyse { recording, script: self.script.clone(), decisions, transcriber: spec })
+                Some(Effect::Analyse { recording, script: self.script.clone(), decisions, transcriber: spec, correction: false })
             }
             Msg::EditScript => {
                 // While an analysis runs it stays the one thing happening:
@@ -1071,7 +1082,7 @@ impl Model {
         let spec = transcriber(&project.model).unwrap_or(&WAV2VEC2_READING);
         self.focus_at = Some(at);
         self.status = Status::Working { phase: Phase::Aligning, fraction: 0.0 };
-        Some(Effect::Analyse { recording, script, decisions: Some(decisions), transcriber: spec })
+        Some(Effect::Analyse { recording, script, decisions: Some(decisions), transcriber: spec, correction: true })
     }
 
     fn resolve(&mut self, id: &str, resolution: Resolution) -> Option<Effect> {

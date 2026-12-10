@@ -118,8 +118,8 @@ fn is_working(app: &AppHandle) -> bool {
 
 fn run(app: &AppHandle, effect: Effect) {
     match effect {
-        Effect::Analyse { recording, script, decisions, transcriber } => {
-            analyse(app.clone(), recording, script, decisions.map(|d| *d), transcriber)
+        Effect::Analyse { recording, script, decisions, transcriber, correction } => {
+            analyse(app.clone(), recording, script, decisions.map(|d| *d), transcriber, correction)
         }
         Effect::Save(project) => {
             // Written here, before the click is answered: a save of a long
@@ -448,12 +448,16 @@ fn inputs_for(app: &AppHandle, recording: &Path, script: &str, model: &str) -> O
         .cloned()
 }
 
-/// Keep inputs, unless another recording was opened while they were worked
-/// out.
+/// Keep inputs, unless they are no longer for the open chapter: another
+/// recording was opened while they were worked out, or the script was
+/// checked again and that analysis kept its own first.
 fn keep_inputs(app: &AppHandle, inputs: reader::Inputs) {
     let shell = app.state::<Shell>();
-    let current = shell.model.lock().expect("the model lock").recording().cloned();
-    if current.as_deref() == Some(inputs.recording.as_path()) {
+    let current = {
+        let model = shell.model.lock().expect("the model lock");
+        model.recording() == Some(&inputs.recording) && model.project().is_none_or(|p| p.script == inputs.script)
+    };
+    if current {
         *shell.inputs.lock().expect("the inputs lock") = Some(Arc::new(inputs));
     }
 }
@@ -491,7 +495,14 @@ fn audio(app: &AppHandle) -> Option<Arc<Audio>> {
     app.state::<Shell>().audio.lock().expect("the audio lock").as_ref().map(|o| o.audio.clone())
 }
 
-fn analyse(app: AppHandle, recording: PathBuf, script: String, decisions: Option<Decisions>, transcriber: &'static TranscriberSpec) {
+fn analyse(
+    app: AppHandle,
+    recording: PathBuf,
+    script: String,
+    decisions: Option<Decisions>,
+    transcriber: &'static TranscriberSpec,
+    correction: bool,
+) {
     std::thread::spawn(move || {
         let last: Mutex<Option<Instant>> = Mutex::new(None);
         let progress = |phase: Phase, fraction: f64| {
@@ -509,7 +520,7 @@ fn analyse(app: AppHandle, recording: PathBuf, script: String, decisions: Option
         // starts from the kept inputs when there are any. A fresh check of
         // the script reads everything again: the caches may have been
         // replaced, and the time is lost in the listening anyway.
-        let kept = decisions.as_ref().and_then(|_| inputs_for(&app, &recording, &script, transcriber.id));
+        let kept = if correction { inputs_for(&app, &recording, &script, transcriber.id) } else { None };
         // A panic must still end the run, or the window would show it
         // working for good and refuse every file after it.
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| match &kept {

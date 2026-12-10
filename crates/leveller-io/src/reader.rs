@@ -495,9 +495,15 @@ pub fn analyse_inputs(inputs: &Inputs, decisions: Option<Decisions>) -> Result<P
     // Decisions are kept by id, and the ids name groups and words by their
     // place in the script, so they only mean the same thing against the same
     // script and the same kind of analysis. Otherwise they start again.
-    // Read only when they are needed: a correction brings its own.
     let decisions = match decisions {
-        Some(decisions) => decisions,
+        Some(decisions) => {
+            // Read only to know that it can be: a damaged project is moved
+            // aside, not written over, whoever's decisions are kept.
+            if project_file(recording).is_file() && load_project(recording).is_err() {
+                set_aside(recording)?;
+            }
+            decisions
+        }
         None => match load_project(recording) {
             Ok(old) => old
                 .filter(|old| old.version == PROJECT_VERSION && old.script == script)
