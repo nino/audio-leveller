@@ -9,10 +9,6 @@
 use crate::ctc::{self, Emissions, Heard};
 use crate::script::spoken_form;
 
-/// Titles a transcriber writes without their full stop, the British way,
-/// which the script's expansion only reads as titles with one.
-const TITLES: [&str; 4] = ["mr", "mrs", "ms", "dr"];
-
 /// A word as a transcriber wrote it, with its time in seconds.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Written {
@@ -44,9 +40,7 @@ const PLACEABLE: f32 = -4.0;
 pub fn heard(emissions: &Emissions, words: &[Written]) -> Vec<Heard> {
     let mut out: Vec<Heard> = Vec::new();
     for (k, w) in words.iter().enumerate() {
-        let bare = w.text.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
-        let text = if TITLES.contains(&bare.as_str()) { format!("{bare}.") } else { w.text.clone() };
-        let (spoken, _) = spoken_form(&text);
+        let (spoken, _) = spoken_form(&w.text);
         let spoken: Vec<String> = spoken.into_iter().filter(|t| ctc::spell(t).is_some()).collect();
         let letters: usize = spoken.iter().map(|t| t.chars().count()).sum();
         if letters == 0 {

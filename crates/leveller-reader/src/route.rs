@@ -18,7 +18,10 @@
 //! The jump cost decides what counts as a retake rather than a few inserted
 //! words. At the defaults a re-read of three words that starts a sentence is
 //! a jump, as is any re-read of four or more; anything shorter is cheaper as
-//! insertions and is reported as a false start. A word the model splits in
+//! insertions. Two checks follow the grid: a shorter re-read of the words
+//! just read is turned into the jump it is ([`restarts`]), and a pass that
+//! is mostly misreadings has its jumps forbidden and is routed again
+//! ([`unearned_rows`]). A word the model splits in
 //! two ("under ground") is joined before routing, in the analysis, or it
 //! would add an insertion to every re-read it falls in.
 //! The plan says this should be calibrated on a labelled recording; until one
@@ -305,7 +308,208 @@ pub fn route(heard: &[&str], targets: &[Target<'_>], costs: Costs) -> Vec<Step> 
 }
 
 /// [`route`], with the person's corrections.
-pub fn route_with(heard: &[&str], targets: &[Target<'_>], costs: Costs, hints: &Hints) -> Vec<Step> {
+pub fn route_with(
+    heard: &[&str],
+    targets: &[Target<'_>],
+    costs: Costs,
+    hints: &Hints,
+) -> Vec<Step> {
+    let mut hints = hints.clone();
+    let mut steps = route_once(heard, targets, costs, &hints);
+    // Each unearned pass forbids its own jumps, so this ends; the bound is
+    // there so that a pathological recording costs a few routes, not one
+    // per pass.
+    for _ in 0..4 {
+        let unearned = unearned_rows(&steps, heard, targets, &hints);
+        if unearned.is_empty() {
+            break;
+        }
+        hints.forbid.extend(unearned);
+        steps = route_once(heard, targets, costs, &hints);
+    }
+    restarts(steps, heard, targets, &hints)
+}
+
+/// Whether a heard word is the written one, allowing for the apostrophes
+/// the decoder drops ("im" for "i'm") and, in longer words, a letter or so of
+/// its own spelling.
+pub fn same_word(heard: &str, written: &str) -> bool {
+    let (a, b) = (heard.replace('\'', ""), written.replace('\'', ""));
+    a == b || (a.len().max(b.len()) >= 5 && distance(&a, &b) <= 0.2)
+}
+
+/// The rows to forbid a jump at, around passes that did not earn theirs.
+///
+/// Starting anywhere in the script is free, and a substitution of a word
+/// that shares a letter or two with the script's costs less than an
+/// insertion. So a long aside said before the first line ("this is gonna be
+/// going straight down the tube…") can cost less read as a sloppy pass over
+/// whatever stretch of the script it most resembles, followed by one jump
+/// back to the real start, than as a dozen added words. The pass that makes
+/// is mostly misreadings, which is not what a retake looks like: a reader
+/// going back reads the words again, near enough as written. A pass where
+/// fewer than half the words routed onto the script are close to it is taken
+/// for words that were not the script, and routed again without the jumps that
+/// let it in. A jump the person forced is left alone.
+fn unearned_rows(
+    steps: &[Step],
+    heard: &[&str],
+    targets: &[Target<'_>],
+    hints: &Hints,
+) -> Vec<usize> {
+    let close = |h: &str, t: &str| {
+        same_word(h, t) || distance(&h.replace('\'', ""), &t.replace('\'', "")) <= 0.34
+    };
+    let segments: Vec<&[Step]> = steps.split(|s| matches!(s, Step::Jump { .. })).collect();
+    if segments.len() < 2 {
+        return Vec::new();
+    }
+    let mut rows = Vec::new();
+    for segment in segments {
+        let mut reads = 0;
+        let mut good = 0;
+        let (mut first, mut last) = (usize::MAX, 0);
+        for step in segment {
+            let h = match *step {
+                Step::Read { heard: h, token } => {
+                    if targets[token].wildcard {
+                        continue;
+                    }
+                    if close(heard[h], targets[token].text) {
+                        good += 1;
+                    }
+                    h
+                }
+                _ => continue,
+            };
+            reads += 1;
+            first = first.min(h);
+            last = last.max(h);
+        }
+        if reads == 0 || good * 2 >= reads {
+            continue;
+        }
+        let span = first..=last + 1;
+        if hints.force.iter().any(|r| span.contains(r)) {
+            continue;
+        }
+        rows.extend(span);
+    }
+    rows
+}
+
+/// Added words that read again, near enough as written, the words just
+/// before where reading carries on, turned into the backward jump they are.
+///
+/// The jump's fixed cost keeps the router from reading a recording full of
+/// stammers as a string of retakes, and so a re-read of two or three words
+/// mid-sentence ("I'm a… I'm a very rare sort of bear") comes out of the
+/// grid as added words. But a run of added words that is exactly the
+/// words just read, picked up where it left off, has only one reading: the
+/// reader went back. Any words before the repeat that are not part of it
+/// (the "the" of "took the… mister bucket took his hat") stay added, as the
+/// false start they are. One word said twice is left as added words: that
+/// is a stammer, and a one-word pass would be a cut mid-phrase for nothing.
+fn restarts(steps: Vec<Step>, heard: &[&str], targets: &[Target<'_>], hints: &Hints) -> Vec<Step> {
+    let mut out: Vec<Step> = Vec::with_capacity(steps.len());
+    let mut k = 0;
+    while k < steps.len() {
+        if !matches!(steps[k], Step::Insert { .. }) {
+            out.push(steps[k]);
+            k += 1;
+            continue;
+        }
+        let mut end = k;
+        while end < steps.len() && matches!(steps[end], Step::Insert { .. }) {
+            end += 1;
+        }
+        let run: Vec<usize> = steps[k..end]
+            .iter()
+            .map(|s| match *s {
+                Step::Insert { heard: h } => h,
+                _ => unreachable!("the run holds only insertions"),
+            })
+            .collect();
+        let resumes = match (out.last(), steps.get(end)) {
+            (Some(&Step::Read { token: before, .. }), Some(&Step::Read { token: next, .. }))
+                if next == before + 1 =>
+            {
+                Some(next)
+            }
+            _ => None,
+        };
+        let repeat = resumes.and_then(|next| {
+            (0..run.len().saturating_sub(1)).find_map(|offset| {
+                let words = &run[offset..];
+                let n = words.len();
+                let fits = n <= next
+                    && !hints.forbid.contains(&words[0])
+                    && words.iter().zip(&targets[next - n..next]).all(|(&h, t)| {
+                        !t.wildcard && !is_filler(heard[h]) && same_word(heard[h], t.text)
+                    });
+                fits.then_some((offset, next))
+            })
+        });
+        // The grid may just as well have put the first reading among the
+        // added words and the second on the script: the same repeat, seen
+        // from its other end.
+        let ahead = || {
+            let Some(&Step::Read { token: next, .. }) = steps.get(end) else {
+                return None;
+            };
+            (0..run.len().saturating_sub(1)).find_map(|offset| {
+                let words = &run[offset..];
+                let n = words.len();
+                let reread = steps.get(end..end + n)?;
+                let fits = next + n <= targets.len()
+                    && !hints.forbid.contains(&(words[n - 1] + 1))
+                    && reread
+                        .iter()
+                        .zip(next..)
+                        .all(|(s, token)| matches!(*s, Step::Read { token: t, .. } if t == token))
+                    && words.iter().zip(&targets[next..next + n]).all(|(&h, t)| {
+                        !t.wildcard && !is_filler(heard[h]) && same_word(heard[h], t.text)
+                    });
+                fits.then_some((offset, next))
+            })
+        };
+        match (repeat, repeat.is_none().then(ahead).flatten()) {
+            (Some((offset, next)), _) => {
+                let n = run.len() - offset;
+                out.extend(run[..offset].iter().map(|&h| Step::Insert { heard: h }));
+                out.push(Step::Jump {
+                    from: next,
+                    to: next - n,
+                });
+                out.extend(
+                    run[offset..]
+                        .iter()
+                        .zip(next - n..)
+                        .map(|(&h, token)| Step::Read { heard: h, token }),
+                );
+            }
+            (None, Some((offset, next))) => {
+                let n = run.len() - offset;
+                out.extend(run[..offset].iter().map(|&h| Step::Insert { heard: h }));
+                out.extend(
+                    run[offset..]
+                        .iter()
+                        .zip(next..)
+                        .map(|(&h, token)| Step::Read { heard: h, token }),
+                );
+                out.push(Step::Jump {
+                    from: next + n,
+                    to: next,
+                });
+            }
+            (None, None) => out.extend_from_slice(&steps[k..end]),
+        }
+        k = end;
+    }
+    out
+}
+
+fn route_once(heard: &[&str], targets: &[Target<'_>], costs: Costs, hints: &Hints) -> Vec<Step> {
     let n = heard.len();
     let m = targets.len();
     if n == 0 {
@@ -442,23 +646,60 @@ mod tests {
     }
 
     #[test]
-    fn the_person_can_force_a_short_retake_or_forbid_a_long_one() {
+    fn the_person_can_force_a_retake_or_forbid_one() {
         let script = ["so", "mister", "bucket", "took", "his", "hat", "off"];
-        // "so mister bucket took the / mister bucket took his hat off":
-        // too short a re-read, mid-sentence, to be worth a jump on its own.
-        let heard = ["so", "mister", "bucket", "took", "the", "mister", "bucket", "took", "his", "hat", "off"];
+        // "so mister bucket took the / mister bucket took his hat off".
+        let heard = [
+            "so", "mister", "bucket", "took", "the", "mister", "bucket", "took", "his", "hat",
+            "off",
+        ];
         let t = targets(&script);
-        let plain = route(&heard, &t, Costs::default());
-        assert!(!plain.iter().any(|s| matches!(s, Step::Jump { .. })), "{}", summary(&plain, &heard, &script));
-        let forced = route_with(&heard, &t, Costs::default(), &Hints { force: vec![5], forbid: vec![] });
-        assert_eq!(summary(&forced, &heard, &script), "so mister bucket took +the <4:1 mister bucket took his hat off");
+        let forced = route_with(
+            &heard,
+            &t,
+            Costs::default(),
+            &Hints {
+                force: vec![5],
+                forbid: vec![],
+            },
+        );
+        assert_eq!(
+            summary(&forced, &heard, &script),
+            "so mister bucket took +the <4:1 mister bucket took his hat off"
+        );
+        let kept = route_with(
+            &heard,
+            &t,
+            Costs::default(),
+            &Hints {
+                force: vec![],
+                forbid: vec![4, 5, 6],
+            },
+        );
+        assert!(
+            !kept.iter().any(|s| matches!(s, Step::Jump { .. })),
+            "{}",
+            summary(&kept, &heard, &script)
+        );
 
         let mut long: Vec<&str> = script.to_vec();
         long.extend_from_slice(&script);
         let free = route(&long, &t, Costs::default());
         assert!(free.iter().any(|s| matches!(s, Step::Jump { .. })));
-        let kept = route_with(&long, &t, Costs::default(), &Hints { force: vec![], forbid: (0..=long.len()).collect() });
-        assert!(!kept.iter().any(|s| matches!(s, Step::Jump { .. })), "{}", summary(&kept, &long, &script));
+        let kept = route_with(
+            &long,
+            &t,
+            Costs::default(),
+            &Hints {
+                force: vec![],
+                forbid: (0..=long.len()).collect(),
+            },
+        );
+        assert!(
+            !kept.iter().any(|s| matches!(s, Step::Jump { .. })),
+            "{}",
+            summary(&kept, &long, &script)
+        );
     }
 
     #[test]
@@ -493,6 +734,90 @@ mod tests {
         }
         let steps = route(&heard, &t, Costs::default());
         assert!(steps.iter().all(|s| matches!(s, Step::Read { .. })), "{steps:?}");
+    }
+
+    #[test]
+    fn a_reread_of_the_words_just_read_is_a_retake_however_short() {
+        let script = ["chest", "i'm", "a", "very", "rare", "sort", "of", "bear"];
+        let heard = [
+            "chest", "im", "a", "i'm", "a", "very", "rare", "sort", "of", "bear",
+        ];
+        let steps = route(&heard, &targets(&script), Costs::default());
+        assert_eq!(
+            summary(&steps, &heard, &script),
+            "chest i'm>im a <3:1 i'm a very rare sort of bear"
+        );
+
+        // With a false start before the repeat, which stays added.
+        let script = ["so", "mister", "bucket", "took", "his", "hat", "off"];
+        let heard = [
+            "so", "mister", "bucket", "took", "the", "mister", "bucket", "took", "his", "hat",
+            "off",
+        ];
+        let steps = route(&heard, &targets(&script), Costs::default());
+        assert_eq!(
+            summary(&steps, &heard, &script),
+            "so mister bucket took +the <4:1 mister bucket took his hat off"
+        );
+
+        // One word twice is a stammer, not a retake.
+        let script = ["the", "cat", "sat", "down"];
+        let heard = ["the", "cat", "cat", "sat", "down"];
+        let steps = route(&heard, &targets(&script), Costs::default());
+        assert!(
+            !steps.iter().any(|s| matches!(s, Step::Jump { .. })),
+            "{}",
+            summary(&steps, &heard, &script)
+        );
+    }
+
+    #[test]
+    fn an_aside_before_the_first_line_stays_before_it() {
+        // From a real recording: the reader's remark before the chapter was
+        // routed onto its last sentence, which shares "the" and "on" with
+        // it, and then jumped back to the start.
+        let script = [
+            "mister",
+            "and",
+            "missus",
+            "brown",
+            "first",
+            "met",
+            "paddington",
+            "on",
+            "a",
+            "railway",
+            "platform",
+            "he",
+            "looked",
+            "at",
+            "the",
+            "writing",
+            "on",
+            "the",
+            "label",
+            "it",
+            "said",
+            "simply",
+            "please",
+            "look",
+            "after",
+            "this",
+            "bear",
+            "thank",
+            "you",
+        ];
+        let mut heard = vec![
+            "this", "is", "gonna", "be", "going", "straight", "down", "the", "tube", "it", "said",
+        ];
+        heard.extend_from_slice(&script);
+        let steps = route(&heard, &targets(&script), Costs::default());
+        let text = summary(&steps, &heard, &script);
+        assert!(
+            !steps.iter().any(|s| matches!(s, Step::Jump { .. })),
+            "{text}"
+        );
+        assert!(text.starts_with("+this +is +gonna"), "{text}");
     }
 
     #[test]

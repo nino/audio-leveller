@@ -31,6 +31,11 @@ pub struct ScriptWord {
     /// How it should sound, as one or more tokens of the model's alphabet.
     /// Empty for a wildcard.
     pub spoken: Vec<String>,
+    /// Other readings that are just as right as `spoken`: "St." is "saint"
+    /// or "street", and "2024" is "twenty twenty four" or "two thousand and
+    /// twenty four". Heard as any of them, the word was read as written.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alternatives: Vec<Vec<String>>,
     /// Nothing the expansion knows produced a spoken form.
     pub wildcard: bool,
     pub para: usize,
@@ -119,7 +124,8 @@ impl ScriptDoc {
 
         let chunks = chunks(text);
         for (k, &(from, chunk)) in chunks.iter().enumerate() {
-            if !chunk.chars().any(char::is_alphanumeric) {
+            // "&" alone is the word "and", not punctuation.
+            if !chunk.chars().any(|c| c.is_alphanumeric() || c == '&') {
                 // A dash or an ellipsis on its own is punctuation, not a word:
                 // it belongs to the gap, and it marks a phrase boundary.
                 if let Some(last) = words.last_mut()
@@ -148,11 +154,22 @@ impl ScriptDoc {
             // is the word, and its full stop ends a sentence.
             let number_sign = fold(chunk).trim_end_matches(TRAILING).eq_ignore_ascii_case("no.")
                 && chunks.get(k + 1).is_some_and(|(_, next)| next.starts_with(|c: char| c.is_ascii_digit()));
-            let (spoken, rule) = if number_sign {
-                (vec!["number".to_string()], Some("abbreviation"))
+            let (mut forms, rule) = if number_sign {
+                (vec![vec!["number".to_string()]], Some("abbreviation"))
             } else {
-                spoken_form(chunk)
+                readings(chunk)
             };
+            // "St Paul's" and "Dr Watson", but "Baker St" and "Mulholland
+            // Dr.": a title comes before a name, and a road after one.
+            if rule == Some("abbreviation")
+                && TITLE_OR_ROAD.contains(&forms[0].join(" ").as_str())
+                && !chunks
+                    .get(k + 1)
+                    .is_some_and(|(_, next)| next.starts_with(|c: char| c.is_uppercase()))
+            {
+                forms.swap(0, 1);
+            }
+            let spoken = forms.remove(0);
             let wildcard = spoken.is_empty();
             if let Some(rule) = rule {
                 normalisations.push(Normalisation {
@@ -168,6 +185,7 @@ impl ScriptDoc {
                 from,
                 to: from + chunk.len(),
                 spoken,
+                alternatives: forms,
                 wildcard,
                 para,
                 sentence,
@@ -321,54 +339,84 @@ fn mark_repeats(words: &mut [ScriptWord]) {
 
 // ------------------------------------------------------------ the expansion --
 
-const ABBREVIATIONS: [(&str, &[&str]); 15] = [
-    ("dr", &["doctor"]),
+/// Each abbreviation with the ways it is read, the usual one first. The
+/// first is what the aligner looks for; the rest are as right when heard.
+const ABBREVIATIONS: [(&str, &[&str]); 18] = [
+    ("dr", &["doctor", "drive"]),
     ("mr", &["mister"]),
-    ("mrs", &["missus"]),
-    ("ms", &["miz"]),
-    ("st", &["saint"]),
-    ("e.g", &["for", "example"]),
-    ("i.e", &["that", "is"]),
-    ("etc", &["et", "cetera"]),
+    // How "missus" is spelled varies, and the model spells it all three ways.
+    ("mrs", &["missus", "missis", "misses"]),
+    ("ms", &["miz", "mizz"]),
+    ("mx", &["mix", "mux"]),
+    ("st", &["saint", "street"]),
+    ("mt", &["mount"]),
+    ("e.g", &["for example", "e g"]),
+    ("i.e", &["that is", "i e"]),
+    ("etc", &["et cetera", "etcetera"]),
     ("vs", &["versus"]),
     ("&", &["and"]),
     ("approx", &["approximately"]),
     ("jr", &["junior"]),
     ("sr", &["senior"]),
     ("prof", &["professor"]),
-    ("km", &["kilometres"]),
+    ("km", &["kilometres", "kilometers", "kilometre", "kilometer"]),
+    ("kg", &["kilograms", "kilogram", "kilos", "kilo"]),
 ];
+
+/// Abbreviations that are not also words, so they need no full stop: "Mr
+/// Brown", the British way, and "5 km". "No" and "Prof" are words (or a
+/// word's clipping) and still need theirs. Written in capitals they are left
+/// alone, because "MS" and "ST" are more often initials than titles.
+const BARE_ABBREVIATIONS: [&str; 12] = ["dr", "mr", "mrs", "ms", "mx", "st", "mt", "jr", "sr", "vs", "km", "kg"];
+
+/// Titles whose second reading is a road ("Dr." is also "drive"), which
+/// `ScriptDoc::parse` prefers when the abbreviation does not come before a
+/// name.
+const TITLE_OR_ROAD: [&str; 2] = ["doctor", "saint"];
 
 /// The spoken form of one written word, and the rule that produced it when it
 /// was more than lowercasing and stripping punctuation.
 pub fn spoken_form(raw: &str) -> (Vec<String>, Option<&'static str>) {
+    let (mut readings, rule) = readings(raw);
+    (readings.swap_remove(0), rule)
+}
+
+/// Every way of saying one written word that counts as reading it, the
+/// usual one first, and the rule that produced them. Never empty; a wildcard
+/// is one empty reading.
+pub fn readings(raw: &str) -> (Vec<Vec<String>>, Option<&'static str>) {
     let folded = fold(raw);
     let core = folded.trim_matches(|c: char| !(c.is_alphanumeric() || matches!(c, '£' | '$' | '€' | '&' | '%')));
     let core_lower = core.to_lowercase();
+    let split = |forms: &[&str]| -> Vec<Vec<String>> {
+        forms.iter().map(|f| f.split(' ').map(str::to_string).collect()).collect()
+    };
 
-    // Abbreviations only when written with their full stop, so "no" and "st"
-    // as ordinary words stay ordinary words. "&" needs none.
+    // Abbreviations only when written with their full stop, so "no" stays
+    // an ordinary word, unless they could not be one (see
+    // `BARE_ABBREVIATIONS`). "&" needs none.
     // Quotes, brackets and phrase punctuation may follow the stop: "i.e.,"
     // and "Mr.”" are still abbreviations.
     let with_stop = folded
         .trim_end_matches(|c: char| TRAILING.contains(&c) || matches!(c, ',' | ';' | ':'))
         .ends_with('.');
-    for (abbr, expansion) in ABBREVIATIONS {
+    let shouted = core.chars().filter(|c| c.is_alphabetic()).count() > 1 && core == core.to_uppercase();
+    for (abbr, forms) in ABBREVIATIONS {
         let hit = if abbr == "&" {
             core_lower == "&"
         } else {
-            with_stop && core_lower == abbr
+            core_lower == abbr && (with_stop || (BARE_ABBREVIATIONS.contains(&abbr) && !shouted))
         };
         if hit {
-            return (expansion.iter().map(|s| (*s).to_string()).collect(), Some("abbreviation"));
+            return (split(forms), Some("abbreviation"));
         }
     }
 
     if core.chars().any(|c| c.is_ascii_digit()) {
-        if let Some((words, rule)) = expand_number(core) {
-            return (words, Some(rule));
+        if let Some((readings, rule)) = expand_number(core) {
+            return (readings, Some(rule));
         }
-        return (Vec::new(), None);
+        return (vec![Vec::new()], None);
     }
 
     // Hyphenated words are two words to the model.
@@ -381,13 +429,13 @@ pub fn spoken_form(raw: &str) -> (Vec<String>, Option<&'static str>) {
         let clean = clean.trim_matches('\'').to_string();
         if part.chars().any(|c| c.is_alphabetic() && !c.is_ascii_alphabetic()) {
             // Letters the model has no symbol for.
-            return (Vec::new(), None);
+            return (vec![Vec::new()], None);
         }
         if !clean.is_empty() {
             out.push(clean);
         }
     }
-    (out, None)
+    (vec![out], None)
 }
 
 /// Curly quotes to straight ones, and accented Latin letters to their base
@@ -412,8 +460,13 @@ fn fold(raw: &str) -> String {
         .collect()
 }
 
-fn expand_number(core: &str) -> Option<(Vec<String>, &'static str)> {
+/// A number's readings, the usual one first. The alternatives are the ways
+/// a careful reader also says it: without the British "and" ("one hundred
+/// five"), "a hundred", "fifteen hundred", a year read as a count or a count
+/// as a year, and "nought point five".
+fn expand_number(core: &str) -> Option<(Vec<Vec<String>>, &'static str)> {
     let words = |s: &str| s.split_whitespace().map(str::to_string).collect::<Vec<_>>();
+    let all = |forms: Vec<String>| forms.iter().map(|f| words(f)).collect::<Vec<_>>();
 
     // Ranges: "3–4", "1914-1918".
     for dash in ['–', '-', '—'] {
@@ -425,9 +478,17 @@ fn expand_number(core: &str) -> Option<(Vec<String>, &'static str)> {
         {
             let (left, _) = expand_number(a)?;
             let (right, _) = expand_number(b)?;
-            let mut out = left;
-            out.push("to".into());
-            out.extend(right);
+            // Every pairing, but only of the commonest few readings each: a
+            // range of two years is already sixteen.
+            let mut out = Vec::new();
+            for l in left.iter().take(4) {
+                for r in right.iter().take(4) {
+                    let mut reading = l.clone();
+                    reading.push("to".into());
+                    reading.extend(r.iter().cloned());
+                    out.push(reading);
+                }
+            }
             return Some((out, "range"));
         }
     }
@@ -435,6 +496,7 @@ fn expand_number(core: &str) -> Option<(Vec<String>, &'static str)> {
     // Currency.
     // "$5.50" is read "five dollars fifty", and "$0.50" "fifty cents": a
     // reader names the small unit only when there is nothing bigger to name.
+    // "Five dollars and fifty cents" and "five fifty" are as right.
     let currencies = [('£', "pound", "pounds", "pence"), ('$', "dollar", "dollars", "cents"), ('€', "euro", "euros", "cents")];
     for (symbol, one, many, minor) in currencies {
         if let Some(amount) = core.strip_prefix(symbol) {
@@ -450,22 +512,37 @@ fn expand_number(core: &str) -> Option<(Vec<String>, &'static str)> {
                 None => (amount.parse::<u64>().ok()?, 0),
             };
             if whole == 0 && cents > 0 {
-                let mut out = words(&cardinal(cents));
-                out.push(minor.to_string());
-                return Some((out, "currency"));
+                return Some((all(cardinals(cents).into_iter().map(|c| format!("{c} {minor}")).collect()), "currency"));
             }
-            let mut out = words(&cardinal(whole));
-            out.push(if whole == 1 { one } else { many }.to_string());
-            if cents > 0 {
-                out.extend(words(&cardinal(cents)));
+            let unit = if whole == 1 { one } else { many };
+            let mut forms = Vec::new();
+            for w in cardinals(whole).into_iter().take(2) {
+                if cents == 0 {
+                    forms.push(format!("{w} {unit}"));
+                    continue;
+                }
+                let c = cardinal(cents);
+                forms.extend([
+                    format!("{w} {unit} {c}"),
+                    format!("{w} {unit} and {c}"),
+                    format!("{w} {unit} {c} {minor}"),
+                    format!("{w} {unit} and {c} {minor}"),
+                    format!("{w} {c}"),
+                ]);
             }
-            return Some((out, "currency"));
+            return Some((all(forms), "currency"));
         }
     }
 
     if let Some(n) = core.strip_suffix('%') {
-        let (mut out, _) = expand_number(n)?;
-        out.push("percent".into());
+        let (forms, _) = expand_number(n)?;
+        let out = forms
+            .into_iter()
+            .map(|mut f| {
+                f.push("percent".into());
+                f
+            })
+            .collect();
         return Some((out, "percent"));
     }
 
@@ -477,9 +554,13 @@ fn expand_number(core: &str) -> Option<(Vec<String>, &'static str)> {
             && n.chars().all(|c| c.is_ascii_digit())
         {
             let n: u64 = n.parse().ok()?;
-            let mut out = words(&cardinal(n));
-            let last = out.pop()?;
-            out.push(ordinal_word(&last));
+            let mut out = Vec::new();
+            for form in cardinals(n) {
+                let mut form = words(&form);
+                let last = form.pop()?;
+                form.push(ordinal_word(&last));
+                out.push(form);
+            }
             return Some((out, "ordinal"));
         }
     }
@@ -489,9 +570,11 @@ fn expand_number(core: &str) -> Option<(Vec<String>, &'static str)> {
         && n.len() == 4
         && n.chars().all(|c| c.is_ascii_digit())
     {
+        // Only the usual reading: "nineteen sixties" is how decades are said.
         let (mut out, _) = expand_number(n)?;
-        let last = out.pop()?;
-        out.push(if let Some(stem) = last.strip_suffix('y') {
+        out.truncate(1);
+        let last = out[0].pop()?;
+        out[0].push(if let Some(stem) = last.strip_suffix('y') {
             format!("{stem}ies")
         } else {
             format!("{last}s")
@@ -502,10 +585,15 @@ fn expand_number(core: &str) -> Option<(Vec<String>, &'static str)> {
     let plain = core.replace(',', "");
     if let Some((whole, frac)) = plain.split_once('.') {
         if whole.chars().all(|c| c.is_ascii_digit()) && frac.chars().all(|c| c.is_ascii_digit()) && !frac.is_empty() {
-            let mut out = words(&cardinal(whole.parse().unwrap_or(0)));
-            out.push("point".into());
-            out.extend(frac.chars().map(|d| DIGITS[d as usize - '0' as usize].to_string()));
-            return Some((out, "decimal"));
+            let digits: Vec<&str> = frac.chars().map(|d| DIGITS[d as usize - '0' as usize]).collect();
+            let digits = digits.join(" ");
+            let n: u64 = whole.parse().unwrap_or(0);
+            let mut forms: Vec<String> = cardinals(n).into_iter().map(|w| format!("{w} point {digits}")).collect();
+            if n == 0 {
+                // "Point five", with nothing before the point.
+                forms.push(format!("point {digits}"));
+            }
+            return Some((all(forms), "decimal"));
         }
         return None;
     }
@@ -515,10 +603,44 @@ fn expand_number(core: &str) -> Option<(Vec<String>, &'static str)> {
     let n: u64 = plain.parse().ok()?;
     // A four-digit number with no thousands separator is read as a year, which
     // is what it nearly always is in prose ("in 1984"); "1,984" stays a count.
-    if plain.len() == 4 && !core.contains(',') && ((1100..2000).contains(&n) || (2010..2100).contains(&n)) {
-        return Some((words(&year(n)), "year"));
+    // Either way the other reading is as right: "in two thousand and
+    // twenty" and "twenty oh five" are both heard.
+    let year_like = plain.len() == 4 && !core.contains(',');
+    let as_year = year_like && ((1100..2000).contains(&n) || (2010..2100).contains(&n));
+    let mut forms = cardinals(n);
+    if as_year {
+        forms.insert(0, year(n));
+    } else if year_like && !n.is_multiple_of(1000) && n >= 1000 {
+        forms.push(year(n));
     }
-    Some((words(&cardinal(n)), "cardinal"))
+    forms.dedup();
+    Some((all(forms), if as_year { "year" } else { "cardinal" }))
+}
+
+/// The ways of saying a count, the British one first.
+fn cardinals(n: u64) -> Vec<String> {
+    let british = cardinal(n);
+    let mut out = vec![british.clone()];
+    let mut push = |form: String| {
+        if !out.contains(&form) {
+            out.push(form);
+        }
+    };
+    push(british.replace(" and ", " "));
+    match n {
+        0 => {
+            push("nought".into());
+            push("oh".into());
+        }
+        100 => push("a hundred".into()),
+        1000 => push("a thousand".into()),
+        // "Fifteen hundred".
+        1100..10_000 if n.is_multiple_of(100) && !n.is_multiple_of(1000) => {
+            push(format!("{} hundred", under_hundred(n / 100)));
+        }
+        _ => {}
+    }
+    out
 }
 
 const DIGITS: [&str; 10] = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"];
@@ -628,6 +750,69 @@ mod tests {
         // On its own "No." is the word; see `no_is_number_only_before_one`.
         assert_eq!(spoken("No."), "no");
         assert_eq!(spoken("&"), "and");
+    }
+
+    #[test]
+    fn titles_that_are_not_words_need_no_full_stop() {
+        assert_eq!(spoken("Mr"), "mister");
+        assert_eq!(spoken("Mrs"), "missus");
+        assert_eq!(spoken("Ms"), "miz");
+        assert_eq!(spoken("km"), "kilometres");
+        assert_eq!(spoken("MS"), "ms", "in capitals, more often initials");
+        assert_eq!(spoken("Prof"), "prof", "a clipping, so it needs its stop");
+        let doc = ScriptDoc::parse("Mr Brown & Mrs Brown");
+        let words: Vec<_> = doc.words.iter().map(|w| w.spoken.join(" ")).collect();
+        assert_eq!(
+            words,
+            ["mister", "brown", "and", "missus", "brown"],
+            "“&” alone is a word"
+        );
+    }
+
+    #[test]
+    fn saint_and_doctor_come_before_a_name_and_street_and_drive_after_one() {
+        let doc = ScriptDoc::parse("Dr Watson went to St Paul's, then Baker St. and Mulholland Dr");
+        let spoken: Vec<_> = doc.words.iter().map(|w| w.spoken.join(" ")).collect();
+        assert_eq!(
+            spoken,
+            [
+                "doctor",
+                "watson",
+                "went",
+                "to",
+                "saint",
+                "paul's",
+                "then",
+                "baker",
+                "street",
+                "and",
+                "mulholland",
+                "drive"
+            ]
+        );
+        assert_eq!(doc.words[4].alternatives, [vec!["street".to_string()]]);
+    }
+
+    #[test]
+    fn numbers_keep_the_other_ways_they_are_read() {
+        let alternatives = |raw: &str| -> Vec<String> {
+            readings(raw).0[1..].iter().map(|r| r.join(" ")).collect()
+        };
+        assert!(alternatives("2024").contains(&"two thousand and twenty four".to_string()));
+        assert!(alternatives("2005").contains(&"twenty oh five".to_string()));
+        assert!(alternatives("105").contains(&"one hundred five".to_string()));
+        assert!(alternatives("100").contains(&"a hundred".to_string()));
+        assert!(alternatives("1,500").contains(&"fifteen hundred".to_string()));
+        assert!(alternatives("101st").contains(&"one hundred first".to_string()));
+        assert!(alternatives("0.5").contains(&"nought point five".to_string()));
+        assert!(alternatives("0.5").contains(&"point five".to_string()));
+        assert!(alternatives("$5.50").contains(&"five dollars and fifty cents".to_string()));
+        assert!(alternatives("$5.50").contains(&"five fifty".to_string()));
+        assert!(
+            alternatives("1984").contains(&"one thousand nine hundred and eighty four".to_string())
+        );
+        assert!(alternatives("Dr.").contains(&"drive".to_string()));
+        assert!(alternatives("e.g.").contains(&"e g".to_string()));
     }
 
     #[test]
