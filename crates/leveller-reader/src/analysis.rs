@@ -766,16 +766,21 @@ pub fn analyse_with(
 
         for ins in &p.inserted {
             let words: Vec<&str> = ins.text.split(' ').collect();
+            let shape = if ins.filler { None } else { false_start(script, ins.before, &words, &deleted_words[k]) };
             let (class, why) = if ins.filler {
                 (Class::Disfluency, "A filled pause.".to_string())
-            } else if is_false_start(script, ins.before, &words) {
-                (Class::FalseStart, "Words from around here said and then said again.".to_string())
+            } else if let Some(shape) = shape {
+                (Class::FalseStart, shape.why())
             } else {
                 (Class::Aside, format!("“{}” is not in the script.", ins.text))
             };
             let f0 = emissions.frame_at(ins.start);
             let clarity = emissions.clarity(f0, emissions.frame_at(ins.end).max(f0 + 1));
-            let class = if clarity < UNCERTAIN_CLARITY && class == Class::Aside { Class::Uncertain } else { class };
+            // A word said early, or a run kept after dropping a piece, leans on
+            // the decoder's spelling more than a plain repeat does, so muddy
+            // audio leaves it as uncertain, as it would an aside.
+            let leans_on_spelling = class == Class::Aside || shape.is_some_and(|s| s != Shape::Again);
+            let class = if clarity < UNCERTAIN_CLARITY && leans_on_spelling { Class::Uncertain } else { class };
             divergences.push(Divergence {
                 id: format!("ins-{}-{:.0}", ins.before, ins.start * 100.0),
                 pass: k,
@@ -1081,12 +1086,41 @@ pub fn retake_offset(script: &ScriptDoc, before: usize, words: &[&str]) -> Optio
     None
 }
 
+/// How added words came to be a false start, for the reason shown with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shape {
+    /// A start at what comes next, or a repeat of what was just read.
+    Again,
+    /// Words from just ahead, said before the ones in between.
+    Early,
+    /// A stray piece of a word, then a run of one of the other shapes.
+    Piece(bool),
+}
+
+impl Shape {
+    fn why(self) -> String {
+        let rest = |early: bool| {
+            if early { "words from just ahead said early" } else { "words from around here said and then said again" }
+        };
+        match self {
+            Shape::Again => "Words from around here said and then said again.".to_string(),
+            Shape::Early => "Words from just ahead said early.".to_string(),
+            Shape::Piece(early) => format!("A piece of a word, then {}.", rest(early)),
+        }
+    }
+}
+
 /// Whether added words are a start at what comes next ("the ca" before "the
-/// cat") or a repeat of what was just read, rather than words of the reader's
-/// own. Matched as a run against the script on either side of the
-/// insertion: matching single words anywhere nearby took "and so on" for a
-/// false start because "on" and "so" (from "solid") were close by.
-fn is_false_start(script: &ScriptDoc, before: usize, words: &[&str]) -> bool {
+/// cat"), a repeat of what was just read, or words from just ahead said
+/// early, rather than words of the reader's own; if so, which. Matched as a
+/// run against the script on either side of the insertion: matching single
+/// words anywhere nearby took "and so on" for a false start because "on" and
+/// "so" (from "solid") were close by. That is also why words said early must
+/// hold a word that isn't one of the [`FUNCTION_WORDS`]: "of the" is almost
+/// always a word or two ahead, so the reader's own "of the" would be taken
+/// for one. `skipped` is the script words this pass left out: words said
+/// early and then skipped where they belong are a swap, not a false start.
+fn false_start(script: &ScriptDoc, before: usize, words: &[&str], skipped: &[usize]) -> Option<Shape> {
     let spoken = |range: std::ops::Range<usize>| -> Vec<String> {
         range.flat_map(|w| script.words[w].spoken.clone()).collect()
     };
@@ -1094,7 +1128,7 @@ fn is_false_start(script: &ScriptDoc, before: usize, words: &[&str]) -> bool {
     let next = spoken(before..(before + n).min(script.words.len()));
     let starts_next = next.len() >= n
         && words.iter().zip(&next).enumerate().all(|(i, (w, s))| {
-            *w == s.as_str() || (i + 1 == n && w.len() >= 2 && s.starts_with(*w))
+            *w == s.as_str() || (i + 1 == n && w.chars().count() >= 2 && s.starts_with(*w))
         });
     let previous = spoken(before.saturating_sub(n)..before);
     let repeats_previous = previous.len() >= n && previous[previous.len() - n..].iter().zip(words).all(|(s, w)| s == w);
@@ -1102,13 +1136,64 @@ fn is_false_start(script: &ScriptDoc, before: usize, words: &[&str]) -> bool {
     // with a word split or joined differently from the first time.
     let heard: String = words.concat();
     let letters = |range: std::ops::Range<usize>| spoken(range).concat();
-    let by_letters = heard.len() >= 4
+    let by_letters = heard.chars().count() >= 4
         && (1..=n + 1).any(|k| {
             letters(before.saturating_sub(k)..before) == heard
                 || letters(before..(before + k).min(script.words.len())) == heard
         });
-    starts_next || repeats_previous || by_letters
+    if starts_next || repeats_previous || by_letters {
+        return Some(Shape::Again);
+    }
+    // A run from just ahead, said early: "rather" before "a rather dirty
+    // brown", read as "rather a rather dirty brown". The look-ahead steps
+    // through script words, not their spoken tokens, so a number that reads
+    // as three words still counts as one step.
+    let worth_matching = words.iter().any(|w| !FUNCTION_WORDS.contains(w));
+    let reads_ahead = worth_matching
+        && (1..=READ_AHEAD).any(|skip| {
+            let from = (before + skip).min(script.words.len());
+            let to = (from + n).min(script.words.len());
+            let run = spoken(from..to);
+            run.len() >= n && run[..n].iter().zip(words).all(|(s, w)| s == w) && !(from..to).any(|w| skipped.contains(&w))
+        });
+    if reads_ahead {
+        return Some(Shape::Early);
+    }
+    // A stray piece of a word at either end, then the run: "before s- before
+    // replying". The piece is too short to say what it was going to be, so it
+    // is set aside and the rest must stand as a run on its own. Only a heard
+    // word that isn't a word in its own right is taken for a piece, so the
+    // "my" in "the cat, my cat, sat", an "um" or an "ok" stay the reader's own.
+    // The piece needn't begin the word it sits against: in "before s- before
+    // replying" the "s" was the start of neither. What is left must hold more
+    // than a function word, or any stray sound before "the" would be a start
+    // at "the".
+    let piece = |w: &str| {
+        w.chars().count() <= FRAGMENT
+            && !["i", "ok", "mr", "dr", "ms"].contains(&w)
+            && !crate::route::is_filler(w)
+            && !crate::vocabulary::is_common(w)
+    };
+    let mut core = words;
+    if core.len() > 1 && piece(core[0]) {
+        core = &core[1..];
+    }
+    if core.len() > 1 && piece(core[core.len() - 1]) {
+        core = &core[..core.len() - 1];
+    }
+    if core.len() == n || core.iter().all(|w| FUNCTION_WORDS.contains(w)) {
+        return None;
+    }
+    false_start(script, before, core, skipped).map(|inner| Shape::Piece(inner == Shape::Early))
 }
+
+/// How far ahead of where the reader is a run of added words may come from
+/// and still be a false start, in words. Two covers a pair said the wrong way
+/// round; further on, a common word is too easily found by chance.
+const READ_AHEAD: usize = 2;
+
+/// The longest heard word that is taken for a piece of a word, in letters.
+const FRAGMENT: usize = 2;
 
 /// The suggested comp for one group: for each word in `from..to`, which
 /// member pass to keep it from.
@@ -1303,12 +1388,27 @@ mod tests {
     fn a_false_start_is_a_run_of_the_script_and_an_aside_is_not() {
         let doc = ScriptDoc::parse("The well had frozen solid. The cat sat on the mat. It was not a remarkable cat.");
         let at = |w: &str| doc.words.iter().position(|x| x.raw == w).unwrap();
+        let is_false_start = |doc: &ScriptDoc, before: usize, words: &[&str]| false_start(doc, before, words, &[]).is_some();
         assert!(is_false_start(&doc, at("cat"), &["cat"]), "a word said twice");
         assert!(is_false_start(&doc, at("sat"), &["sa"]), "a word begun");
         assert!(is_false_start(&doc, at("on"), &["cat", "sat"]), "the words just read, again");
         // "on" and "so" (from "solid") are both close by, but not as a run.
         assert!(!is_false_start(&doc, at("It"), &["and", "so", "on"]));
         assert!(is_false_start(&doc, at("It"), &["on", "the", "m", "at"]), "a repeat heard with a word split");
+        assert!(is_false_start(&doc, at("on"), &["s", "sat"]), "a stray piece, then the word just read");
+        assert!(is_false_start(&doc, at("sat"), &["cat", "s"]), "the word just read, then a stray piece");
+        assert!(is_false_start(&doc, at("not"), &["remarkable"]), "a word from just ahead, said early");
+        assert!(!is_false_start(&doc, at("not"), &["a"]), "an added article that happens to come next");
+        assert!(!is_false_start(&doc, at("sat"), &["my", "cat"]), "a short word of the reader's own, then a repeat");
+        assert!(!is_false_start(&doc, at("sat"), &["um", "cat"]), "a filler, then a repeat");
+        assert!(!is_false_start(&doc, at("the"), &["on", "the"]), "only function words, from just ahead");
+        assert!(!is_false_start(&doc, at("the"), &["ze", "the"]), "a stray sound, then only a function word");
+        assert!(
+            false_start(&doc, at("not"), &["remarkable"], &[at("remarkable")]).is_none(),
+            "a word said early and then skipped where it belongs is a swap"
+        );
+        assert!(!is_false_start(&doc, at("cat"), &["remarkable"]), "a word from much further on");
+        assert!(!is_false_start(&doc, at("It"), &["s", "k"]), "pieces alone");
     }
 
     #[test]
