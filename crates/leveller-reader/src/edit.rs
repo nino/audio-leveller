@@ -393,7 +393,7 @@ impl Decisions {
     pub fn comp_segments(&self, analysis: &Analysis, group: &RetakeGroup) -> Vec<CompSegment> {
         let trims = self.trims(group);
         let spans = group_cuts(analysis, group);
-        segments(&self.owner(group), group.from)
+        let mut out: Vec<CompSegment> = segments(&self.owner(group), group.from)
             .into_iter()
             .filter_map(|s| {
                 let pass = &analysis.passes[group.passes[s.member]];
@@ -401,16 +401,25 @@ impl Decisions {
                 let trim = trims.iter().find(|t| (t.member, t.from, t.to) == (s.member, s.from, s.to));
                 let start = trim.and_then(|t| t.start);
                 let end = trim.and_then(|t| t.end);
-                // The stretch of the group the segment's words were read in.
+                // The stretch of the group the segment's words were read in,
+                // and the pauses either side of it.
                 let (r0, r1) = spans
                     .iter()
                     .copied()
                     .find(|&(a, b)| first.start >= a - 1e-9 && last.end <= b + 1e-9)
                     .unwrap_or((first.start, last.end));
-                let reach = (
-                    (r0 - gap_at(analysis, group, r0, true)).max(0.0),
-                    (r1 + gap_at(analysis, group, r1, false)).min(analysis.duration),
-                );
+                let mut lo = (r0 - gap_at(analysis, group, r0, true)).max(0.0);
+                let mut hi = (r1 + gap_at(analysis, group, r1, false)).min(analysis.duration);
+                // Nor over a word of its own take on either side: that word
+                // is the take's to give, by moving the join, and an edge
+                // dragged over it would play it twice wherever another
+                // segment keeps it.
+                if let Some(r) = pass.words.iter().rev().find(|r| r.word < s.from) {
+                    lo = lo.max(r.end);
+                }
+                if let Some(r) = pass.words.iter().find(|r| r.word >= s.to) {
+                    hi = hi.min(r.start);
+                }
                 Some(CompSegment {
                     member: s.member,
                     from: s.from,
@@ -419,10 +428,26 @@ impl Decisions {
                     end: end.unwrap_or(last.end),
                     trimmed_start: start.is_some(),
                     trimmed_end: end.is_some(),
-                    reach,
+                    reach: (lo, hi),
                 })
             })
-            .collect()
+            .collect();
+        // Nor into the audio another segment plays.
+        let played: Vec<(f64, f64)> = out.iter().map(|c| (c.start, c.end)).collect();
+        for (k, c) in out.iter_mut().enumerate() {
+            for (m, &(a, b)) in played.iter().enumerate() {
+                if m == k {
+                    continue;
+                }
+                if b <= c.start {
+                    c.reach.0 = c.reach.0.max(b);
+                } else if a >= c.end {
+                    c.reach.1 = c.reach.1.min(a);
+                }
+            }
+            c.reach = (c.reach.0.min(c.start), c.reach.1.max(c.end));
+        }
+        out
     }
 
     /// Move one edge of the comp's segment of member `member`'s words
@@ -443,6 +468,9 @@ impl Decisions {
         let segs = self.comp_segments(analysis, group);
         let seg = segs.iter().find(|s| (s.member, s.from, s.to) == (member, from, to)).ok_or("The comp has no such segment.")?;
         let at = at.clamp(seg.reach.0, seg.reach.1);
+        if (at - if side == Side::Start { seg.start } else { seg.end }).abs() < 1e-6 {
+            return Ok(());
+        }
         let (start, end) = match side {
             Side::Start => (at, seg.end),
             Side::End => (seg.start, at),
@@ -683,12 +711,12 @@ impl Decisions {
             // took a comp's edge out into that pause, into the audio the
             // comp now plays.
             let end = (r0 - pre).max(cursor);
-            let room = pieces.first().map_or(*r0, |p| p.start.clamp(end, *r0));
+            let room = pieces.first().map(|p| p.start).filter(|&t| t >= end && t < *r0).unwrap_or(*r0);
             out.push(Piece { lead, tail: room - end, ..Piece::span(cursor, end) });
             out.extend(pieces.iter().copied());
             let next = kept.get(k + 1).map_or(analysis.duration, |n| n.0);
             cursor = (r1 + post).min(next).max(*r1);
-            let from = pieces.last().map_or(*r1, |p| p.end.clamp(*r1, cursor));
+            let from = pieces.last().map(|p| p.end).filter(|&t| t > *r1 && t <= cursor).unwrap_or(*r1);
             lead = cursor - from;
         }
         out.push(Piece { lead, ..Piece::span(cursor, analysis.duration) });
@@ -1436,6 +1464,52 @@ mod tests {
         assert!(!d.comp_segments(&a, g).last().unwrap().trimmed_start);
         d.reset(g);
         assert!(d.trims(g).is_empty());
+    }
+
+    #[test]
+    fn no_edge_reaches_into_audio_another_segment_plays_or_over_its_own_takes_words() {
+        let (_, a) = analyse_said(SENTENCE, SAID);
+        let g = &a.groups[0];
+        let mut d = Decisions::default();
+        for s in d.comp_segments(&a, g) {
+            d.trim(&a, g, s.member, s.from, s.to, Side::End, 1e9).unwrap();
+            d.trim(&a, g, s.member, s.from, s.to, Side::Start, -1e9).unwrap();
+        }
+        let segs = d.comp_segments(&a, g);
+        for (k, x) in segs.iter().enumerate() {
+            for y in &segs[k + 1..] {
+                assert!(x.end <= y.start + 1e-9 || y.end <= x.start + 1e-9, "{x:?} overlaps {y:?}");
+            }
+            let pass = &a.passes[g.passes[x.member]];
+            for r in pass.words.iter().filter(|r| r.word < x.from || r.word >= x.to) {
+                assert!(r.end <= x.start + 1e-9 || r.start >= x.end - 1e-9, "{x:?} plays {r:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_audio_after_each_stretch_of_a_split_group_still_settles_into_its_pause() {
+        let script = "The cold came down from the hills in the night. By morning the well had frozen solid, \
+                      and the children were sent to the river with buckets and a long rope.";
+        let said = "the cold came down from the hills in the night by morning the well had frozen solid \
+                    and the children were sent to the river with buckets and a long rope / \
+                    from the hills in the night";
+        let (_, a) = analyse_said(script, said);
+        let g = &a.groups[0];
+        // The comp ends on the pick-up, recorded after the audio that
+        // follows the first stretch.
+        let mut d = Decisions::default();
+        let pickup = g.passes.len() - 1;
+        d.take(&a.passes, g, pickup, g.from, g.to - 1);
+        // The word of context after it only the first take read; leave it out.
+        let last = *d.comp_segments(&a, g).last().unwrap();
+        if last.member != pickup {
+            d.trim(&a, g, last.member, last.from, last.to, Side::End, last.start).unwrap();
+        }
+        assert_eq!(d.comp_segments(&a, g).last().unwrap().member, pickup);
+        let (_, r1) = group_cuts(&a, g)[0];
+        let after = d.pieces(&a).into_iter().find(|p| (r1 - 1e-9..r1 + MAX_WINDOW).contains(&p.start)).expect("the audio after the first stretch");
+        assert!(after.lead > 0.0, "{after:?}");
     }
 
     #[test]

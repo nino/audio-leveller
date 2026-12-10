@@ -361,7 +361,11 @@ pub fn spoken_form(raw: &str) -> (Vec<String>, Option<&'static str>) {
     // name, capitalised, they are read out whatever the punctuation. Left as
     // letters, "Mrs" was a misreading wherever it was read correctly, and a
     // retake that read it again could not be routed back to it.
-    let title = core.chars().next().is_some_and(char::is_uppercase) && TITLES.contains(&core_lower.as_str());
+    // Written as a title ("Mrs"), not as an acronym ("an MS diagnosis", "an
+    // MR scan"), which is read letter by letter; "MRS" is no acronym anyone
+    // reads, so a sign or a heading in capitals still says "missus".
+    let title_case = core.chars().next().is_some_and(char::is_uppercase) && core.chars().skip(1).all(char::is_lowercase);
+    let title = (title_case || core == "MRS") && TITLES.contains(&core_lower.as_str());
     for (abbr, expansion) in ABBREVIATIONS {
         let hit = if abbr == "&" {
             core_lower == "&"
@@ -645,8 +649,11 @@ mod tests {
         assert_eq!(spoken("Mr"), "mister");
         assert_eq!(spoken("Dr"), "doctor");
         assert_eq!(spoken("MRS"), "missus");
-        // Not a title when it is not capitalised, nor any other abbreviation.
+        // Not a title when it is not capitalised, nor as an acronym, nor any
+        // other abbreviation.
         assert_eq!(spoken("ms"), "ms");
+        assert_eq!(spoken("MS"), "ms");
+        assert_eq!(spoken("MR"), "mr");
         assert_eq!(spoken("St"), "st");
     }
 

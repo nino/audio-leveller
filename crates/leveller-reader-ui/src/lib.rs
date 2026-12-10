@@ -19,7 +19,7 @@ use std::path::PathBuf;
 
 use leveller_io::reader::{PauseSettings, Phase, Project, Recent, Settings};
 use leveller_model::transcriber::{TranscriberSpec, WAV2VEC2_READING, transcriber};
-use leveller_reader::analysis::{Class, Kind, Overrides};
+use leveller_reader::analysis::{Class, Kind, Overrides, Said};
 use leveller_reader::edit::{self, Decisions, EditMap, GroupStatus, Pause, Piece, Resolution, Side};
 use leveller_reader::script::ScriptDoc;
 use serde::Serialize;
@@ -63,22 +63,24 @@ pub(crate) fn alike_key(doc: &ScriptDoc, x: &leveller_reader::analysis::Divergen
 /// the script writes it, so the person corrects their own text, not the
 /// model's spelling of it.
 pub(crate) fn heard_between(p: &Project, doc: &ScriptDoc, start: f64, end: f64) -> String {
-    let inside = |a: f64, b: f64| (start..end).contains(&((a + b) / 2.0));
+    // The same words a correction of the stretch replaces.
+    let stretch = Said { start, end, text: String::new() };
     let mut words: Vec<(f64, String)> = Vec::new();
     for pass in &p.analysis.passes {
         for r in &pass.words {
-            let (a, b) = r.heard_span;
-            if inside(a, b) {
+            let a = r.heard_span.0;
+            if stretch.covers(a) {
                 let text = r.heard.clone().unwrap_or_else(|| as_typed(&doc.words[r.word].raw));
-                words.push((a, text));
+                if !text.is_empty() {
+                    words.push((a, text));
+                }
             }
         }
         for ins in &pass.inserted {
             let texts: Vec<&str> = ins.text.split_whitespace().collect();
             for (k, text) in texts.iter().enumerate() {
                 let a = ins.starts.get(k).copied().unwrap_or(ins.start);
-                let b = ins.starts.get(k + 1).copied().unwrap_or(ins.end);
-                if inside(a, b) {
+                if stretch.covers(a) {
                     words.push((a, (*text).to_string()));
                 }
             }
@@ -92,8 +94,9 @@ pub(crate) fn heard_between(p: &Project, doc: &ScriptDoc, start: f64, end: f64) 
 /// punctuation off, its capital and any full stop kept, because those are
 /// what make "Mrs" and "Dr." read as titles.
 fn as_typed(raw: &str) -> String {
-    raw.trim_start_matches(|c: char| !c.is_alphanumeric())
-        .trim_end_matches(|c: char| !c.is_alphanumeric() && c != '.')
+    // Only what is never read aloud: "£5", "50%" and "&" keep their symbols.
+    raw.trim_start_matches(['"', '“', '”', '‘', '(', '[', '—', '–'])
+        .trim_end_matches(['"', '“', '”', ')', ']', ',', ';', ':', '!', '?', '—', '–'])
         .to_string()
 }
 
@@ -168,6 +171,9 @@ pub struct SaidDraft {
 /// selection made by mistake would replace a page of transcript with what
 /// fits in a text field.
 const SAID_MAX_SEC: f64 = 30.0;
+/// The most of the recording the edit leaves out that a selection made in
+/// the edit may take in: a retake's restart and the pause round it.
+const SAID_GAP_SEC: f64 = 5.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
@@ -520,6 +526,9 @@ impl Model {
                 if self.is_working() {
                     return None;
                 }
+                // A correction being written belongs to the chapter it was
+                // asked of; one checked again keeps it.
+                self.said = None;
                 let another = self.recording.as_ref() != Some(&recording);
                 if another {
                     self.envelope.clear();
@@ -835,6 +844,20 @@ impl Model {
                         if start >= end {
                             return None;
                         }
+                        // Across a join the edit plays stretches of the
+                        // recording that need not be near each other, and a
+                        // correction covers all that lies between them. A
+                        // retake's own restart is worth taking in; a take
+                        // recorded minutes later, with the reading between,
+                        // is not.
+                        let played: f64 = sources.iter().map(|s| s.1 - s.0).sum();
+                        if end - start - played > SAID_GAP_SEC {
+                            self.notice = Some(
+                                "That selection joins takes recorded far apart. Select it on the original to say what was read."
+                                    .into(),
+                            );
+                            return None;
+                        }
                         (start, end)
                     }
                 };
@@ -849,10 +872,22 @@ impl Model {
                 self.ask_said(start, end)
             }
             Msg::Said(text) => {
-                let draft = self.said.take()?;
-                if text.split_whitespace().collect::<Vec<_>>().join(" ") == draft.heard {
+                let normal = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+                if self.said.as_ref().is_some_and(|d| normal(&text) == normal(&d.heard)) {
+                    self.said = None;
                     return None;
                 }
+                // Kept open, with what was typed, until the correction can
+                // be made.
+                if self.is_working() {
+                    self.notice = Some("The chapter is being checked again; correct it once that is done.".into());
+                    return None;
+                }
+                if let Err(word) = Said::words(&text) {
+                    self.notice = Some(format!("“{word}” cannot be spelled for the transcript. Write it as it sounds."));
+                    return None;
+                }
+                let draft = self.said.take()?;
                 let project = self.project.as_ref()?;
                 let mut overrides = project.decisions.overrides.clone();
                 overrides.mark_said(draft.start, draft.end, &text);
@@ -1048,7 +1083,6 @@ impl Model {
         self.doc = Some(project.script_doc());
         self.project = Some(project);
         self.selected = None;
-        self.said = None;
         self.refresh_edit();
     }
 
@@ -1188,6 +1222,7 @@ impl Model {
         }
         let project = self.project.as_ref()?;
         let doc = self.doc.as_ref()?;
+        let (start, end) = project.decisions.overrides.said_around(start, end);
         self.said = Some(SaidDraft { start, end, heard: heard_between(project, doc, start, end) });
         None
     }

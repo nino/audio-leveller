@@ -182,6 +182,24 @@ fn what_was_said_starts_from_what_was_heard_and_runs_the_analysis_again() {
 }
 
 #[test]
+fn a_correction_the_transcript_cannot_spell_or_make_yet_stays_open() {
+    let mut m = opened();
+    let p = m.project().unwrap().clone();
+    let aside = p.analysis.divergences.iter().find(|d| d.class == Class::Aside).unwrap();
+    m.update(Msg::AskSaidAt(aside.id.clone()));
+    assert_eq!(m.update(Msg::Said("Søren said".into())), None);
+    assert!(m.view().notice.unwrap().contains("Søren"));
+    assert!(m.view().editor.unwrap().said.is_some(), "kept open to be written again");
+
+    let g = p.analysis.groups[0].id.clone();
+    assert!(m.update(Msg::AskSaidAt(g)).is_none());
+    let Some(Effect::Analyse { .. }) = m.update(Msg::Said("nobody has".into())) else { panic!("runs") };
+    // Another correction asked while that runs waits for it.
+    m.update(Msg::AskSaidAt(aside.id.clone()));
+    assert_eq!(m.update(Msg::Said("and so forth".into())), None);
+}
+
+#[test]
 fn a_retake_asks_about_every_take_and_a_long_selection_is_refused() {
     let mut m = opened();
     let g = m.project().unwrap().analysis.groups[0].clone();

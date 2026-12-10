@@ -212,6 +212,31 @@ pub struct Said {
     pub text: String,
 }
 
+impl Said {
+    /// Whether a word heard from `t` seconds is one this correction
+    /// replaces. By its start, with the slack a selection made on the
+    /// pinned words needs against the transcript's own timings.
+    pub fn covers(&self, t: f64) -> bool {
+        (self.start - OVERRIDE_SLACK..self.end).contains(&t)
+    }
+
+    /// The words of `text` as the model's alphabet spells them, or the
+    /// first typed word that has no such spelling. Nothing typed is no
+    /// words: the stretch was silence, or noise the transcript took for
+    /// speech.
+    pub fn words(text: &str) -> Result<Vec<String>, String> {
+        let mut out = Vec::new();
+        for typed in text.split_whitespace() {
+            let spoken = spoken_form(typed).0;
+            if spoken.is_empty() || spoken.iter().any(|w| ctc::spell(w).is_none()) {
+                return Err(typed.to_string());
+            }
+            out.extend(spoken);
+        }
+        Ok(out)
+    }
+}
+
 /// How far a heard word may start from a time and still be the word meant.
 const OVERRIDE_SLACK: f64 = 0.03;
 
@@ -221,11 +246,25 @@ impl Overrides {
     }
 
     /// Say what was spoken over `start..end`, in place of any earlier
-    /// correction that overlaps it.
+    /// correction that overlaps it. The stretch should cover those whole:
+    /// see [`Self::said_around`].
     pub fn mark_said(&mut self, start: f64, end: f64, text: &str) {
         self.said.retain(|s| s.end <= start || s.start >= end);
         self.said.push(Said { start, end, text: text.split_whitespace().collect::<Vec<_>>().join(" ") });
         self.said.sort_by(|a, b| a.start.total_cmp(&b.start));
+    }
+
+    /// `start..end`, widened to take in whole any correction it overlaps,
+    /// so a new one replaces the words of an earlier one rather than
+    /// leaving part of its stretch to the transcript again.
+    pub fn said_around(&self, mut start: f64, mut end: f64) -> (f64, f64) {
+        for s in &self.said {
+            if s.end > start && s.start < end {
+                start = start.min(s.start);
+                end = end.max(s.end);
+            }
+        }
+        (start, end)
     }
 
     /// The heard words with the person's corrections in place of what the
@@ -233,35 +272,31 @@ impl Overrides {
     /// its stretch of frames, so they get real timings; where they will not
     /// fit (more letters than frames), they share the stretch evenly.
     fn heard_with_said(&self, heard: &[Heard], emissions: &Emissions) -> Vec<Heard> {
-        if self.said.is_empty() {
+        // A correction the model cannot spell changes nothing: taking the
+        // transcript's words away with nothing in their place would make
+        // them skipped words nobody skipped.
+        let said: Vec<(&Said, Vec<String>)> = self.said.iter().filter_map(|s| Some((s, Said::words(&s.text).ok()?))).collect();
+        if said.is_empty() {
             return heard.to_vec();
         }
-        let spans: Vec<(usize, usize)> = self
-            .said
-            .iter()
-            .map(|s| (emissions.frame_at(s.start), emissions.frame_at(s.end).max(emissions.frame_at(s.start) + 1)))
-            .collect();
-        // A heard word belongs to the correction its middle falls in.
-        let mut out: Vec<Heard> = heard
-            .iter()
-            .filter(|h| {
-                let mid = (h.start + h.end) / 2;
-                !spans.iter().any(|&(f0, f1)| (f0..f1).contains(&mid))
-            })
-            .cloned()
-            .collect();
-        for (s, &(f0, f1)) in self.said.iter().zip(&spans) {
-            let words: Vec<String> = s.text.split_whitespace().flat_map(|w| spoken_form(w).0).collect();
-            let spelled: Vec<Vec<usize>> = words.iter().filter_map(|w| ctc::spell(w)).collect();
-            if words.is_empty() || spelled.len() != words.len() {
+        let sec = |frame: usize| emissions.seconds(frame);
+        let mut out: Vec<Heard> = heard.iter().filter(|h| !said.iter().any(|(s, _)| s.covers(sec(h.start)))).cloned().collect();
+        for (s, words) in said {
+            if words.is_empty() {
                 continue;
             }
+            let f0 = emissions.frame_at(s.start);
+            let f1 = emissions.frame_at(s.end).max(f0 + 1);
+            let spelled: Vec<Vec<usize>> = words.iter().filter_map(|w| ctc::spell(w)).collect();
             let placed = ctc::force_align(emissions, f0, f1, &spelled);
             let n = words.len();
             for (k, text) in words.into_iter().enumerate() {
                 let (start, end, score) = match &placed {
                     Some(p) => (p[k].start, p[k].end.max(p[k].start + 1), p[k].score),
-                    None => (f0 + (f1 - f0) * k / n, (f0 + (f1 - f0) * (k + 1) / n).max(f0 + (f1 - f0) * k / n + 1), 0.0),
+                    None => {
+                        let start = f0 + (f1 - f0) * k / n;
+                        (start, (f0 + (f1 - f0) * (k + 1) / n).max(start + 1), 0.0)
+                    }
                 };
                 out.push(Heard { text, start, end, score });
             }
@@ -1482,6 +1517,11 @@ mod tests {
         assert!(b.divergences.iter().all(|d| d.from != 0), "{:#?}", b.divergences);
         let r = b.passes[0].read(0).expect("the word is read");
         assert!(r.start >= start - 0.05 && r.end <= end + 0.05, "{r:?} keeps its place in {start}..{end}");
+
+        // One the model cannot spell leaves the transcript as it was.
+        let mut bad = Overrides::default();
+        bad.mark_said(start - 0.01, end + 0.01, "Søren");
+        assert_eq!(analyse_with(&doc, &e, &heard, &levels, &bad), a);
 
         // A second correction over the same stretch replaces the first.
         o.mark_said(start - 0.02, end, "Miss");

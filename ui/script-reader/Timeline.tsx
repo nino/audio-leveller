@@ -695,6 +695,8 @@ function SegmentEdge(props: {
         setDrag({ x0: e.clientX, dt: 0 });
       }}
       onPointerMove={(e) => drag && setDrag({ x0: drag.x0, dt: (e.clientX - drag.x0) / scale })}
+      onPointerCancel={() => setDrag(null)}
+      onLostPointerCapture={() => setDrag(null)}
       onPointerUp={() => {
         if (!drag) return;
         setDrag(null);
