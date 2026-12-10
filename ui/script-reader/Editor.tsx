@@ -694,12 +694,15 @@ function Script(props: {
     // From a quarter of an em below the word's top to a tenth above its
     // bottom, as the caret on each word used to be.
     const em = parseFloat(getComputedStyle(span).fontSize);
+    const left = `${rect.left - r.left + root.scrollLeft - root.clientLeft - 2}px`;
+    const top = `${rect.top - r.top + root.scrollTop - root.clientTop + 0.25 * em}px`;
+    const moved = el.style.display === "none" || el.style.left !== left || el.style.top !== top;
     el.style.display = "";
-    el.style.left = `${rect.left - r.left + root.scrollLeft - root.clientLeft - 2}px`;
-    el.style.top = `${rect.top - r.top + root.scrollTop - root.clientTop + 0.25 * em}px`;
+    el.style.left = left;
+    el.style.top = top;
     el.style.height = `${Math.max(0, rect.height - 0.35 * em)}px`;
     // Solid as soon as it lands, as a text caret is, then blinking again.
-    for (const a of el.getAnimations()) a.currentTime = 0;
+    if (moved) for (const a of el.getAnimations()) a.currentTime = 0;
   });
   useLayoutEffect(() => {
     const all = spans.current;

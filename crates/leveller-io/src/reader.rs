@@ -498,8 +498,11 @@ pub fn analyse_inputs(inputs: &Inputs, decisions: Option<Decisions>) -> Result<P
     let decisions = match decisions {
         Some(decisions) => {
             // Read only to know that it can be: a damaged project is moved
-            // aside, not written over, whoever's decisions are kept.
-            if project_file(recording).is_file() && load_project(recording).is_err() {
+            // aside, not written over, whoever's decisions are kept. A file
+            // that could not be read at all is left where it is, and the
+            // save that follows says why. Parsing costs a few milliseconds
+            // on a long chapter, which is worth not losing decisions for.
+            if let Err(ReaderError::Project(_)) = load_project(recording) {
                 set_aside(recording)?;
             }
             decisions

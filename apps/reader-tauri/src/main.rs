@@ -430,7 +430,7 @@ fn get_ready(app: &AppHandle, path: &Path) {
         return;
     }
     match reader::prepare(path, &audio, &script, spec, &|_, _| {}, false) {
-        Ok(Some(inputs)) => keep_inputs(app, inputs),
+        Ok(Some(inputs)) => keep_inputs(app, inputs, false),
         Ok(None) => {}
         Err(e) => eprintln!("reader: {e}"),
     }
@@ -448,17 +448,17 @@ fn inputs_for(app: &AppHandle, recording: &Path, script: &str, model: &str) -> O
         .cloned()
 }
 
-/// Keep inputs, unless they are no longer for the open chapter: another
-/// recording was opened while they were worked out, or the script was
-/// checked again and that analysis kept its own first.
-fn keep_inputs(app: &AppHandle, inputs: reader::Inputs) {
+/// Keep inputs, unless another recording was opened while they were worked
+/// out. An analysis's inputs are always the newest. Those got ready after
+/// opening are not, when an analysis finished first (the script was checked
+/// again meanwhile): then they only fill a gap.
+fn keep_inputs(app: &AppHandle, inputs: reader::Inputs, from_analysis: bool) {
     let shell = app.state::<Shell>();
-    let current = {
-        let model = shell.model.lock().expect("the model lock");
-        model.recording() == Some(&inputs.recording) && model.project().is_none_or(|p| p.script == inputs.script)
-    };
-    if current {
-        *shell.inputs.lock().expect("the inputs lock") = Some(Arc::new(inputs));
+    let open = shell.model.lock().expect("the model lock").recording() == Some(&inputs.recording);
+    let mut kept = shell.inputs.lock().expect("the inputs lock");
+    let newer = kept.as_ref().is_some_and(|k| k.recording == inputs.recording);
+    if open && (from_analysis || !newer) {
+        *kept = Some(Arc::new(inputs));
     }
 }
 
@@ -527,7 +527,7 @@ fn analyse(
             Some(inputs) => reader::analyse_inputs(inputs, decisions.clone()).map(|project| (project, None)),
             None => reader::analyse_recording(&recording, &script, decisions.clone(), transcriber, &progress).map(
                 |(project, audio, inputs)| {
-                    keep_inputs(&app, inputs);
+                    keep_inputs(&app, inputs, true);
                     (project, Some(audio))
                 },
             ),
