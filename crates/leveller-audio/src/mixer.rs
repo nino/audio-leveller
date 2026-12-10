@@ -68,11 +68,12 @@ fn route(frame: &[f32], out_channel: usize, out_channels: usize) -> f32 {
 pub struct Shared {
     /// Which clip is playing.
     pub clip: AtomicUsize,
-    /// The playhead, in frames.
+    /// The playhead, in device frames, which a clip at another rate is
+    /// converted to.
     pub position: AtomicU64,
     pub playing: AtomicBool,
     pub looping: AtomicBool,
-    /// The loop region, in frames. Equal values mean the whole clip.
+    /// The loop region, in device frames. Equal values mean the whole clip.
     pub region_start: AtomicU64,
     pub region_end: AtomicU64,
     /// Set by the callback when it runs off the end without looping, so the
