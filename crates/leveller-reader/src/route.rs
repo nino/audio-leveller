@@ -869,8 +869,8 @@ mod tests {
         let mut heard = vec!["a", "bear", "called", "paddington", "chapter", "one", "please", "look", "after", "this", "bear"];
         heard.extend_from_slice(&script);
         let mut t = targets(&script);
-        for k in 0..66 {
-            t[k].repeated_nearby = true;
+        for target in &mut t[..66] {
+            target.repeated_nearby = true;
         }
         let steps = route(&heard, &t, Costs::default());
         let text = summary(&steps, &heard, &script);
