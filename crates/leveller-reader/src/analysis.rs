@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ctc::{self, Emissions, Heard};
 use crate::route::{self, Costs, Step, Target, distance, is_filler};
-use crate::script::{Boundary, ScriptDoc};
+use crate::script::{Boundary, ScriptDoc, spoken_form};
 
 /// One script word as one pass read it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -175,7 +175,9 @@ pub struct Divergence {
     /// For added words, where the reader would have gone back if this were
     /// a retake: the first of them that, with the rest, reads the script
     /// just before. A leading word that belongs to the abandoned reading
-    /// ("took *the*, Mr. Bucket took") stays with it.
+    /// ("took *the*, Mr. Bucket took") stays with it. Where the added words
+    /// are instead a first go at what follows ("miss brown, Mrs Brown"), the
+    /// reader went back where they end.
     #[serde(default)]
     pub retake_at: Option<f64>,
 }
@@ -189,6 +191,25 @@ pub struct Overrides {
     pub retakes: Vec<f64>,
     /// And did not go back anywhere in these spans.
     pub not_retakes: Vec<(f64, f64)>,
+    /// What was really said over a stretch, where the transcript misheard
+    /// it.
+    #[serde(default)]
+    pub said: Vec<Said>,
+}
+
+/// The words the person says were spoken from `start` to `end` seconds of
+/// the recording. They stand in for whatever the transcript heard there,
+/// before routing, so a correction moves everything that follows from what
+/// was heard: which words are misread, which are added, and where a retake
+/// goes back to. Correcting a divergence's label alone could do none of that.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Said {
+    pub start: f64,
+    pub end: f64,
+    /// As the person typed it: written out by the script's own rules, so
+    /// "Mrs" or "1984" can be typed as they would be in the script.
+    pub text: String,
 }
 
 /// How far a heard word may start from a time and still be the word meant.
@@ -196,7 +217,57 @@ const OVERRIDE_SLACK: f64 = 0.03;
 
 impl Overrides {
     pub fn is_empty(&self) -> bool {
-        self.retakes.is_empty() && self.not_retakes.is_empty()
+        self.retakes.is_empty() && self.not_retakes.is_empty() && self.said.is_empty()
+    }
+
+    /// Say what was spoken over `start..end`, in place of any earlier
+    /// correction that overlaps it.
+    pub fn mark_said(&mut self, start: f64, end: f64, text: &str) {
+        self.said.retain(|s| s.end <= start || s.start >= end);
+        self.said.push(Said { start, end, text: text.split_whitespace().collect::<Vec<_>>().join(" ") });
+        self.said.sort_by(|a, b| a.start.total_cmp(&b.start));
+    }
+
+    /// The heard words with the person's corrections in place of what the
+    /// transcript heard under them. Each correction's words are forced onto
+    /// its stretch of frames, so they get real timings; where they will not
+    /// fit (more letters than frames), they share the stretch evenly.
+    fn heard_with_said(&self, heard: &[Heard], emissions: &Emissions) -> Vec<Heard> {
+        if self.said.is_empty() {
+            return heard.to_vec();
+        }
+        let spans: Vec<(usize, usize)> = self
+            .said
+            .iter()
+            .map(|s| (emissions.frame_at(s.start), emissions.frame_at(s.end).max(emissions.frame_at(s.start) + 1)))
+            .collect();
+        // A heard word belongs to the correction its middle falls in.
+        let mut out: Vec<Heard> = heard
+            .iter()
+            .filter(|h| {
+                let mid = (h.start + h.end) / 2;
+                !spans.iter().any(|&(f0, f1)| (f0..f1).contains(&mid))
+            })
+            .cloned()
+            .collect();
+        for (s, &(f0, f1)) in self.said.iter().zip(&spans) {
+            let words: Vec<String> = s.text.split_whitespace().flat_map(|w| spoken_form(w).0).collect();
+            let spelled: Vec<Vec<usize>> = words.iter().filter_map(|w| ctc::spell(w)).collect();
+            if words.is_empty() || spelled.len() != words.len() {
+                continue;
+            }
+            let placed = ctc::force_align(emissions, f0, f1, &spelled);
+            let n = words.len();
+            for (k, text) in words.into_iter().enumerate() {
+                let (start, end, score) = match &placed {
+                    Some(p) => (p[k].start, p[k].end.max(p[k].start + 1), p[k].score),
+                    None => (f0 + (f1 - f0) * k / n, (f0 + (f1 - f0) * (k + 1) / n).max(f0 + (f1 - f0) * k / n + 1), 0.0),
+                };
+                out.push(Heard { text, start, end, score });
+            }
+        }
+        out.sort_by_key(|h| h.start);
+        out
     }
 
     /// Mark a retake at `at`, undoing any "not a retake" that covered it.
@@ -375,7 +446,7 @@ pub fn analyse_with(
             sentence_start: t.sentence_start,
         })
         .collect();
-    let heard = &join_split_words(heard, &tokens);
+    let heard = &join_split_words(&overrides.heard_with_said(heard, emissions), &tokens);
     let heard_text: Vec<&str> = heard.iter().map(|h| h.text.as_str()).collect();
     let sec = |frame: usize| emissions.seconds(frame);
     let hints = overrides.hints(heard, sec);
@@ -789,9 +860,12 @@ pub fn analyse_with(
                 confidence: clarity.exp().clamp(0.0, 1.0),
                 why,
                 retake_at: (!ins.filler)
-                    .then(|| retake_offset(script, ins.before, &words))
-                    .flatten()
-                    .and_then(|k| ins.starts.get(k).copied()),
+                    .then(|| {
+                        retake_offset(script, ins.before, &words)
+                            .and_then(|k| ins.starts.get(k).copied())
+                            .or_else(|| reads_ahead(script, ins.before, &words).then_some(ins.end))
+                    })
+                    .flatten(),
             });
         }
     }
@@ -1081,6 +1155,24 @@ pub fn retake_offset(script: &ScriptDoc, before: usize, words: &[&str]) -> Optio
     None
 }
 
+/// Whether added words are a whole first go at the script words right after
+/// them, given up on and read again: "miss brown" before "Mrs Brown". The
+/// reader went back where they end. Held to the same loose letters and close
+/// first word as [`retake_offset`].
+fn reads_ahead(script: &ScriptDoc, before: usize, words: &[&str]) -> bool {
+    let tail: String = words.concat();
+    let Some(first) = script.words.get(before).map(|w| w.spoken.concat()) else {
+        return false;
+    };
+    if tail.len() < 3 || distance(words[0], &first) > 0.34 {
+        return false;
+    }
+    (1..=(words.len() + 1).min(script.words.len() - before)).any(|m| {
+        let target: String = (before..before + m).flat_map(|w| script.words[w].spoken.clone()).collect();
+        distance(&tail, &target) <= 0.2
+    })
+}
+
 /// Whether added words are a start at what comes next ("the ca" before "the
 /// cat") or a repeat of what was just read, rather than words of the reader's
 /// own. Matched as a run against the script on either side of the
@@ -1351,6 +1443,69 @@ mod tests {
         assert!(o.retakes.is_empty(), "calling it one reading undoes the retake");
         let c = analyse_with(&doc, &e, &heard, &levels, &o);
         assert!(c.groups.is_empty());
+    }
+
+    #[test]
+    fn a_retake_of_a_title_written_without_its_stop_goes_back_to_the_title() {
+        let script = "“A bear? On Paddington station?” Mrs Brown looked at her husband in amazement.";
+        let said = "a bear on paddington station miss brown / missus brown looked at her husband in amazement";
+        let (doc, e, heard, levels) = crate::synthetic::said(script, said);
+        let levels = Levels { frame_db: &levels };
+        let a = analyse(&doc, &e, &heard, &levels);
+        // The first go reads as added words before "Mrs", which can be cut,
+        // or called the retake it is: the reader went back where it ends.
+        let added = a.divergences.iter().find(|d| d.kind == Kind::Insertion).expect("added words");
+        let mrs = doc.words.iter().position(|w| w.raw == "Mrs").unwrap();
+        assert_eq!(added.from, mrs, "{:#?}", a.divergences);
+        assert_eq!(added.retake_at, Some(added.end));
+        let mut o = Overrides::default();
+        o.mark_retake(added.retake_at.unwrap());
+        let b = analyse_with(&doc, &e, &heard, &levels, &o);
+        assert_eq!(b.groups.len(), 1, "{:#?}", b.divergences);
+        assert_eq!(b.passes[b.groups[0].passes[1]].from, mrs, "the retake reads “Mrs” again, not only “Brown”");
+        assert!(b.groups[0].from <= mrs);
+    }
+
+    #[test]
+    fn what_the_person_says_was_read_replaces_what_was_heard() {
+        let script = "Mrs Brown looked up at the board.";
+        let said = "misses brown looked up at the board";
+        let (doc, e, heard, levels) = crate::synthetic::said(script, said);
+        let levels = Levels { frame_db: &levels };
+        let a = analyse(&doc, &e, &heard, &levels);
+        let d = a.divergences.iter().find(|d| d.from == 0).expect("the transcript heard something else");
+        let (start, end) = (d.start, d.end);
+
+        let mut o = Overrides::default();
+        o.mark_said(start - 0.01, end + 0.01, "Mrs");
+        let b = analyse_with(&doc, &e, &heard, &levels, &o);
+        assert!(b.divergences.iter().all(|d| d.from != 0), "{:#?}", b.divergences);
+        let r = b.passes[0].read(0).expect("the word is read");
+        assert!(r.start >= start - 0.05 && r.end <= end + 0.05, "{r:?} keeps its place in {start}..{end}");
+
+        // A second correction over the same stretch replaces the first.
+        o.mark_said(start - 0.02, end, "Miss");
+        assert_eq!(o.said.len(), 1);
+        let c = analyse_with(&doc, &e, &heard, &levels, &o);
+        assert!(c.divergences.iter().any(|d| d.from == 0 && d.heard == "miss"), "{:#?}", c.divergences);
+    }
+
+    #[test]
+    fn correcting_what_was_heard_finds_the_retake_it_hid() {
+        // The transcript made a mess of the second reading, so it routed as
+        // added words; spelled out, it is the retake it was.
+        let script = "So Mr. Bucket took his hat off and sat down.";
+        let said = "so mister bucket took his hat off / tok hiz kat orf and sat down";
+        let (doc, e, heard, levels) = crate::synthetic::said(script, said);
+        let levels = Levels { frame_db: &levels };
+        let a = analyse(&doc, &e, &heard, &levels);
+        assert!(a.groups.is_empty(), "{:#?}", a.divergences);
+        let added = a.divergences.iter().find(|d| d.kind == Kind::Insertion).expect("added words");
+        let mut o = Overrides::default();
+        o.mark_said(added.start - 0.01, added.end + 0.01, "took his hat off");
+        let b = analyse_with(&doc, &e, &heard, &levels, &o);
+        assert_eq!(b.groups.len(), 1, "{:#?}", b.divergences);
+        assert!(b.divergences.iter().all(|d| d.kind != Kind::Insertion), "{:#?}", b.divergences);
     }
 
     #[test]

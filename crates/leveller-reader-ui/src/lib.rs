@@ -20,7 +20,7 @@ use std::path::PathBuf;
 use leveller_io::reader::{PauseSettings, Phase, Project, Recent, Settings};
 use leveller_model::transcriber::{TranscriberSpec, WAV2VEC2_READING, transcriber};
 use leveller_reader::analysis::{Class, Kind, Overrides};
-use leveller_reader::edit::{self, Decisions, EditMap, GroupStatus, Pause, Piece, Resolution};
+use leveller_reader::edit::{self, Decisions, EditMap, GroupStatus, Pause, Piece, Resolution, Side};
 use leveller_reader::script::ScriptDoc;
 use serde::Serialize;
 
@@ -55,6 +55,46 @@ pub(crate) fn alike(p: &Project, doc: &ScriptDoc, id: &str) -> Vec<String> {
 /// and heard, plain.
 pub(crate) fn alike_key(doc: &ScriptDoc, x: &leveller_reader::analysis::Divergence) -> (Kind, String, String) {
     (x.kind, plain(&doc.excerpt(x.from, x.to)), plain(&x.heard))
+}
+
+/// What the transcript heard over `start..end` of the recording, every take
+/// and every added word, in the order they were said: the words a
+/// correction of that stretch replaces. A word read as written is given as
+/// the script writes it, so the person corrects their own text, not the
+/// model's spelling of it.
+pub(crate) fn heard_between(p: &Project, doc: &ScriptDoc, start: f64, end: f64) -> String {
+    let inside = |a: f64, b: f64| (start..end).contains(&((a + b) / 2.0));
+    let mut words: Vec<(f64, String)> = Vec::new();
+    for pass in &p.analysis.passes {
+        for r in &pass.words {
+            let (a, b) = r.heard_span;
+            if inside(a, b) {
+                let text = r.heard.clone().unwrap_or_else(|| as_typed(&doc.words[r.word].raw));
+                words.push((a, text));
+            }
+        }
+        for ins in &pass.inserted {
+            let texts: Vec<&str> = ins.text.split_whitespace().collect();
+            for (k, text) in texts.iter().enumerate() {
+                let a = ins.starts.get(k).copied().unwrap_or(ins.start);
+                let b = ins.starts.get(k + 1).copied().unwrap_or(ins.end);
+                if inside(a, b) {
+                    words.push((a, (*text).to_string()));
+                }
+            }
+        }
+    }
+    words.sort_by(|x, y| x.0.total_cmp(&y.0));
+    words.into_iter().map(|w| w.1).collect::<Vec<_>>().join(" ")
+}
+
+/// A script word as a person would type it: its quotation marks and phrase
+/// punctuation off, its capital and any full stop kept, because those are
+/// what make "Mrs" and "Dr." read as titles.
+fn as_typed(raw: &str) -> String {
+    raw.trim_start_matches(|c: char| !c.is_alphanumeric())
+        .trim_end_matches(|c: char| !c.is_alphanumeric() && c != '.')
+        .to_string()
 }
 
 fn plain(text: &str) -> String {
@@ -114,6 +154,20 @@ pub enum Playback {
     /// Pieces of the recording, cut and joined as the edit would.
     Pieces(Vec<Piece>),
 }
+
+/// A correction of what was said, being written.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SaidDraft {
+    /// Seconds of the recording.
+    pub start: f64,
+    pub end: f64,
+    pub heard: String,
+}
+
+/// The longest stretch whose words can be corrected at once. Longer, a
+/// selection made by mistake would replace a page of transcript with what
+/// fits in a text field.
+const SAID_MAX_SEC: f64 = 30.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
@@ -262,10 +316,24 @@ pub enum Msg {
     MarkRetake(String),
     /// A retake group was read once: the later passes are added words.
     NotRetake(usize),
+    /// Ask what was really said over `from..to` of the timeline shown.
+    AskSaid { from: f64, to: f64 },
+    /// Ask what was really said where a suggestion is: a divergence's
+    /// words, or every take of a retake.
+    AskSaidAt(String),
+    /// What was said, for the stretch asked about. The analysis runs again
+    /// with it in place of what the transcript heard.
+    Said(String),
+    CancelSaid,
+    /// Play the stretch being corrected, as recorded.
+    PlaySaid,
     ToggleFilter(Class),
     Take { group: usize, member: usize, from: usize, to: usize },
     TakeAll { group: usize, member: usize },
     Nudge { group: usize, at: usize, direction: i32 },
+    /// Move one edge of a comp's segment (member `member`'s words
+    /// `from..to`) to `at` seconds of the recording.
+    Trim { group: usize, member: usize, from: usize, to: usize, side: Side, at: f64 },
     ResetGroup(usize),
     SetGroupStatus { group: usize, status: GroupStatus },
     Hear(Hear),
@@ -334,6 +402,9 @@ pub struct Model {
     selected: Option<String>,
     /// Where a correction was made, to select what it became.
     focus_at: Option<f64>,
+    /// The stretch of the recording the person is saying the words of, and
+    /// what the transcript heard there, to start from.
+    said: Option<SaidDraft>,
     hidden: BTreeSet<Class>,
     undo: Vec<Decisions>,
     redo: Vec<Decisions>,
@@ -372,6 +443,7 @@ impl Model {
             hear: Hear::Edit,
             selected: None,
             focus_at: None,
+            said: None,
             hidden: default_hidden(),
             undo: Vec::new(),
             redo: Vec::new(),
@@ -752,6 +824,48 @@ impl Model {
                 }
                 self.reanalyse(overrides, first)
             }
+            Msg::AskSaid { from, to } => {
+                let (from, to) = (from.min(to), from.max(to));
+                let (start, end) = match self.hear {
+                    Hear::Original => (from, to),
+                    Hear::Edit => {
+                        let sources = self.map.sources(from, to);
+                        let start = sources.iter().map(|s| s.0).fold(f64::INFINITY, f64::min);
+                        let end = sources.iter().map(|s| s.1).fold(f64::NEG_INFINITY, f64::max);
+                        if start >= end {
+                            return None;
+                        }
+                        (start, end)
+                    }
+                };
+                self.ask_said(start, end)
+            }
+            Msg::AskSaidAt(id) => {
+                let a = &self.project.as_ref()?.analysis;
+                let (start, end) = match a.divergences.iter().find(|d| d.id == id) {
+                    Some(d) => (d.start, d.end),
+                    None => edit::group_region(a, a.groups.iter().find(|g| g.id == id)?)?,
+                };
+                self.ask_said(start, end)
+            }
+            Msg::Said(text) => {
+                let draft = self.said.take()?;
+                if text.split_whitespace().collect::<Vec<_>>().join(" ") == draft.heard {
+                    return None;
+                }
+                let project = self.project.as_ref()?;
+                let mut overrides = project.decisions.overrides.clone();
+                overrides.mark_said(draft.start, draft.end, &text);
+                self.reanalyse(overrides, draft.start)
+            }
+            Msg::CancelSaid => {
+                self.said = None;
+                None
+            }
+            Msg::PlaySaid => {
+                let s = self.said.as_ref()?;
+                Some(Effect::Play(Playback::Range { start: s.start, end: s.end }))
+            }
             Msg::ToggleFilter(class) => {
                 if !self.hidden.remove(&class) {
                     self.hidden.insert(class);
@@ -772,6 +886,15 @@ impl Model {
             Msg::Nudge { group, at, direction } => self.with_group(group, |p, g, notice| {
                 match p.decisions.nudge(&p.analysis.passes, &p.analysis.groups[g], at, direction) {
                     Ok(_) => true,
+                    Err(why) => {
+                        *notice = Some(why);
+                        false
+                    }
+                }
+            }),
+            Msg::Trim { group, member, from, to, side, at } => self.with_group(group, |p, g, notice| {
+                match p.decisions.trim(&p.analysis, &p.analysis.groups[g], member, from, to, side, at) {
+                    Ok(()) => true,
                     Err(why) => {
                         *notice = Some(why);
                         false
@@ -925,6 +1048,7 @@ impl Model {
         self.doc = Some(project.script_doc());
         self.project = Some(project);
         self.selected = None;
+        self.said = None;
         self.refresh_edit();
     }
 
@@ -1036,19 +1160,36 @@ impl Model {
             }),
             "res" => self.change(|p, _| p.decisions.resolutions.remove(rest).is_some()),
             "group" => self.change(|p, _| p.decisions.groups.remove(rest).is_some()),
-            "retake" | "notRetake" => {
+            "retake" | "notRetake" | "said" => {
                 let project = self.project.as_ref()?;
                 let mut overrides = project.decisions.overrides.clone();
                 let i = index?;
-                let at = if kind == "retake" {
-                    (i < overrides.retakes.len()).then(|| overrides.retakes.remove(i))?
-                } else {
-                    (i < overrides.not_retakes.len()).then(|| overrides.not_retakes.remove(i).0)?
+                let at = match kind { "retake" =>
+                    (i < overrides.retakes.len()).then(|| overrides.retakes.remove(i))?,
+                    "notRetake" =>
+                    (i < overrides.not_retakes.len()).then(|| overrides.not_retakes.remove(i).0)?,
+                    _ => (i < overrides.said.len()).then(|| overrides.said.remove(i).start)?,
                 };
                 self.reanalyse(overrides, at)
             }
             _ => None,
         }
+    }
+
+    /// Start correcting what was said over `start..end` of the recording,
+    /// with what the transcript heard there written out to start from.
+    fn ask_said(&mut self, start: f64, end: f64) -> Option<Effect> {
+        if self.is_working() {
+            return None;
+        }
+        if end - start > SAID_MAX_SEC {
+            self.notice = Some(format!("Choose a shorter stretch to say what was read: at most {SAID_MAX_SEC:.0} seconds."));
+            return None;
+        }
+        let project = self.project.as_ref()?;
+        let doc = self.doc.as_ref()?;
+        self.said = Some(SaidDraft { start, end, heard: heard_between(project, doc, start, end) });
+        None
     }
 
     /// Run the analysis again with new corrections, and select what is at

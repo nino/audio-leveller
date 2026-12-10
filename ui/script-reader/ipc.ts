@@ -152,12 +152,42 @@ export interface TakeFolder {
   suggested: (number | null)[];
   /** Script indices of the first word after each change of take. */
   joins: number[];
+  /** The comp's runs of words from one take, with their edges in time. */
+  segments: Segment[];
   doubtful: boolean;
+}
+
+/** A run of a comp's words from one take, as its edges can be moved. */
+export interface Segment {
+  member: number;
+  /** Script words `from..to`. */
+  from: number;
+  to: number;
+  /** In seconds of the recording, and how far either edge may go. */
+  start: number;
+  end: number;
+  reach: [number, number];
+  trimmedStart: boolean;
+  trimmedEnd: boolean;
+  /** Where it starts and ends in the edit. */
+  at: number;
+  until: number;
+}
+
+export type Side = "start" | "end";
+
+/** A correction of what was said, being written. */
+export interface SaidView {
+  /** In seconds of the recording. */
+  start: number;
+  end: number;
+  /** What the transcript heard there. */
+  heard: string;
 }
 
 export interface EditView {
   id: string;
-  kind: "cut" | "script" | "pickup" | "takes" | "retake" | "pause" | "heard";
+  kind: "cut" | "script" | "pickup" | "takes" | "retake" | "pause" | "heard" | "said";
   label: string;
   /** In seconds of the recording. */
   at: number;
@@ -197,6 +227,8 @@ export interface EditorView {
   pauseSettings: PauseSettings;
   /** Long pauses not yet tightened. */
   longPauses: number;
+  /** A correction of what was said, being written. */
+  said: SaidView | null;
 }
 
 export interface Chapter {
@@ -281,6 +313,12 @@ export type Input =
   | { kind: "take"; group: number; member: number; from: number; to: number }
   | { kind: "takeAll"; group: number; member: number }
   | { kind: "nudge"; group: number; at: number; direction: number }
+  | { kind: "trim"; group: number; member: number; from: number; to: number; side: Side; at: number }
+  | { kind: "askSaid"; from: number; to: number }
+  | { kind: "askSaidAt"; id: string }
+  | { kind: "said"; text: string }
+  | { kind: "cancelSaid" }
+  | { kind: "playSaid" }
   | { kind: "resetGroup"; group: number }
   | { kind: "setGroupStatus"; group: number; status: GroupStatus }
   | { kind: "hear"; hear: Hear }

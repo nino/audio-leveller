@@ -10,7 +10,7 @@
  * suggestions, not a list of chores.
  *
  * Keys: space play or stop, ← → word by word, ⌫ cut the selection, p send it
- * to the re-record list, o hear the original or the edit, ⌘Z ⇧⌘Z undo and redo,
+ * to the re-record list, w say what was said there (or at a suggestion), o hear the original or the edit, ⌘Z ⇧⌘Z undo and redo,
  * ⇥ ⇧⇥ next and previous open suggestion, j k next and previous suggestion,
  * and on a suggestion a, s, i, x, k, r, n as its buttons say.
  */
@@ -24,6 +24,7 @@ import {
   type PauseSettings,
   type PauseView,
   type Resolution,
+  type SaidView,
   type View,
   type WordView,
 } from "./ipc";
@@ -131,6 +132,12 @@ export function Editor({ view, editor, send }: Props) {
     setSelection(null);
   }, [selection, send, setCursor]);
 
+  // What was said over the selection, or else at the suggestion open.
+  const askSaid = useCallback(() => {
+    if (selection && selection.to - selection.from >= 0.01) send({ kind: "askSaid", from: selection.from, to: selection.to });
+    else if (selected) send({ kind: "askSaidAt", id: selected.id });
+  }, [selection, selected, send]);
+
   const pickup = useCallback(() => {
     if (!selection?.words) return;
     const [a, b] = selection.words;
@@ -189,6 +196,9 @@ export function Editor({ view, editor, send }: Props) {
           break;
         case "p":
           pickup();
+          break;
+        case "w":
+          askSaid();
           break;
         case "o":
           send({ kind: "hear", hear: axis.edit ? "original" : "edit" });
@@ -291,6 +301,16 @@ export function Editor({ view, editor, send }: Props) {
       </div>
       <div className="editor-body">
         <div className="text-col">
+          {editor.said && (
+            <SaidSheet
+              key={`${editor.said.start}:${editor.said.end}`}
+              said={editor.said}
+              playing={view.playing}
+              onPlay={() => send({ kind: view.playing ? "stop" : "playSaid" })}
+              onSay={(text) => send({ kind: "said", text })}
+              onCancel={() => send({ kind: "cancelSaid" })}
+            />
+          )}
           <SelectionBar
             selection={selection}
             restorable={restorable}
@@ -298,6 +318,7 @@ export function Editor({ view, editor, send }: Props) {
             onPlay={play}
             onCut={cut}
             onPickup={pickup}
+            onSaid={askSaid}
             onRestore={() => {
               if (selection) send({ kind: "restore", from: selection.from, to: selection.to });
             }}
@@ -352,6 +373,7 @@ function SelectionBar(props: {
   onPlay: () => void;
   onCut: () => void;
   onPickup: () => void;
+  onSaid: () => void;
   onRestore: () => void;
   onClear: () => void;
   /** What the bar holds when nothing is selected. */
@@ -377,6 +399,9 @@ function SelectionBar(props: {
               Re-record <kbd>p</kbd>
             </button>
           )}
+          <button className="aqua-button small" onClick={props.onSaid} title="Tell the transcript what was said here">
+            What was said… <kbd>w</kbd>
+          </button>
           {props.restorable && (
             <button className="aqua-button small" onClick={props.onRestore}>
               Restore
@@ -631,6 +656,7 @@ function Script(props: {
         ...(sel.words
           ? [{ label: "Re-record these words", run: () => send({ kind: "pickup", from: sel.words![0], to: sel.words![1] + 1 }) }]
           : []),
+        { label: "What was said…", disabled: sel.to - sel.from < 0.01, run: () => send({ kind: "askSaid", from: sel.from, to: sel.to }) },
       ]);
       return out;
     }
@@ -667,6 +693,7 @@ function Script(props: {
           ? []
           : [{ label: `Re-record ${quote(word.raw)}`, run: () => send({ kind: "pickup", from: i, to: i + 1 }) }]),
         { label: `Add a pause before ${quote(word.raw)}`, run: () => send({ kind: "addPause", at: a }) },
+        { label: "What was said here…", run: () => send({ kind: "askSaid", from: a, to: b }) },
       ]);
     }
     return out;
@@ -880,6 +907,60 @@ function PauseChip({
 /** The longest a pause can be dragged to. */
 const PAUSE_SCALE = 3;
 
+/**
+ * What was really said over a stretch of the recording, typed over what the
+ * transcript heard there. The analysis runs again with it, so it moves
+ * whatever followed from the mishearing: a misreading that was not one,
+ * added words that were a retake, a retake that went back to the wrong word.
+ */
+function SaidSheet(props: {
+  said: SaidView;
+  playing: boolean;
+  onPlay: () => void;
+  onSay: (text: string) => void;
+  onCancel: () => void;
+}) {
+  const { said } = props;
+  const [text, setText] = useState(said.heard);
+  const field = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    field.current?.focus();
+    field.current?.select();
+  }, []);
+  return (
+    <form
+      className="said-sheet"
+      onSubmit={(e) => {
+        e.preventDefault();
+        props.onSay(text);
+      }}
+      onKeyDown={(e) => {
+        if (e.key !== "Escape") return;
+        e.preventDefault();
+        e.stopPropagation();
+        props.onCancel();
+      }}
+    >
+      <label className="said-label" htmlFor="said-text">
+        What was said from <span className="figures">{formatTime(said.start)}</span> to{" "}
+        <span className="figures">{formatTime(said.end)}</span>
+      </label>
+      <div className="said-row">
+        <button type="button" className="aqua-button small" aria-label={props.playing ? "Stop" : "Play"} onClick={props.onPlay}>
+          {props.playing ? "■" : "▶"}
+        </button>
+        <input id="said-text" ref={field} className="said-text" value={text} spellCheck={false} onChange={(e) => setText(e.target.value)} />
+        <button type="button" className="aqua-button small" onClick={props.onCancel}>
+          Cancel
+        </button>
+        <button type="submit" className="aqua-button small primary">
+          Correct
+        </button>
+      </div>
+    </form>
+  );
+}
+
 /** The length a changed pause has, as a handle to drag from nothing to three seconds. */
 function PauseHandle(props: {
   pause: PauseView;
@@ -1073,6 +1154,7 @@ function actionsFor(issue: IssueView): Action[] {
         title: "A deliberate repetition: leave all the takes in",
       },
       { label: "Not a retake", key: "n", pressed: false, input: { kind: "notRetake", group }, title: "The words were read once; the later reading is added words" },
+      said(issue),
     ];
   }
   const resolve = (resolution: Resolution, label: string, key: string, title?: string): Action => ({
@@ -1093,6 +1175,7 @@ function actionsFor(issue: IssueView): Action[] {
     if (issue.canRetake) {
       out.push({ label: "It's a retake", key: "r", pressed: false, input: { kind: "markRetake", id: issue.id }, title: "The reader went back here" });
     }
+    out.push(said(issue));
     return out;
   }
   return [
@@ -1100,7 +1183,13 @@ function actionsFor(issue: IssueView): Action[] {
     resolve("acceptRead", "Accept as read", "a", "The reading is fine: the script changes to match it"),
     resolve("keepScript", "Re-record", "s", "Record it again"),
     resolve("ignore", "Dismiss", "i"),
+    said(issue),
   ];
+}
+
+/** Tell the transcript what was really said where a suggestion is. */
+function said(issue: IssueView): Action {
+  return { label: "What was said…", key: "w", pressed: false, input: { kind: "askSaidAt", id: issue.id }, title: "Tell the transcript what was said here" };
 }
 
 function IssueActions({ issue, playing, send }: { issue: IssueView; playing: boolean; send: Send }) {

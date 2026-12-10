@@ -153,6 +153,71 @@ fn added_words_can_be_called_a_retake_and_a_group_can_be_called_one_reading() {
 }
 
 #[test]
+fn what_was_said_starts_from_what_was_heard_and_runs_the_analysis_again() {
+    let mut m = opened();
+    let p = m.project().unwrap().clone();
+    let aside = p.analysis.divergences.iter().find(|d| d.class == Class::Aside).unwrap();
+    assert_eq!(m.update(Msg::AskSaidAt(aside.id.clone())), None);
+    let said = m.view().editor.unwrap().said.expect("the question is open");
+    assert_eq!(said.heard, aside.heard, "it starts from what the transcript heard");
+    assert_eq!((said.start, said.end), (aside.start, aside.end));
+
+    // Saying what it already says changes nothing.
+    assert_eq!(m.update(Msg::Said(format!(" {} ", aside.heard))), None);
+    assert!(m.view().editor.unwrap().said.is_none());
+
+    m.update(Msg::AskSaidAt(aside.id.clone()));
+    let Some(Effect::Analyse { decisions: Some(d), .. }) = m.update(Msg::Said("and  so forth".into())) else {
+        panic!("a correction runs the analysis again");
+    };
+    assert_eq!(d.overrides.said.len(), 1);
+    assert_eq!(d.overrides.said[0].text, "and so forth");
+    m.update(Msg::Analysed(Ok(Box::new(Project { decisions: *d, ..p.clone() }))));
+    let editor = m.view().editor.unwrap();
+    assert!(editor.said.is_none());
+    let edit = editor.edits.iter().find(|e| e.kind == "said").expect("the correction is in the list");
+    assert!(
+        matches!(m.update(Msg::RemoveEdit(edit.id.clone())), Some(Effect::Analyse { decisions: Some(d), .. }) if d.overrides.said.is_empty())
+    );
+}
+
+#[test]
+fn a_retake_asks_about_every_take_and_a_long_selection_is_refused() {
+    let mut m = opened();
+    let g = m.project().unwrap().analysis.groups[0].clone();
+    m.update(Msg::AskSaidAt(g.id.clone()));
+    let said = m.view().editor.unwrap().said.unwrap();
+    assert!(said.heard.contains("dependable") && said.heard.contains("secon"), "{}", said.heard);
+    assert!(said.heard.starts_with("Nobody"), "words read as written are given as the script writes them: {}", said.heard);
+    m.update(Msg::CancelSaid);
+    assert!(m.view().editor.unwrap().said.is_none());
+
+    m.update(Msg::Hear(Hear::Original));
+    m.update(Msg::AskSaid { from: 0.0, to: 100.0 });
+    assert!(m.view().editor.unwrap().said.is_none());
+    assert!(m.view().notice.is_some());
+}
+
+#[test]
+fn a_comp_edge_moves_in_time_and_can_be_undone() {
+    let mut m = opened();
+    let folder = m.view().editor.unwrap().takes[0].clone();
+    let seg = folder.segments.last().unwrap().clone();
+    let effect =
+        m.update(Msg::Trim { group: 0, member: seg.member, from: seg.from, to: seg.to, side: Side::Start, at: seg.start - 0.1 });
+    assert!(matches!(effect, Some(Effect::Save(_))));
+    let now = m.view().editor.unwrap().takes[0].segments.last().unwrap().clone();
+    assert!(now.trimmed_start && now.start < seg.start, "{now:?}");
+    assert!(m.view().editor.unwrap().edits.iter().any(|e| e.kind == "takes"));
+    m.update(Msg::Undo);
+    assert_eq!(m.view().editor.unwrap().takes[0].segments.last().unwrap(), &seg);
+
+    let input: Input =
+        serde_json::from_str(r#"{"kind":"trim","group":0,"member":1,"from":3,"to":5,"side":"end","at":2.5}"#).unwrap();
+    assert_eq!(Msg::from(input), Msg::Trim { group: 0, member: 1, from: 3, to: 5, side: Side::End, at: 2.5 });
+}
+
+#[test]
 fn the_window_opens_on_the_chapters_and_lists_them_again_on_the_way_back() {
     let mut m = ready();
     assert_eq!(m.view().screen, "chapters");

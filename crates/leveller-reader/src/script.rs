@@ -339,6 +339,9 @@ const ABBREVIATIONS: [(&str, &[&str]); 15] = [
     ("km", &["kilometres"]),
 ];
 
+/// Abbreviations that are titles, read out even without their full stop.
+const TITLES: [&str; 4] = ["dr", "mr", "mrs", "ms"];
+
 /// The spoken form of one written word, and the rule that produced it when it
 /// was more than lowercasing and stripping punctuation.
 pub fn spoken_form(raw: &str) -> (Vec<String>, Option<&'static str>) {
@@ -353,11 +356,17 @@ pub fn spoken_form(raw: &str) -> (Vec<String>, Option<&'static str>) {
     let with_stop = folded
         .trim_end_matches(|c: char| TRAILING.contains(&c) || matches!(c, ',' | ';' | ':'))
         .ends_with('.');
+    // Titles are the exception: British style writes "Mr", "Mrs", "Ms" and
+    // "Dr" with no stop, and none of them is an ordinary word, so before a
+    // name, capitalised, they are read out whatever the punctuation. Left as
+    // letters, "Mrs" was a misreading wherever it was read correctly, and a
+    // retake that read it again could not be routed back to it.
+    let title = core.chars().next().is_some_and(char::is_uppercase) && TITLES.contains(&core_lower.as_str());
     for (abbr, expansion) in ABBREVIATIONS {
         let hit = if abbr == "&" {
             core_lower == "&"
         } else {
-            with_stop && core_lower == abbr
+            (with_stop || title) && core_lower == abbr
         };
         if hit {
             return (expansion.iter().map(|s| (*s).to_string()).collect(), Some("abbreviation"));
@@ -628,6 +637,17 @@ mod tests {
         // On its own "No." is the word; see `no_is_number_only_before_one`.
         assert_eq!(spoken("No."), "no");
         assert_eq!(spoken("&"), "and");
+    }
+
+    #[test]
+    fn a_title_is_read_out_without_its_full_stop() {
+        assert_eq!(spoken("Mrs"), "missus");
+        assert_eq!(spoken("Mr"), "mister");
+        assert_eq!(spoken("Dr"), "doctor");
+        assert_eq!(spoken("MRS"), "missus");
+        // Not a title when it is not capitalised, nor any other abbreviation.
+        assert_eq!(spoken("ms"), "ms");
+        assert_eq!(spoken("St"), "st");
     }
 
     #[test]
