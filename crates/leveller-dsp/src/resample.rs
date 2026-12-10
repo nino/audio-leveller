@@ -111,53 +111,89 @@ pub fn resampled_length(length: usize, from_rate: u32, to_rate: u32) -> usize {
     (length as f64 * f64::from(to_rate) / f64::from(from_rate)).round() as usize
 }
 
-/// Resample one channel.
+/// A conversion between two rates that answers one output frame at a time.
 ///
-/// Samples off either end of the input are taken as zero, but the per-output
-/// normalisation divides by the *whole* tap sum, those out-of-range taps
-/// included. Dividing by only the in-range sum instead would scale the edge
-/// frames up by the reciprocal of whatever fraction of the window survived,
-/// turning the boundary into a burst; this way it fades.
-fn resample_channel(
-    input: &[f32],
-    out_length: usize,
+/// [`resample`] converts a whole signal up front, which is right for the
+/// chain. Playback wants the other shape: a 44.1 kHz recording on a 48 kHz
+/// device has to be converted, but converting six minutes of it before the
+/// first sound comes out is seconds of waiting after every click on Play. With
+/// this the audio callback converts only the frames it is about to play. It
+/// allocates nothing after [`Converter::new`], so it is safe on an audio
+/// thread, and [`resample`] is built on it, so the two give the same samples.
+/// That includes equal rates: a conversion that is not a conversion reads the
+/// input as it is rather than filtering it.
+pub struct Converter {
+    from_rate: u32,
+    to_rate: u32,
     ratio: f64,
-    filter: &FilterTable,
-) -> Vec<f32> {
-    let scale = 2.0 * filter.cutoff * TABLE_PER_ZERO as f64; // input samples → table index
-    let max_index = filter.table.len() - 2;
+    filter: FilterTable,
+}
 
-    (0..out_length)
-        .map(|m| {
-            let centre = m as f64 / ratio;
-            let first = (centre - filter.half_width).ceil() as i64;
-            let last = (centre + filter.half_width).floor() as i64;
+impl Converter {
+    /// # Panics
+    /// If either rate is zero.
+    pub fn new(from_rate: u32, to_rate: u32, options: &ResampleOptions) -> Self {
+        assert!(
+            from_rate > 0 && to_rate > 0,
+            "sample rates must be positive"
+        );
+        let ratio = f64::from(to_rate) / f64::from(from_rate);
+        Self {
+            from_rate,
+            to_rate,
+            ratio,
+            filter: FilterTable::build(ratio, options),
+        }
+    }
 
-            let mut acc = 0.0;
-            let mut weight = 0.0;
-            for n in first..=last {
-                let index = (centre - n as f64).abs() * scale;
-                let i = index as usize;
-                if i > max_index {
-                    continue;
-                }
-                let frac = index - i as f64;
-                let h = filter.table[i] + frac * (filter.table[i + 1] - filter.table[i]);
-                weight += h;
-                if let Ok(n) = usize::try_from(n)
-                    && n < input.len()
-                {
-                    acc += f64::from(input[n]) * h;
-                }
+    /// How many output frames `length` input frames make.
+    pub fn output_length(&self, length: usize) -> usize {
+        resampled_length(length, self.from_rate, self.to_rate)
+    }
+
+    /// Output frame `m` of `input`.
+    ///
+    /// Samples off either end of the input are taken as zero, but the
+    /// normalisation divides by the *whole* tap sum, those out-of-range taps
+    /// included. Dividing by only the in-range sum instead would scale the edge
+    /// frames up by the reciprocal of whatever fraction of the window survived,
+    /// turning the boundary into a burst; this way it fades.
+    pub fn sample(&self, input: &[f32], m: usize) -> f32 {
+        if self.from_rate == self.to_rate {
+            return input.get(m).copied().unwrap_or(0.0);
+        }
+        let filter = &self.filter;
+        let scale = 2.0 * filter.cutoff * TABLE_PER_ZERO as f64; // input samples → table index
+        let max_index = filter.table.len() - 2;
+
+        let centre = m as f64 / self.ratio;
+        let first = (centre - filter.half_width).ceil() as i64;
+        let last = (centre + filter.half_width).floor() as i64;
+
+        let mut acc = 0.0;
+        let mut weight = 0.0;
+        for n in first..=last {
+            let index = (centre - n as f64).abs() * scale;
+            let i = index as usize;
+            if i > max_index {
+                continue;
             }
-
-            if weight != 0.0 {
-                (acc / weight) as f32
-            } else {
-                0.0
+            let frac = index - i as f64;
+            let h = filter.table[i] + frac * (filter.table[i + 1] - filter.table[i]);
+            weight += h;
+            if let Ok(n) = usize::try_from(n)
+                && n < input.len()
+            {
+                acc += f64::from(input[n]) * h;
             }
-        })
-        .collect()
+        }
+
+        if weight != 0.0 {
+            (acc / weight) as f32
+        } else {
+            0.0
+        }
+    }
 }
 
 /// Convert every channel from `from_rate` to `to_rate`, with the default filter.
@@ -186,14 +222,13 @@ pub fn resample_with(
         return channels.to_vec();
     }
 
-    let ratio = f64::from(to_rate) / f64::from(from_rate);
-    let filter = FilterTable::build(ratio, options);
-
+    let converter = Converter::new(from_rate, to_rate, options);
     channels
         .iter()
         .map(|channel| {
-            let out_length = resampled_length(channel.len(), from_rate, to_rate);
-            resample_channel(channel, out_length, ratio, &filter)
+            (0..converter.output_length(channel.len()))
+                .map(|m| converter.sample(channel, m))
+                .collect()
         })
         .collect()
 }
@@ -226,6 +261,16 @@ mod tests {
     fn converting_to_the_same_rate_is_exact() {
         let input = vec![sine(1000.0, 0.1, 48_000, 0.5)];
         assert_eq!(resample(&input, 48_000, 48_000), input);
+    }
+
+    #[test]
+    fn a_converter_between_equal_rates_reads_the_input_as_it_is() {
+        let input = sine(1_000.0, 0.01, 48_000, 0.5);
+        let converter = Converter::new(48_000, 48_000, &ResampleOptions::default());
+        let read: Vec<f32> = (0..input.len())
+            .map(|m| converter.sample(&input, m))
+            .collect();
+        assert_eq!(read, input);
     }
 
     #[test]
