@@ -168,6 +168,13 @@ impl ScriptDoc {
                 })
             {
                 forms.swap(0, 1);
+            } else if rule == Some("abbreviation")
+                && TITLE_OR_ROAD.contains(&forms[0].join(" ").as_str())
+                && !chunk.trim_end_matches(TRAILING).ends_with('.')
+            {
+                // Before a name and with no full stop that could end a
+                // sentence ("St Paul's"), it can only be the title.
+                forms.truncate(1);
             }
             let spoken = forms.remove(0);
             let wildcard = spoken.is_empty();
@@ -790,7 +797,8 @@ mod tests {
                 "drive"
             ]
         );
-        assert_eq!(doc.words[4].alternatives, [vec!["street".to_string()]]);
+        assert!(doc.words[4].alternatives.is_empty(), "before a name, “St” can only be “saint”");
+        assert_eq!(doc.words[8].alternatives, [vec!["saint".to_string()]], "“St.” may end a sentence");
     }
 
     #[test]

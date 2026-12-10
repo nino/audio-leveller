@@ -29,7 +29,7 @@ use std::collections::HashMap;
 
 use crate::ctc::Heard;
 use crate::route::same_word;
-use crate::script::ScriptDoc;
+use crate::script::{Boundary, ScriptDoc};
 
 /// What was said, where heard words were rewritten to the script's spelling.
 #[derive(Clone, Debug, PartialEq)]
@@ -47,6 +47,11 @@ pub struct Said {
     /// A contraction made or undone, which the report calls minor.
     pub minor: bool,
 }
+
+/// Contractions that are other words without their apostrophe.
+const WORDS_WITHOUT_APOSTROPHE: [&str; 14] = [
+    "were", "well", "its", "ill", "hell", "shell", "wed", "shed", "lets", "cant", "wont", "id", "hed", "whos",
+];
 
 /// Contractions with "not" whose first part is not the word before the
 /// apostrophe.
@@ -223,7 +228,10 @@ pub fn rewrite(heard: &[Heard], script: &ScriptDoc) -> (Vec<Heard>, Vec<Option<S
                     minor: true,
                 });
             }
+            // Only within a phrase: "do? Not" said as "don't" drops a
+            // question, which is not a contraction.
             if let Some(next) = script.words.get(k + 1)
+                && word.boundary == Boundary::Word
                 && let [second] = next.spoken.as_slice()
                 && let Some(c) = contraction(only, second)
             {
@@ -257,9 +265,11 @@ pub fn rewrite(heard: &[Heard], script: &ScriptDoc) -> (Vec<Heard>, Vec<Option<S
             list.iter().find(|r| {
                 heard.get(i..i + r.said.len()).is_some_and(|run| {
                     run.iter().zip(&r.said).all(|(h, s)| {
-                        // A contraction only with its apostrophe: without it,
-                        // "were", "well" and "its" are words of their own.
-                        if s.contains('\'') {
+                        // The decoder drops apostrophes, so "dont" is "don't";
+                        // but "were", "well" and "its" are words of their own,
+                        // and a contraction spelled as one needs its
+                        // apostrophe.
+                        if s.contains('\'') && WORDS_WITHOUT_APOSTROPHE.contains(&s.replace('\'', "").as_str()) {
                             h.text == *s
                         } else {
                             same_word(&h.text, s)

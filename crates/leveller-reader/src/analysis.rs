@@ -456,6 +456,29 @@ pub fn analyse_with(
         }
     }
     let word_of = |token: usize| tokens.get(token).map_or(nwords, |t| t.word);
+    // A rewrite the route split, part read and part added, is no longer one
+    // reading of anything: its pieces are judged as heard, each where it
+    // went.
+    let mut said = said;
+    {
+        let groups = |read: bool| -> std::collections::HashSet<usize> {
+            steps
+                .iter()
+                .filter_map(|s| match *s {
+                    Step::Read { heard: h, .. } if read => Some(h),
+                    Step::Insert { heard: h } if !read => Some(h),
+                    _ => None,
+                })
+                .filter_map(|h| said[h].as_ref().map(|s| s.group))
+                .collect()
+        };
+        let (read, added) = (groups(true), groups(false));
+        for s in &mut said {
+            if s.as_ref().is_some_and(|s| read.contains(&s.group) && added.contains(&s.group)) {
+                *s = None;
+            }
+        }
+    }
 
     let mut passes: Vec<Pass> = Vec::new();
     // Per pass, per word: the heard words read against it and whether any of
@@ -518,8 +541,10 @@ pub fn analyse_with(
                     heard: Some(match &said_as {
                         Some(s) if s.lead => s.text.clone(),
                         // A follower was said with the lead word ("don't"
-                        // for "do not"): on its own it is as written.
-                        Some(_) => script.words[w].spoken.join(" "),
+                        // for "do not"); its piece is spelled as the word it
+                        // was taken for, which holds if the rewrite is
+                        // vouched for below and is judged as heard if not.
+                        Some(_) => heard_word.text.clone(),
                         None => heard_word.text.clone(),
                     }),
                     gap_before: 0.0,
@@ -888,11 +913,21 @@ pub fn analyse_with(
             // A very large margin is a different word even when the spellings
             // are close: "old" for "cold" is one letter away and means
             // something else.
-            // A number that is not near enough any of its readings to be
-            // noise is a different number, however few letters it changes:
+            // A number read with other number words than any of its readings
+            // is a different number, however few letters it changes:
             // "twenty four" for "twenty five" is one word in a long reading.
+            // A misspelled one ("eighty fore") is judged like any word.
             let numeric = sw.raw.chars().any(|c| c.is_ascii_digit());
-            let clearly_different = numeric
+            let other_number = numeric && {
+                let numbers = |words: &mut dyn Iterator<Item = &str>| {
+                    let mut n: Vec<String> = words.filter(|w| is_number_word(w)).map(str::to_string).collect();
+                    n.sort();
+                    n
+                };
+                let heard_numbers = numbers(&mut heard_text.split(' '));
+                readings().all(|reading| numbers(&mut reading.iter().map(String::as_str)) != heard_numbers)
+            };
+            let clearly_different = other_number
                 || match margin {
                     Some(m) => m >= MARGIN_MISREAD && (d > 0.3 || m >= 2.0 * MARGIN_MISREAD),
                     None => d > 0.5,
@@ -1221,6 +1256,17 @@ fn pin(script: &ScriptDoc, emissions: &Emissions, pass: &mut Pass) {
         pass.start = first.start;
         pass.end = last.end;
     }
+}
+
+/// Whether a word names a number or part of one.
+fn is_number_word(word: &str) -> bool {
+    const NUMBERS: [&str; 34] = [
+        "zero", "oh", "nought", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+        "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen",
+        "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety", "hundred", "thousand",
+        "million", "billion",
+    ];
+    NUMBERS.contains(&word)
 }
 
 /// The tokens to force onto a read word's frames: what was said, where it
@@ -1653,6 +1699,21 @@ mod tests {
         let at = |raw: &str| doc.words.iter().position(|w| w.raw == raw).unwrap();
         let (d, n) = (a.passes[0].read(at("do")).unwrap(), a.passes[0].read(at("not")).unwrap());
         assert!(d.end <= n.start + 1e-9 && d.start < d.end && n.start < n.end, "{d:?} {n:?}");
+    }
+
+    #[test]
+    fn a_contraction_is_not_heard_across_a_sentence_or_onto_other_words() {
+        let (_, a) = analyse_said("What do I do? Not much, he said.", "what do i don't much he said");
+        assert!(a.divergences.iter().any(|d| d.class == Class::Misreading || d.class == Class::Skip), "{:#?}", a.divergences);
+        let (_, a) = analyse_said("We do not care. They do anything here.", "we do not care they don't here");
+        assert!(a.divergences.iter().any(|d| d.class != Class::Minor), "{:#?}", a.divergences);
+    }
+
+    #[test]
+    fn a_contraction_without_its_apostrophe_is_still_one() {
+        let (_, a) = analyse_said("I do not know where it is.", "i dont know where it is");
+        assert_eq!(a.divergences.len(), 1, "{:#?}", a.divergences);
+        assert_eq!(a.divergences[0].class, Class::Minor, "{:#?}", a.divergences);
     }
 
     #[test]

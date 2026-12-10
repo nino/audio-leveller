@@ -377,21 +377,26 @@ fn unearned_rows(
         let mut good = 0;
         let (mut first, mut last) = (usize::MAX, 0);
         for step in segment {
-            let h = match *step {
+            // The span runs over added words too, so that the row a jump
+            // lands on is forbidden even when the pass opens with an aside.
+            match *step {
                 Step::Read { heard: h, token } => {
+                    first = first.min(h);
+                    last = last.max(h);
                     if targets[token].wildcard {
                         continue;
                     }
+                    reads += 1;
                     if close(heard[h], targets[token].text) {
                         good += 1;
                     }
-                    h
                 }
-                _ => continue,
-            };
-            reads += 1;
-            first = first.min(h);
-            last = last.max(h);
+                Step::Insert { heard: h } => {
+                    first = first.min(h);
+                    last = last.max(h);
+                }
+                _ => {}
+            }
         }
         if reads == 0 || good * 2 >= reads {
             continue;
@@ -450,7 +455,7 @@ fn restarts(steps: Vec<Step>, heard: &[&str], targets: &[Target<'_>], hints: &Hi
                 let words = &run[offset..];
                 let n = words.len();
                 let fits = n <= next
-                    && !hints.forbid.contains(&words[0])
+                    && hints.forbid.binary_search(&words[0]).is_err()
                     && words.iter().zip(&targets[next - n..next]).all(|(&h, t)| {
                         !t.wildcard && !is_filler(heard[h]) && same_word(heard[h], t.text)
                     });
@@ -469,7 +474,7 @@ fn restarts(steps: Vec<Step>, heard: &[&str], targets: &[Target<'_>], hints: &Hi
                 let n = words.len();
                 let reread = steps.get(end..end + n)?;
                 let fits = next + n <= targets.len()
-                    && !hints.forbid.contains(&(words[n - 1] + 1))
+                    && hints.forbid.binary_search(&(words[n - 1] + 1)).is_err()
                     && reread
                         .iter()
                         .zip(next..)
