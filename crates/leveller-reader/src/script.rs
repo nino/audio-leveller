@@ -163,9 +163,9 @@ impl ScriptDoc {
             // Dr.": a title comes before a name, and a road after one.
             if rule == Some("abbreviation")
                 && TITLE_OR_ROAD.contains(&forms[0].join(" ").as_str())
-                && !chunks
-                    .get(k + 1)
-                    .is_some_and(|(_, next)| next.starts_with(|c: char| c.is_uppercase()))
+                && !chunks.get(k + 1).is_some_and(|(_, next)| {
+                    next.trim_start_matches(|c: char| !c.is_alphanumeric()).starts_with(|c: char| c.is_uppercase())
+                })
             {
                 forms.swap(0, 1);
             }
@@ -609,11 +609,11 @@ fn expand_number(core: &str) -> Option<(Vec<Vec<String>>, &'static str)> {
     let as_year = year_like && ((1100..2000).contains(&n) || (2010..2100).contains(&n));
     let mut forms = cardinals(n);
     if as_year {
+        forms.retain(|f| *f != year(n));
         forms.insert(0, year(n));
-    } else if year_like && !n.is_multiple_of(1000) && n >= 1000 {
+    } else if year_like && !n.is_multiple_of(1000) && n >= 1000 && !forms.contains(&year(n)) {
         forms.push(year(n));
     }
-    forms.dedup();
     Some((all(forms), if as_year { "year" } else { "cardinal" }))
 }
 
@@ -771,7 +771,7 @@ mod tests {
 
     #[test]
     fn saint_and_doctor_come_before_a_name_and_street_and_drive_after_one() {
-        let doc = ScriptDoc::parse("Dr Watson went to St Paul's, then Baker St. and Mulholland Dr");
+        let doc = ScriptDoc::parse("Dr “Watson” went to St Paul's, then Baker St. and Mulholland Dr");
         let spoken: Vec<_> = doc.words.iter().map(|w| w.spoken.join(" ")).collect();
         assert_eq!(
             spoken,
@@ -808,9 +808,8 @@ mod tests {
         assert!(alternatives("0.5").contains(&"point five".to_string()));
         assert!(alternatives("$5.50").contains(&"five dollars and fifty cents".to_string()));
         assert!(alternatives("$5.50").contains(&"five fifty".to_string()));
-        assert!(
-            alternatives("1984").contains(&"one thousand nine hundred and eighty four".to_string())
-        );
+        assert!(alternatives("1984").contains(&"one thousand nine hundred and eighty four".to_string()));
+        assert_eq!(readings("1900").0.iter().filter(|r| r.join(" ") == "nineteen hundred").count(), 1);
         assert!(alternatives("Dr.").contains(&"drive".to_string()));
         assert!(alternatives("e.g.").contains(&"e g".to_string()));
     }

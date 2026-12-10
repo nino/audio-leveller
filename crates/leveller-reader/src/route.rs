@@ -264,8 +264,8 @@ impl<'a> Grid<'a> {
         let mut best_right = f32::INFINITY;
         let mut best_source = m;
         let base = out.to_vec();
-        let allowed = !self.hints.forbid.contains(&i);
-        let jump = if self.hints.force.contains(&i) { self.costs.jump - FORCE_BONUS } else { self.costs.jump };
+        let allowed = self.hints.forbid.binary_search(&i).is_err();
+        let jump = if self.hints.force.binary_search(&i).is_ok() { self.costs.jump - FORCE_BONUS } else { self.costs.jump };
         for j in (0..=m).rev() {
             if allowed && best_right.is_finite() {
                 let jumped = best_right - lambda * j as f32 + jump + self.landing[j];
@@ -314,7 +314,12 @@ pub fn route_with(
     costs: Costs,
     hints: &Hints,
 ) -> Vec<Step> {
+    // Sorted, so each row of the grid finds its own hints by bisection: an
+    // unearned pass can forbid thousands of rows.
     let mut hints = hints.clone();
+    hints.force.sort_unstable();
+    hints.forbid.sort_unstable();
+    hints.forbid.dedup();
     let mut steps = route_once(heard, targets, costs, &hints);
     // Each unearned pass forbids its own jumps, so this ends; the bound is
     // there so that a pathological recording costs a few routes, not one
@@ -325,6 +330,8 @@ pub fn route_with(
             break;
         }
         hints.forbid.extend(unearned);
+        hints.forbid.sort_unstable();
+        hints.forbid.dedup();
         steps = route_once(heard, targets, costs, &hints);
     }
     restarts(steps, heard, targets, &hints)

@@ -36,8 +36,14 @@ use crate::script::ScriptDoc;
 pub struct Said {
     /// As heard, words separated by spaces.
     pub text: String,
-    /// The first heard word of the rewrite, which names it.
+    /// The first rewritten word, as an index into the rewritten words, which
+    /// names the rewrite.
     pub group: usize,
+    /// The script's spelling it was rewritten to. Rewrites are made before
+    /// routing, wherever heard words match some script word's other reading,
+    /// so one vouches for a read only where the route puts it on words
+    /// spelled this way.
+    pub written: Vec<String>,
     /// A contraction made or undone, which the report calls minor.
     pub minor: bool,
 }
@@ -157,21 +163,24 @@ struct Rewrite {
 /// The heard words with each other reading of the script rewritten to the
 /// script's spelling, and, beside each, what was said where it was.
 pub fn rewrite(heard: &[Heard], script: &ScriptDoc) -> (Vec<Heard>, Vec<Option<Said>>) {
-    let tokens: Vec<&str> = script
+    // Without apostrophes, because the decoder drops them: a script with
+    // "were" in it must not hear "we're" in every "were".
+    let bare = |t: &str| t.replace('\'', "");
+    let tokens: Vec<String> = script
         .words
         .iter()
-        .flat_map(|w| w.spoken.iter().map(String::as_str))
+        .flat_map(|w| w.spoken.iter().map(|t| bare(t)))
         .collect();
     let mut positions: HashMap<&str, Vec<usize>> = HashMap::new();
     for (k, t) in tokens.iter().enumerate() {
         positions.entry(t).or_default().push(k);
     }
     let in_script = |said: &[String]| {
-        positions.get(said[0].as_str()).is_some_and(|starts| {
+        positions.get(bare(&said[0]).as_str()).is_some_and(|starts| {
             starts.iter().any(|&k| {
                 tokens
                     .get(k..k + said.len())
-                    .is_some_and(|run| run.iter().zip(said).all(|(a, b)| *a == b))
+                    .is_some_and(|run| run.iter().zip(said).all(|(a, b)| *a == bare(b)))
             })
         })
     };
@@ -246,9 +255,17 @@ pub fn rewrite(heard: &[Heard], script: &ScriptDoc) -> (Vec<Heard>, Vec<Option<S
         let key = heard[i].text.replace('\'', "");
         let hit = by_first.get(&key).and_then(|list| {
             list.iter().find(|r| {
-                heard
-                    .get(i..i + r.said.len())
-                    .is_some_and(|run| run.iter().zip(&r.said).all(|(h, s)| same_word(&h.text, s)))
+                heard.get(i..i + r.said.len()).is_some_and(|run| {
+                    run.iter().zip(&r.said).all(|(h, s)| {
+                        // A contraction only with its apostrophe: without it,
+                        // "were", "well" and "its" are words of their own.
+                        if s.contains('\'') {
+                            h.text == *s
+                        } else {
+                            same_word(&h.text, s)
+                        }
+                    })
+                })
             })
         });
         let Some(r) = hit else {
@@ -269,6 +286,7 @@ pub fn rewrite(heard: &[Heard], script: &ScriptDoc) -> (Vec<Heard>, Vec<Option<S
         // word, as `crate::transcript` does for a word it cannot find.
         let letters: usize = r.written.iter().map(String::len).sum::<usize>().max(1);
         let span = end.saturating_sub(start);
+        let group = out.len();
         let mut at = start;
         let mut so_far = 0;
         for (k, w) in r.written.iter().enumerate() {
@@ -286,7 +304,8 @@ pub fn rewrite(heard: &[Heard], script: &ScriptDoc) -> (Vec<Heard>, Vec<Option<S
             });
             said.push(Some(Said {
                 text: text.clone(),
-                group: i,
+                group,
+                written: r.written.clone(),
                 minor: r.minor,
             }));
             at = stop.max(at);
@@ -368,6 +387,25 @@ mod tests {
                 .as_ref()
                 .is_some_and(|s| s.minor && s.text == "it is")
         );
+    }
+
+    #[test]
+    fn a_word_is_not_taken_for_a_contraction_without_its_apostrophe() {
+        let doc = ScriptDoc::parse("We are here. They were there, and it is well.");
+        let words = ["we", "are", "here", "they", "were", "there", "and", "its", "well"];
+        let (out, said) = rewrite(&heard(&words), &doc);
+        assert_eq!(texts(&out), words);
+        assert!(said.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn each_rewrite_is_named_by_its_place_among_the_rewritten_words() {
+        let doc = ScriptDoc::parse("In 2024 I do not know.");
+        let words = ["in", "two", "thousand", "and", "twenty", "four", "i", "don't", "know"];
+        let (out, said) = rewrite(&heard(&words), &doc);
+        assert_eq!(texts(&out), ["in", "twenty", "twenty", "four", "i", "do", "not", "know"]);
+        assert_eq!(said[5].as_ref().map(|s| s.group), Some(5));
+        assert_eq!(said[6].as_ref().map(|s| s.group), Some(5));
     }
 
     #[test]

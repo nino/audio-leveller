@@ -40,7 +40,9 @@ const PLACEABLE: f32 = -4.0;
 pub fn heard(emissions: &Emissions, words: &[Written]) -> Vec<Heard> {
     let mut out: Vec<Heard> = Vec::new();
     for (k, w) in words.iter().enumerate() {
-        let (spoken, _) = spoken_form(&w.text);
+        // Lowercase first: a transcriber's capitals are a style, not initials
+        // ("MR" in a shouted line is still "mister").
+        let (spoken, _) = spoken_form(&w.text.to_lowercase());
         let spoken: Vec<String> = spoken.into_iter().filter(|t| ctc::spell(t).is_some()).collect();
         let letters: usize = spoken.iter().map(|t| t.chars().count()).sum();
         if letters == 0 {
