@@ -227,7 +227,12 @@ impl Said {
     pub fn words(text: &str) -> Result<Vec<String>, String> {
         let mut out = Vec::new();
         for typed in text.split_whitespace() {
-            let spoken = spoken_form(typed).0;
+            // Capitalised, so "mrs" typed in a hurry is the title it would
+            // be in the script; nothing else the expansion knows depends on
+            // case.
+            let mut chars = typed.chars();
+            let typed_title: String = chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default();
+            let spoken = spoken_form(&typed_title).0;
             if spoken.is_empty() || spoken.iter().any(|w| ctc::spell(w).is_none()) {
                 return Err(typed.to_string());
             }

@@ -287,6 +287,17 @@ const TONE_MAX: f64 = 2.5;
 /// tail of the word either side of it.
 const TONE_MARGIN: f64 = 0.15;
 
+/// A stretch of the recording the edit plays something else in place of.
+struct Replacement {
+    r0: f64,
+    r1: f64,
+    pieces: Vec<Piece>,
+    pre: f64,
+    post: f64,
+    until: f64,
+    resume: f64,
+}
+
 /// A run of words a comp takes from one pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Segment {
@@ -399,8 +410,6 @@ impl Decisions {
                 let pass = &analysis.passes[group.passes[s.member]];
                 let (first, last) = (pass.read(s.from)?, pass.read(s.to - 1)?);
                 let trim = trims.iter().find(|t| (t.member, t.from, t.to) == (s.member, s.from, s.to));
-                let start = trim.and_then(|t| t.start);
-                let end = trim.and_then(|t| t.end);
                 // The stretch of the group the segment's words were read in,
                 // and the pauses either side of it.
                 let (r0, r1) = spans
@@ -413,13 +422,24 @@ impl Decisions {
                 // Nor over a word of its own take on either side: that word
                 // is the take's to give, by moving the join, and an edge
                 // dragged over it would play it twice wherever another
-                // segment keeps it.
+                // segment keeps it. Short of it by the room a trimmed edge
+                // has to find a quiet place, so that cannot reach it either.
                 if let Some(r) = pass.words.iter().rev().find(|r| r.word < s.from) {
-                    lo = lo.max(r.end);
+                    lo = lo.max(r.end + CUT_WINDOW);
                 }
                 if let Some(r) = pass.words.iter().find(|r| r.word >= s.to) {
-                    hi = hi.min(r.start);
+                    hi = hi.min(r.start - CUT_WINDOW);
                 }
+                // A trim made against another analysis (the person said what
+                // was read, and the words moved) may no longer fit the
+                // segment it names; then it is set aside, not played.
+                let within = |t: &f64| (lo..=hi).contains(t);
+                let start = trim.and_then(|t| t.start).filter(within);
+                let end = trim.and_then(|t| t.end).filter(within);
+                let (start, end) = match (start.unwrap_or(first.start), end.unwrap_or(last.end)) {
+                    (a, b) if b - a >= MIN_SEGMENT => (start, end),
+                    _ => (None, None),
+                };
                 Some(CompSegment {
                     member: s.member,
                     from: s.from,
@@ -432,7 +452,8 @@ impl Decisions {
                 })
             })
             .collect();
-        // Nor into the audio another segment plays.
+        // Nor into the audio another segment plays. Never so far that an
+        // edge where it is now is out of its own reach.
         let played: Vec<(f64, f64)> = out.iter().map(|c| (c.start, c.end)).collect();
         for (k, c) in out.iter_mut().enumerate() {
             for (m, &(a, b)) in played.iter().enumerate() {
@@ -440,9 +461,9 @@ impl Decisions {
                     continue;
                 }
                 if b <= c.start {
-                    c.reach.0 = c.reach.0.max(b);
+                    c.reach.0 = c.reach.0.max(b + CUT_WINDOW);
                 } else if a >= c.end {
-                    c.reach.1 = c.reach.1.min(a);
+                    c.reach.1 = c.reach.1.min(a - CUT_WINDOW);
                 }
             }
             c.reach = (c.reach.0.min(c.start), c.reach.1.max(c.end));
@@ -641,16 +662,32 @@ impl Decisions {
     /// the comps, and the cuts.
     fn kept(&self, analysis: &Analysis) -> Vec<Piece> {
         // Each replacement: the stretch it takes out, what plays instead,
-        // and how much of the pause before and after the stretch the kept
-        // audio either side may search for its cut.
-        let mut replacements: Vec<(f64, f64, Vec<Piece>, f64, f64)> = Vec::new();
+        // how much of the pause before and after the stretch the kept audio
+        // either side may search for its cut, and where in those pauses a
+        // comp's own audio starts or ends, which that search must stop
+        // short of.
+        let mut replacements: Vec<Replacement> = Vec::new();
         for g in &analysis.groups {
             if self.status(g) == GroupStatus::Rejected {
                 continue;
             }
             // The comp goes where the first stretch of the group was; the
             // other stretches are cut and the audio between them is kept.
-            let mut comp = Some(comp_pieces(analysis, g, &self.owner(g), &self.trims(g)));
+            // The trims as they fit this analysis, not as saved.
+            let trims: Vec<Trim> = self
+                .comp_segments(analysis, g)
+                .into_iter()
+                .filter(|c| c.trimmed_start || c.trimmed_end)
+                .map(|c| Trim {
+                    member: c.member,
+                    from: c.from,
+                    to: c.to,
+                    start: c.trimmed_start.then_some(c.start),
+                    end: c.trimmed_end.then_some(c.end),
+                })
+                .collect();
+            let all = comp_pieces(analysis, g, &self.owner(g), &trims);
+            let mut comp = Some(all.clone());
             for (r0, r1) in group_cuts(analysis, g) {
                 let mut pieces = comp.take().unwrap_or_default();
                 // Where the comp carries straight on from the audio beside
@@ -660,15 +697,21 @@ impl Decisions {
                 // join of a comp does.
                 let starts_there = pieces.first().is_some_and(|p| (p.start - r0).abs() < 1e-9);
                 let ends_there = pieces.last().is_some_and(|p| (p.end - r1).abs() < 1e-9);
+                // A trimmed edge, which no word's pause is found at, keeps
+                // the window it has.
                 if let Some(first) = pieces.first_mut().filter(|_| !starts_there) {
-                    first.lead = gap_at(analysis, g, first.start, true);
+                    first.lead = first.lead.max(gap_at(analysis, g, first.start, true));
                 }
                 if let Some(last) = pieces.last_mut().filter(|_| !ends_there) {
-                    last.tail = gap_at(analysis, g, last.end, false);
+                    last.tail = last.tail.max(gap_at(analysis, g, last.end, false));
                 }
                 let pre = if starts_there { 0.0 } else { gap_at(analysis, g, r0, true) };
                 let post = if ends_there { 0.0 } else { gap_at(analysis, g, r1, false) };
-                replacements.push((r0, r1, pieces, pre, post));
+                // Any piece of the comp, wherever it plays in the edit, that
+                // a trim took out into one of these pauses.
+                let until = all.iter().map(|p| p.start).filter(|&t| t >= r0 - pre && t < r0).fold(r0, f64::min);
+                let resume = all.iter().map(|p| p.end).filter(|&t| t > r1 && t <= r1 + post).fold(r1, f64::max);
+                replacements.push(Replacement { r0, r1, pieces, pre, post, until, resume });
             }
         }
         for d in &analysis.divergences {
@@ -678,23 +721,25 @@ impl Decisions {
             let pass = &analysis.passes[d.pass];
             let before = pass.read(d.from.wrapping_sub(1)).map_or(d.start, |r| r.end.min(d.start));
             let after = pass.read(d.from).map_or(d.end, |r| r.start.max(d.end));
-            replacements.push((
-                before,
-                after,
-                vec![
+            replacements.push(Replacement {
+                r0: before,
+                r1: after,
+                pieces: vec![
                     Piece { tail: (d.start - before).min(MAX_WINDOW), ..Piece::span(before, before) },
                     Piece { lead: (after - d.end).min(MAX_WINDOW), ..Piece::span(after, after) },
                 ],
-                0.0,
-                0.0,
-            ));
+                pre: 0.0,
+                post: 0.0,
+                until: before,
+                resume: after,
+            });
         }
-        replacements.sort_by(|a, b| a.0.total_cmp(&b.0));
+        replacements.sort_by(|a, b| a.r0.total_cmp(&b.r0));
         // An insertion cut inside an applied group's region is part of that
         // group's decision; drop overlapping replacements after the first.
-        let mut kept: Vec<(f64, f64, Vec<Piece>, f64, f64)> = Vec::new();
+        let mut kept: Vec<Replacement> = Vec::new();
         for r in replacements {
-            if kept.last().is_some_and(|k| r.0 < k.1) {
+            if kept.last().is_some_and(|k| r.r0 < k.r1) {
                 continue;
             }
             kept.push(r);
@@ -703,7 +748,7 @@ impl Decisions {
         let mut out: Vec<Piece> = Vec::new();
         let mut cursor = 0.0;
         let mut lead = 0.0;
-        for (k, (r0, r1, pieces, pre, post)) in kept.iter().enumerate() {
+        for (k, Replacement { r0, r1, pieces, pre, post, until, resume }) in kept.iter().enumerate() {
             // The audio before the stretch stops short of its first word by
             // the pause before it, free to settle anywhere in that pause; the
             // audio after starts the same way past its last word. Never into
@@ -711,12 +756,12 @@ impl Decisions {
             // took a comp's edge out into that pause, into the audio the
             // comp now plays.
             let end = (r0 - pre).max(cursor);
-            let room = pieces.first().map(|p| p.start).filter(|&t| t >= end && t < *r0).unwrap_or(*r0);
+            let room = until.max(end);
             out.push(Piece { lead, tail: room - end, ..Piece::span(cursor, end) });
             out.extend(pieces.iter().copied());
-            let next = kept.get(k + 1).map_or(analysis.duration, |n| n.0);
+            let next = kept.get(k + 1).map_or(analysis.duration, |n| n.r0);
             cursor = (r1 + post).min(next).max(*r1);
-            let from = pieces.last().map(|p| p.end).filter(|&t| t > *r1 && t <= cursor).unwrap_or(*r1);
+            let from = resume.min(cursor);
             lead = cursor - from;
         }
         out.push(Piece { lead, ..Piece::span(cursor, analysis.duration) });
@@ -1510,6 +1555,25 @@ mod tests {
         let (_, r1) = group_cuts(&a, g)[0];
         let after = d.pieces(&a).into_iter().find(|p| (r1 - 1e-9..r1 + MAX_WINDOW).contains(&p.start)).expect("the audio after the first stretch");
         assert!(after.lead > 0.0, "{after:?}");
+    }
+
+    #[test]
+    fn a_trim_that_no_longer_fits_its_segment_is_set_aside() {
+        let (_, a) = analyse_said(SENTENCE, SAID);
+        let g = &a.groups[0];
+        let mut d = Decisions::default();
+        let s = d.comp_segments(&a, g)[0];
+        // As if made against another analysis, where the words were elsewhere.
+        d.groups.entry(g.id.clone()).or_default().trims.push(Trim {
+            member: s.member,
+            from: s.from,
+            to: s.to,
+            start: Some(s.end + 30.0),
+            end: Some(s.start - 30.0),
+        });
+        assert_eq!(d.comp_segments(&a, g)[0], s);
+        assert_eq!(d.pieces(&a), Decisions::default().pieces(&a));
+        d.trim(&a, g, s.member, s.from, s.to, Side::End, s.end - 0.01).unwrap();
     }
 
     #[test]

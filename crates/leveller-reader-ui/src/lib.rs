@@ -63,14 +63,25 @@ pub(crate) fn alike_key(doc: &ScriptDoc, x: &leveller_reader::analysis::Divergen
 /// the script writes it, so the person corrects their own text, not the
 /// model's spelling of it.
 pub(crate) fn heard_between(p: &Project, doc: &ScriptDoc, start: f64, end: f64) -> String {
-    // The same words a correction of the stretch replaces.
+    // Chosen as the correction will choose them, so what the field shows
+    // is exactly what pressing Correct replaces.
     let stretch = Said { start, end, text: String::new() };
     let mut words: Vec<(f64, String)> = Vec::new();
     for pass in &p.analysis.passes {
         for r in &pass.words {
             let a = r.heard_span.0;
             if stretch.covers(a) {
-                let text = r.heard.clone().unwrap_or_else(|| as_typed(&doc.words[r.word].raw));
+                let text = r.heard.clone().unwrap_or_else(|| {
+                    // Typed on its own, a word may not say what it says in
+                    // the script ("No." before a number); then it is given
+                    // as it is read.
+                    let word = &doc.words[r.word];
+                    let typed = as_typed(&word.raw);
+                    match Said::words(&typed) {
+                        Ok(spoken) if spoken == word.spoken || word.spoken.is_empty() => typed,
+                        _ => word.spoken.join(" "),
+                    }
+                });
                 if !text.is_empty() {
                     words.push((a, text));
                 }
@@ -1198,10 +1209,9 @@ impl Model {
                 let project = self.project.as_ref()?;
                 let mut overrides = project.decisions.overrides.clone();
                 let i = index?;
-                let at = match kind { "retake" =>
-                    (i < overrides.retakes.len()).then(|| overrides.retakes.remove(i))?,
-                    "notRetake" =>
-                    (i < overrides.not_retakes.len()).then(|| overrides.not_retakes.remove(i).0)?,
+                let at = match kind {
+                    "retake" => (i < overrides.retakes.len()).then(|| overrides.retakes.remove(i))?,
+                    "notRetake" => (i < overrides.not_retakes.len()).then(|| overrides.not_retakes.remove(i).0)?,
                     _ => (i < overrides.said.len()).then(|| overrides.said.remove(i).start)?,
                 };
                 self.reanalyse(overrides, at)
@@ -1216,13 +1226,13 @@ impl Model {
         if self.is_working() {
             return None;
         }
+        let project = self.project.as_ref()?;
+        let doc = self.doc.as_ref()?;
+        let (start, end) = project.decisions.overrides.said_around(start, end);
         if end - start > SAID_MAX_SEC {
             self.notice = Some(format!("Choose a shorter stretch to say what was read: at most {SAID_MAX_SEC:.0} seconds."));
             return None;
         }
-        let project = self.project.as_ref()?;
-        let doc = self.doc.as_ref()?;
-        let (start, end) = project.decisions.overrides.said_around(start, end);
         self.said = Some(SaidDraft { start, end, heard: heard_between(project, doc, start, end) });
         None
     }

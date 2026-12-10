@@ -784,8 +784,7 @@ fn pauses(words: &mut [WordView], p: &Project, pauses: &[edit::Pause]) {
                 end: s.end,
                 edit: Some(format!("pause:{i}")),
             },
-            None => { PauseView { kind: "long", seconds: x.end - x.start, was: x.end - x.start, start: x.start, end: x.end, edit: None }
-            }
+            None => PauseView { kind: "long", seconds: x.end - x.start, was: x.end - x.start, start: x.start, end: x.end, edit: None },
         };
         words[w].pauses.push(view);
     }

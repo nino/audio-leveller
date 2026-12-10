@@ -132,10 +132,11 @@ export function Editor({ view, editor, send }: Props) {
     setSelection(null);
   }, [selection, send, setCursor]);
 
-  // What was said over the selection, or else at the suggestion open.
+  // What was said at the suggestion open, as its button says, or else over
+  // the selection.
   const askSaid = useCallback(() => {
-    if (selection && selection.to - selection.from >= 0.01) send({ kind: "askSaid", from: selection.from, to: selection.to });
-    else if (selected) send({ kind: "askSaidAt", id: selected.id });
+    if (selected) send({ kind: "askSaidAt", id: selected.id });
+    else if (selection && selection.to - selection.from >= 0.01) send({ kind: "askSaid", from: selection.from, to: selection.to });
   }, [selection, selected, send]);
 
   const pickup = useCallback(() => {
@@ -318,7 +319,8 @@ export function Editor({ view, editor, send }: Props) {
             onPlay={play}
             onCut={cut}
             onPickup={pickup}
-            onSaid={askSaid}
+            onSaid={() => selection && send({ kind: "askSaid", from: selection.from, to: selection.to })}
+            saidKey={!selected}
             onRestore={() => {
               if (selection) send({ kind: "restore", from: selection.from, to: selection.to });
             }}
@@ -374,6 +376,8 @@ function SelectionBar(props: {
   onCut: () => void;
   onPickup: () => void;
   onSaid: () => void;
+  /** Whether w asks about the selection: not while a suggestion is open, which it asks about instead. */
+  saidKey: boolean;
   onRestore: () => void;
   onClear: () => void;
   /** What the bar holds when nothing is selected. */
@@ -400,7 +404,7 @@ function SelectionBar(props: {
             </button>
           )}
           <button className="aqua-button small" onClick={props.onSaid} title="Tell the transcript what was said here">
-            What was said… <kbd>w</kbd>
+            What was said…{props.saidKey && <> <kbd>w</kbd></>}
           </button>
           {props.restorable && (
             <button className="aqua-button small" onClick={props.onRestore}>
