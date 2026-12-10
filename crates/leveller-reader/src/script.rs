@@ -376,6 +376,10 @@ const ABBREVIATIONS: [(&str, &[&str]); 18] = [
 /// alone, because "MS" and "ST" are more often initials than titles.
 const BARE_ABBREVIATIONS: [&str; 12] = ["dr", "mr", "mrs", "ms", "mx", "st", "mt", "jr", "sr", "vs", "km", "kg"];
 
+/// Titles that are titles in capitals too ("MR AND MRS BROWN"): unlike "MS"
+/// or "ST", nobody's initials are written this way.
+const SHOUTED_TITLES: [&str; 3] = ["mr", "mrs", "mx"];
+
 /// Titles whose second reading is a road ("Dr." is also "drive"), which
 /// `ScriptDoc::parse` prefers when the abbreviation does not come before a
 /// name.
@@ -412,7 +416,8 @@ pub fn readings(raw: &str) -> (Vec<Vec<String>>, Option<&'static str>) {
         let hit = if abbr == "&" {
             core_lower == "&"
         } else {
-            core_lower == abbr && (with_stop || (BARE_ABBREVIATIONS.contains(&abbr) && !shouted))
+            core_lower == abbr
+                && (with_stop || (BARE_ABBREVIATIONS.contains(&abbr) && (!shouted || SHOUTED_TITLES.contains(&abbr))))
         };
         if hit {
             return (split(forms), Some("abbreviation"));
@@ -766,6 +771,7 @@ mod tests {
         assert_eq!(spoken("Ms"), "miz");
         assert_eq!(spoken("km"), "kilometres");
         assert_eq!(spoken("MS"), "ms", "in capitals, more often initials");
+        assert_eq!(spoken("MRS"), "missus", "but not these");
         assert_eq!(spoken("Prof"), "prof", "a clipping, so it needs its stop");
         let doc = ScriptDoc::parse("Mr Brown & Mrs Brown");
         let words: Vec<_> = doc.words.iter().map(|w| w.spoken.join(" ")).collect();

@@ -28,7 +28,6 @@
 use std::collections::HashMap;
 
 use crate::ctc::Heard;
-use crate::route::same_word;
 use crate::script::{Boundary, ScriptDoc};
 
 /// What was said, where heard words were rewritten to the script's spelling.
@@ -272,7 +271,10 @@ pub fn rewrite(heard: &[Heard], script: &ScriptDoc) -> (Vec<Heard>, Vec<Option<S
                         if s.contains('\'') && WORDS_WITHOUT_APOSTROPHE.contains(&s.replace('\'', "").as_str()) {
                             h.text == *s
                         } else {
-                            same_word(&h.text, s)
+                            // Otherwise the same word bar apostrophes, and no
+                            // looser: "we could" is a letter from "we would",
+                            // and so from "we'd".
+                            h.text.replace('\'', "") == s.replace('\'', "")
                         }
                     })
                 })
@@ -416,6 +418,15 @@ mod tests {
         assert_eq!(texts(&out), ["in", "twenty", "twenty", "four", "i", "do", "not", "know"]);
         assert_eq!(said[5].as_ref().map(|s| s.group), Some(5));
         assert_eq!(said[6].as_ref().map(|s| s.group), Some(5));
+    }
+
+    #[test]
+    fn a_rewrite_needs_the_words_themselves_not_near_misses() {
+        let doc = ScriptDoc::parse("We'd like that. We were wondering if we could help.");
+        let words = ["we", "were", "wondering", "if", "we", "could", "help"];
+        let (out, said) = rewrite(&heard(&words), &doc);
+        assert_eq!(texts(&out), words, "“we could” is not “we would”");
+        assert!(said.iter().all(Option::is_none));
     }
 
     #[test]

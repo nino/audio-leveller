@@ -320,29 +320,37 @@ pub fn route_with(
     hints.force.sort_unstable();
     hints.forbid.sort_unstable();
     hints.forbid.dedup();
-    let mut steps = route_once(heard, targets, costs, &hints);
+    let mut start_by = None;
+    let mut steps = route_once(heard, targets, costs, &hints, start_by);
     // Each unearned pass forbids its own jumps, so this ends; the bound is
     // there so that a pathological recording costs a few routes, not one
     // per pass.
     for _ in 0..4 {
-        let unearned = unearned_rows(&steps, heard, targets, &hints);
-        if unearned.is_empty() {
+        let (unearned, opening) = unearned_rows(&steps, heard, targets, &hints);
+        if unearned.is_empty() && (opening.is_none() || start_by.is_some()) {
             break;
         }
+        // Forbidding the opening pass's rows only moves it: the next route
+        // reads the same words a few rows later onto the same far stretch.
+        // What is wrong is where the route began, so the start is held near
+        // the place the reader went back to.
+        start_by = start_by.or(opening);
         hints.forbid.extend(unearned);
         hints.forbid.sort_unstable();
         hints.forbid.dedup();
-        steps = route_once(heard, targets, costs, &hints);
+        steps = route_once(heard, targets, costs, &hints, start_by);
     }
     restarts(steps, heard, targets, &hints)
 }
 
 /// A first pass shorter than this many words that is followed by a jump back
-/// of more than [`OPENING_JUMP`] tokens to before it is taken for words said
-/// before the script began (see [`unearned_rows`]). Thirty words is longer
-/// than any title or remark, and far shorter than a take worth re-reading.
+/// to before its own start is taken for words said before the script began
+/// (see [`unearned_rows`]). Thirty words is longer than any title or remark,
+/// and far shorter than a take worth re-reading.
 const OPENING_PASS: usize = 30;
-const OPENING_JUMP: usize = 50;
+/// How far past the place the reader went back to the route may then start:
+/// a few tokens, for a first word or two the model did not catch.
+const OPENING_SLACK: usize = 5;
 
 /// Whether a heard word is the written one, allowing for the apostrophes
 /// the decoder drops ("im" for "i'm") and, in longer words, a letter or so of
@@ -352,7 +360,8 @@ pub fn same_word(heard: &str, written: &str) -> bool {
     a == b || (a.len().max(b.len()) >= 5 && distance(&a, &b) <= 0.2)
 }
 
-/// The rows to forbid a jump at, around passes that did not earn theirs.
+/// The rows to forbid a jump at, around passes that did not earn theirs, and
+/// the token the route should start by when its opening pass did not.
 ///
 /// Starting anywhere in the script is free, and a substitution of a word
 /// that shares a letter or two with the script's costs less than an
@@ -366,13 +375,16 @@ pub fn same_word(heard: &str, written: &str) -> bool {
 /// for words that were not the script, and routed again without the jumps that
 /// let it in.
 ///
-/// The same goes for a first pass far into the script that is followed by a
-/// jump back to well before it. The route may start anywhere so that an
+/// The same goes for a short first pass that is followed by a jump back to
+/// before its own start. The route may start anywhere so that an
 /// excerpt routes, but a recording that opens with a few words matching the
-/// script's last line ("please look after this bear", said as a title) and
-/// then goes back to the beginning is not a reader who read the end first: it
-/// is words said before the script began. A long first pass, a whole take
-/// read before a second, keeps its jump.
+/// script's last line ("please look after this bear", said as a title), or
+/// a line a little way in ("a bear called Paddington" taken for "a bear, for
+/// Paddington"), and then goes back to the beginning is not a reader who read
+/// ahead first: it
+/// is words said before the script began, and the route is run again
+/// starting no later than near where the reader went back to. A long first
+/// pass, a whole take read before a second, keeps its jump.
 ///
 /// A jump the person forced is left alone.
 fn unearned_rows(
@@ -380,19 +392,20 @@ fn unearned_rows(
     heard: &[&str],
     targets: &[Target<'_>],
     hints: &Hints,
-) -> Vec<usize> {
+) -> (Vec<usize>, Option<usize>) {
     let close = |h: &str, t: &str| {
         same_word(h, t) || distance(&h.replace('\'', ""), &t.replace('\'', "")) <= 0.34
     };
     let segments: Vec<&[Step]> = steps.split(|s| matches!(s, Step::Jump { .. })).collect();
     if segments.len() < 2 {
-        return Vec::new();
+        return (Vec::new(), None);
     }
     let first_jump_to = steps.iter().find_map(|s| match *s {
         Step::Jump { to, .. } => Some(to),
         _ => None,
     });
     let mut rows = Vec::new();
+    let mut opening = None;
     for (k, segment) in segments.into_iter().enumerate() {
         let mut first_token = usize::MAX;
         let mut reads = 0;
@@ -421,10 +434,16 @@ fn unearned_rows(
                 _ => {}
             }
         }
-        let ahead_of_itself = k == 0
+        if k == 0
+            && reads > 0
             && reads < OPENING_PASS
-            && first_jump_to.is_some_and(|to| to + OPENING_JUMP < first_token);
-        if reads == 0 || (good * 2 >= reads && !ahead_of_itself) {
+            && let Some(to) = first_jump_to.filter(|&to| to < first_token)
+            && !hints.force.iter().any(|r| (first..=last + 1).contains(r))
+        {
+            opening = Some(to + OPENING_SLACK);
+            continue;
+        }
+        if reads == 0 || good * 2 >= reads {
             continue;
         }
         let span = first..=last + 1;
@@ -433,7 +452,7 @@ fn unearned_rows(
         }
         rows.extend(span);
     }
-    rows
+    (rows, opening)
 }
 
 /// Added words that read again, near enough as written, the words just
@@ -547,7 +566,9 @@ fn restarts(steps: Vec<Step>, heard: &[&str], targets: &[Target<'_>], hints: &Hi
     out
 }
 
-fn route_once(heard: &[&str], targets: &[Target<'_>], costs: Costs, hints: &Hints) -> Vec<Step> {
+/// One route through the grid. With `start_by`, the route may begin only at
+/// a token up to that one; otherwise anywhere.
+fn route_once(heard: &[&str], targets: &[Target<'_>], costs: Costs, hints: &Hints, start_by: Option<usize>) -> Vec<Step> {
     let n = heard.len();
     let m = targets.len();
     if n == 0 {
@@ -559,8 +580,11 @@ fn route_once(heard: &[&str], targets: &[Target<'_>], costs: Costs, hints: &Hint
     let grid = Grid::new(heard, targets, costs, hints);
 
     // Forward, keeping checkpoints.
-    let mut checkpoints: Vec<Vec<f32>> = vec![vec![0.0; m + 1]];
-    let mut previous = vec![0.0f32; m + 1];
+    // Far more than any route costs, but finite, so the running minima in
+    // the grid stay ordinary numbers.
+    let start: Vec<f32> = (0..=m).map(|j| if start_by.is_some_and(|s| j > s) { 1e9 } else { 0.0 }).collect();
+    let mut checkpoints: Vec<Vec<f32>> = vec![start.clone()];
+    let mut previous = start;
     let mut current = vec![0.0f32; m + 1];
     for i in 1..=n {
         grid.row(i, &previous, &mut current, None);
@@ -876,6 +900,18 @@ mod tests {
         let text = summary(&steps, &heard, &script);
         assert!(!steps.iter().any(|s| matches!(s, Step::Jump { .. })), "{text}");
         assert!(text.starts_with("+a +bear +called"), "{text}");
+
+        // Nor is one that matches a line near the start.
+        let script = [
+            "mister", "and", "missus", "brown", "first", "met", "paddington", "on", "a", "railway", "platform", "in",
+            "fact", "that", "was", "how", "he", "came", "to", "have", "such", "an", "unusual", "name", "for", "a",
+            "bear", "for", "paddington", "was", "the", "name", "of", "the", "station",
+        ];
+        let mut heard = vec!["a", "bear", "called", "paddington", "chapter", "one"];
+        heard.extend_from_slice(&script);
+        let steps = route(&heard, &targets(&script), Costs::default());
+        let text = summary(&steps, &heard, &script);
+        assert!(!steps.iter().any(|s| matches!(s, Step::Jump { .. })), "{text}");
 
         // A whole take read before a second one keeps its jump.
         let script = ["the", "cat", "sat", "on", "the", "mat"].repeat(12);
