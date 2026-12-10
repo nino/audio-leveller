@@ -120,6 +120,8 @@ pub fn resampled_length(length: usize, from_rate: u32, to_rate: u32) -> usize {
 /// this the audio callback converts only the frames it is about to play. It
 /// allocates nothing after [`Converter::new`], so it is safe on an audio
 /// thread, and [`resample`] is built on it, so the two give the same samples.
+/// That includes equal rates: a conversion that is not a conversion reads the
+/// input as it is rather than filtering it.
 pub struct Converter {
     from_rate: u32,
     to_rate: u32,
@@ -157,6 +159,9 @@ impl Converter {
     /// frames up by the reciprocal of whatever fraction of the window survived,
     /// turning the boundary into a burst; this way it fades.
     pub fn sample(&self, input: &[f32], m: usize) -> f32 {
+        if self.from_rate == self.to_rate {
+            return input.get(m).copied().unwrap_or(0.0);
+        }
         let filter = &self.filter;
         let scale = 2.0 * filter.cutoff * TABLE_PER_ZERO as f64; // input samples → table index
         let max_index = filter.table.len() - 2;
@@ -256,6 +261,16 @@ mod tests {
     fn converting_to_the_same_rate_is_exact() {
         let input = vec![sine(1000.0, 0.1, 48_000, 0.5)];
         assert_eq!(resample(&input, 48_000, 48_000), input);
+    }
+
+    #[test]
+    fn a_converter_between_equal_rates_reads_the_input_as_it_is() {
+        let input = sine(1_000.0, 0.01, 48_000, 0.5);
+        let converter = Converter::new(48_000, 48_000, &ResampleOptions::default());
+        let read: Vec<f32> = (0..input.len())
+            .map(|m| converter.sample(&input, m))
+            .collect();
+        assert_eq!(read, input);
     }
 
     #[test]

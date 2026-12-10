@@ -26,35 +26,38 @@ impl Clip {
         self.len() == 0
     }
 
-    /// One sample of one output channel, folding or duplicating as needed.
+    /// One device frame of every channel, into `into`, which holds one value
+    /// per channel.
     ///
-    /// `frame` counts device frames. With a converter, the clip is at another
-    /// rate and the sample is computed from the frames around that moment;
-    /// without one, the two rates agree and it is a plain read, so a clip at
-    /// the device's rate plays exactly as it was given.
-    ///
-    /// A mono clip plays out of both speakers rather than out of the left one,
-    /// and a stereo clip on a mono device is summed.
-    fn sample(
-        &self,
-        frame: usize,
-        out_channel: usize,
-        out_channels: usize,
-        converter: Option<&Converter>,
-    ) -> f32 {
-        let read = |channel: &[f32]| match converter {
-            None => channel.get(frame).copied().unwrap_or(0.0),
-            Some(converter) if frame < converter.output_length(channel.len()) => {
-                converter.sample(channel, frame)
-            }
-            Some(_) => 0.0,
-        };
-        match self.channels.len() {
-            0 => 0.0,
-            1 => read(&self.channels[0]),
-            n if out_channels == 1 => self.channels.iter().map(|c| read(c)).sum::<f32>() / n as f32,
-            n => read(&self.channels[out_channel.min(n - 1)]),
+    /// With a converter the clip is at another rate, and each value is
+    /// computed from the clip's frames around that moment. Without one it is a
+    /// plain read, so a clip at the device's rate plays exactly as it was
+    /// given; so does a clip whose rate is unknown, at whatever rate the
+    /// device runs.
+    fn read(&self, frame: usize, converter: Option<&Converter>, into: &mut [f32]) {
+        for (value, channel) in into.iter_mut().zip(&self.channels) {
+            *value = match converter {
+                None => channel.get(frame).copied().unwrap_or(0.0),
+                Some(converter) if frame < converter.output_length(channel.len()) => {
+                    converter.sample(channel, frame)
+                }
+                Some(_) => 0.0,
+            };
         }
+    }
+}
+
+/// One output channel of a frame from [`Clip::read`], folding or duplicating
+/// as needed.
+///
+/// A mono clip plays out of both speakers rather than out of the left one,
+/// and a stereo clip on a mono device is summed.
+fn route(frame: &[f32], out_channel: usize, out_channels: usize) -> f32 {
+    match frame.len() {
+        0 => 0.0,
+        1 => frame[0],
+        n if out_channels == 1 => frame.iter().sum::<f32>() / n as f32,
+        n => frame[out_channel.min(n - 1)],
     }
 }
 
@@ -126,9 +129,22 @@ pub struct Mixer {
     /// Opening the device at the clip's rate instead would, on macOS, change
     /// the rate of the whole device under every other app using it, and could
     /// not serve clips of two rates at once.
-    converters: Vec<Option<Converter>>,
+    ///
+    /// One per source rate rather than one per clip, since the clips of a
+    /// listening test are usually all at one rate and each filter table is
+    /// tens of kilobytes.
+    converters: Vec<Converter>,
+    /// Which of `converters` each clip plays through, if any.
+    converter_of: Vec<Option<usize>>,
     /// Each clip's length in device frames.
     lengths: Vec<usize>,
+    /// One frame of the clip playing, and of the one fading out, read once
+    /// per frame and then routed to every output: converting is the costly
+    /// part, and an interface with many outputs would otherwise convert the
+    /// same clip channel once for each of them. Sized here so the audio
+    /// thread never allocates.
+    next_frame: Vec<f32>,
+    old_frame: Vec<f32>,
     shared: Arc<Shared>,
     /// The clip the last callback was playing, so a change can be faded.
     previous: usize,
@@ -140,26 +156,37 @@ impl Mixer {
     /// A mixer for a device running at `rate` frames a second. A clip whose
     /// rate is unknown (zero) plays at the device's rather than not at all.
     pub fn new(clips: Vec<Clip>, shared: Arc<Shared>, rate: u32) -> Self {
-        let converters: Vec<Option<Converter>> = clips
+        let mut rates: Vec<u32> = Vec::new();
+        let mut converters = Vec::new();
+        let converter_of: Vec<Option<usize>> = clips
             .iter()
             .map(|clip| {
-                (rate != 0 && clip.sample_rate != 0 && clip.sample_rate != rate)
-                    .then(|| Converter::new(clip.sample_rate, rate, &ResampleOptions::default()))
+                let from = clip.sample_rate;
+                if rate == 0 || from == 0 || from == rate {
+                    return None;
+                }
+                Some(rates.iter().position(|r| *r == from).unwrap_or_else(|| {
+                    rates.push(from);
+                    converters.push(Converter::new(from, rate, &ResampleOptions::default()));
+                    converters.len() - 1
+                }))
             })
             .collect();
         let lengths = clips
             .iter()
-            .zip(&converters)
+            .zip(&converter_of)
             .map(|(clip, converter)| {
-                converter
-                    .as_ref()
-                    .map_or(clip.len(), |c| c.output_length(clip.len()))
+                converter.map_or(clip.len(), |c| converters[c].output_length(clip.len()))
             })
             .collect();
+        let width = clips.iter().map(|c| c.channels.len()).max().unwrap_or(0);
         Self {
             clips,
             converters,
+            converter_of,
             lengths,
+            next_frame: vec![0.0; width],
+            old_frame: vec![0.0; width],
             shared,
             previous: 0,
             fading: 0,
@@ -230,22 +257,21 @@ impl Mixer {
                 None
             };
 
+            let next = &mut self.next_frame[..self.clips[wanted].channels.len()];
+            let converter = self.converter_of[wanted].map(|c| &self.converters[c]);
+            self.clips[wanted].read(at, converter, next);
+            let old = &mut self.old_frame[..self.clips[self.previous].channels.len()];
+            if mix.is_some() {
+                let converter = self.converter_of[self.previous].map(|c| &self.converters[c]);
+                self.clips[self.previous].read(at, converter, old);
+            }
+
             for (channel, sample) in frame.iter_mut().enumerate() {
-                let next = self.clips[wanted].sample(
-                    at,
-                    channel,
-                    out_channels,
-                    self.converters[wanted].as_ref(),
-                );
+                let next = route(next, channel, out_channels);
                 *sample = match mix {
                     None => next,
                     Some(t) => {
-                        let old = self.clips[self.previous].sample(
-                            at,
-                            channel,
-                            out_channels,
-                            self.converters[self.previous].as_ref(),
-                        );
+                        let old = route(old, channel, out_channels);
                         // Equal-power, so the sum holds its level through the
                         // crossfade rather than dipping in the middle.
                         let angle = t * std::f32::consts::FRAC_PI_2;
