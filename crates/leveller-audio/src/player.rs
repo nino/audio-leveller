@@ -34,7 +34,9 @@ impl Player {
         let sample_rate = config.sample_rate();
 
         let shared = Arc::new(Shared::default());
-        let mut mixer = Mixer::new(clips, shared.clone());
+        // The mixer converts each clip to the device's rate, so the playhead
+        // and every time in seconds below count device frames.
+        let mut mixer = Mixer::new(clips, shared.clone(), sample_rate);
         let length = mixer.length();
 
         let stream = device.build_output_stream(

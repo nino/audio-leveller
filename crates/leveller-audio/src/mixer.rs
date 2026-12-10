@@ -9,6 +9,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+use leveller_dsp::resample::{Converter, ResampleOptions};
+
 /// One clip's audio, ready to play.
 pub struct Clip {
     pub channels: Vec<Vec<f32>>,
@@ -26,23 +28,32 @@ impl Clip {
 
     /// One sample of one output channel, folding or duplicating as needed.
     ///
+    /// `frame` counts device frames. With a converter, the clip is at another
+    /// rate and the sample is computed from the frames around that moment;
+    /// without one, the two rates agree and it is a plain read, so a clip at
+    /// the device's rate plays exactly as it was given.
+    ///
     /// A mono clip plays out of both speakers rather than out of the left one,
     /// and a stereo clip on a mono device is summed.
-    fn sample(&self, frame: usize, out_channel: usize, out_channels: usize) -> f32 {
+    fn sample(
+        &self,
+        frame: usize,
+        out_channel: usize,
+        out_channels: usize,
+        converter: Option<&Converter>,
+    ) -> f32 {
+        let read = |channel: &[f32]| match converter {
+            None => channel.get(frame).copied().unwrap_or(0.0),
+            Some(converter) if frame < converter.output_length(channel.len()) => {
+                converter.sample(channel, frame)
+            }
+            Some(_) => 0.0,
+        };
         match self.channels.len() {
             0 => 0.0,
-            1 => self.channels[0].get(frame).copied().unwrap_or(0.0),
-            n if out_channels == 1 => {
-                self.channels
-                    .iter()
-                    .filter_map(|c| c.get(frame))
-                    .sum::<f32>()
-                    / n as f32
-            }
-            n => self.channels[out_channel.min(n - 1)]
-                .get(frame)
-                .copied()
-                .unwrap_or(0.0),
+            1 => read(&self.channels[0]),
+            n if out_channels == 1 => self.channels.iter().map(|c| read(c)).sum::<f32>() / n as f32,
+            n => read(&self.channels[out_channel.min(n - 1)]),
         }
     }
 }
@@ -105,6 +116,19 @@ const CROSSFADE: usize = 192;
 /// Everything the audio thread owns.
 pub struct Mixer {
     clips: Vec<Clip>,
+    /// For each clip at a rate other than the device's, the conversion to it.
+    ///
+    /// The mixer reads one clip frame per device frame, so a clip at any other
+    /// rate read directly plays at the wrong speed and pitch: a 44.1 kHz
+    /// recording on a 48 kHz device comes out about a semitone and a half
+    /// sharp. Converting as it plays, rather than the whole clip before the
+    /// first sound, keeps a click on Play instant however long the clip is.
+    /// Opening the device at the clip's rate instead would, on macOS, change
+    /// the rate of the whole device under every other app using it, and could
+    /// not serve clips of two rates at once.
+    converters: Vec<Option<Converter>>,
+    /// Each clip's length in device frames.
+    lengths: Vec<usize>,
     shared: Arc<Shared>,
     /// The clip the last callback was playing, so a change can be faded.
     previous: usize,
@@ -113,9 +137,29 @@ pub struct Mixer {
 }
 
 impl Mixer {
-    pub fn new(clips: Vec<Clip>, shared: Arc<Shared>) -> Self {
+    /// A mixer for a device running at `rate` frames a second. A clip whose
+    /// rate is unknown (zero) plays at the device's rather than not at all.
+    pub fn new(clips: Vec<Clip>, shared: Arc<Shared>, rate: u32) -> Self {
+        let converters: Vec<Option<Converter>> = clips
+            .iter()
+            .map(|clip| {
+                (rate != 0 && clip.sample_rate != 0 && clip.sample_rate != rate)
+                    .then(|| Converter::new(clip.sample_rate, rate, &ResampleOptions::default()))
+            })
+            .collect();
+        let lengths = clips
+            .iter()
+            .zip(&converters)
+            .map(|(clip, converter)| {
+                converter
+                    .as_ref()
+                    .map_or(clip.len(), |c| c.output_length(clip.len()))
+            })
+            .collect();
         Self {
             clips,
+            converters,
+            lengths,
             shared,
             previous: 0,
             fading: 0,
@@ -126,9 +170,9 @@ impl Mixer {
         &self.clips
     }
 
-    /// Frames in the longest clip, which is what the playhead runs over.
+    /// Device frames in the longest clip, which is what the playhead runs over.
     pub fn length(&self) -> usize {
-        self.clips.iter().map(Clip::len).max().unwrap_or(0)
+        self.lengths.iter().copied().max().unwrap_or(0)
     }
 
     /// Fill one buffer of interleaved output.
@@ -187,11 +231,21 @@ impl Mixer {
             };
 
             for (channel, sample) in frame.iter_mut().enumerate() {
-                let next = self.clips[wanted].sample(at, channel, out_channels);
+                let next = self.clips[wanted].sample(
+                    at,
+                    channel,
+                    out_channels,
+                    self.converters[wanted].as_ref(),
+                );
                 *sample = match mix {
                     None => next,
                     Some(t) => {
-                        let old = self.clips[self.previous].sample(at, channel, out_channels);
+                        let old = self.clips[self.previous].sample(
+                            at,
+                            channel,
+                            out_channels,
+                            self.converters[self.previous].as_ref(),
+                        );
                         // Equal-power, so the sum holds its level through the
                         // crossfade rather than dipping in the middle.
                         let angle = t * std::f32::consts::FRAC_PI_2;
@@ -232,7 +286,7 @@ mod tests {
 
     fn mixer(clips: Vec<Clip>) -> (Mixer, Arc<Shared>) {
         let shared = Arc::new(Shared::default());
-        (Mixer::new(clips, shared.clone()), shared)
+        (Mixer::new(clips, shared.clone(), 48_000), shared)
     }
 
     #[test]
@@ -430,5 +484,93 @@ mod tests {
         let mut out = vec![0.0f32; 8];
         mixer.fill(&mut out, 1);
         assert_eq!(out[0], 0.0, "it should start at the beginning");
+    }
+
+    /// Upward crossings of zero per second of output, which for a sine is its
+    /// frequency.
+    fn frequency(samples: &[f32], rate: u32) -> f64 {
+        let crossings = samples
+            .windows(2)
+            .filter(|w| w[0] < 0.0 && w[1] >= 0.0)
+            .count();
+        crossings as f64 * f64::from(rate) / samples.len() as f64
+    }
+
+    fn sine(tone: f64, rate: u32, frames: usize) -> Clip {
+        Clip {
+            channels: vec![
+                (0..frames)
+                    .map(|i| {
+                        (2.0 * std::f64::consts::PI * tone * i as f64 / f64::from(rate)).sin()
+                            as f32
+                    })
+                    .collect(),
+            ],
+            sample_rate: rate,
+        }
+    }
+
+    #[test]
+    fn a_clip_at_another_rate_plays_at_its_own_pitch() {
+        // A 44.1 kHz recording on a 48 kHz device: read frame for frame, a
+        // 1 kHz tone comes out at 1088 Hz, which is what was heard as the
+        // recording sounding pitched up.
+        let tone = 1_000.0;
+        let (mut mixer, shared) = mixer(vec![sine(tone, 44_100, 44_100)]);
+        assert_eq!(mixer.length(), 48_000, "one second stays one second");
+
+        shared.playing.store(true, Ordering::Relaxed);
+        let mut out = vec![0.0f32; 24_000];
+        mixer.fill(&mut out, 1);
+        let heard = frequency(&out, 48_000);
+        assert!(
+            (heard - tone).abs() < 5.0,
+            "a {tone} Hz tone played at {heard} Hz"
+        );
+    }
+
+    #[test]
+    fn converting_as_it_plays_gives_what_converting_up_front_does() {
+        // The callback converts a buffer at a time, and a seek or a buffer
+        // boundary must not change a sample.
+        let clip = sine(440.0, 44_100, 4_410);
+        let whole = leveller_dsp::resample::resample(&clip.channels, 44_100, 48_000);
+        let (mut mixer, shared) = mixer(vec![clip]);
+        shared.playing.store(true, Ordering::Relaxed);
+        shared.looping.store(false, Ordering::Relaxed);
+        shared.position.store(1_000, Ordering::Relaxed);
+
+        let mut out = vec![0.0f32; 512];
+        mixer.fill(&mut out, 1);
+        assert_eq!(&out[..], &whole[0][1_000..1_512]);
+    }
+
+    #[test]
+    fn a_clip_at_the_device_rate_plays_sample_for_sample() {
+        // No filtering when there is nothing to convert: what plays is the
+        // file.
+        let clip = sine(440.0, 48_000, 1_000);
+        let samples = clip.channels[0].clone();
+        let (mut mixer, shared) = mixer(vec![clip]);
+        shared.playing.store(true, Ordering::Relaxed);
+        let mut out = vec![0.0f32; 1_000];
+        mixer.fill(&mut out, 1);
+        assert_eq!(out, samples);
+    }
+
+    #[test]
+    fn a_clip_of_unknown_rate_plays_at_the_device_rate() {
+        // The converter panics on a zero rate, and a panic on the way to the
+        // audio thread would take the app with it.
+        let unknown = Clip {
+            channels: vec![vec![0.5; 10]],
+            sample_rate: 0,
+        };
+        let (mut mixer, shared) = mixer(vec![unknown]);
+        assert_eq!(mixer.length(), 10);
+        shared.playing.store(true, Ordering::Relaxed);
+        let mut out = vec![0.0f32; 4];
+        mixer.fill(&mut out, 1);
+        assert_eq!(out, vec![0.5; 4]);
     }
 }
