@@ -18,6 +18,9 @@
 //!   *suggested comp* chooses, word by word, which pass to keep, with a small
 //!   dynamic program over script positions (see [`suggest`]).
 
+use std::collections::HashMap;
+use std::sync::Mutex;
+
 use serde::{Deserialize, Serialize};
 
 use crate::ctc::{self, Emissions, Heard};
@@ -365,6 +368,57 @@ pub fn analyse_with(
     levels: &Levels,
     overrides: &Overrides,
 ) -> Analysis {
+    analyse_remembering(script, emissions, heard, levels, overrides, &Memo::default())
+}
+
+/// The forced alignments an analysis has worked out, kept for the next
+/// analysis of the same emissions.
+///
+/// Pinning words to the audio is a third of an analysis, and a correction to
+/// the retakes reroutes only the passes around it: every other stretch of
+/// words is pinned to the same frames as before, with the same answer. So
+/// the app keeps one of these with the emissions it belongs to, and a
+/// correction aligns only what it moved. It must not be shared between
+/// different emissions, whose alignments differ.
+#[derive(Debug, Default)]
+pub struct Memo {
+    aligned: Mutex<HashMap<AlignKey, Option<Vec<ctc::Placed>>>>,
+}
+
+/// The frames and the spelled words of one forced alignment.
+type AlignKey = (usize, usize, Vec<Vec<usize>>);
+
+/// How many alignments a [`Memo`] keeps before it starts again. A chapter
+/// needs a few thousand; this bounds what a long session of corrections,
+/// each adding the few it moved, can grow to.
+const MEMO_LIMIT: usize = 100_000;
+
+impl Memo {
+    fn force_align(&self, emissions: &Emissions, from: usize, to: usize, words: Vec<Vec<usize>>) -> Option<Vec<ctc::Placed>> {
+        let key = (from, to, words);
+        if let Some(found) = self.aligned.lock().expect("the memo lock").get(&key) {
+            return found.clone();
+        }
+        let placed = ctc::force_align(emissions, from, to, &key.2);
+        let mut aligned = self.aligned.lock().expect("the memo lock");
+        if aligned.len() >= MEMO_LIMIT {
+            aligned.clear();
+        }
+        aligned.insert(key, placed.clone());
+        placed
+    }
+}
+
+/// [`analyse_with`], reusing and adding to the alignments in `memo`, which
+/// must have come from analyses of these same `emissions`.
+pub fn analyse_remembering(
+    script: &ScriptDoc,
+    emissions: &Emissions,
+    heard: &[Heard],
+    levels: &Levels,
+    overrides: &Overrides,
+    memo: &Memo,
+) -> Analysis {
     let tokens = script.tokens();
     let targets: Vec<Target> = tokens
         .iter()
@@ -560,7 +614,7 @@ pub fn analyse_with(
 
     // ---- pinning ----
     for p in &mut passes {
-        pin(script, emissions, p);
+        pin(script, emissions, memo, p);
     }
 
     // Heard text equal to the script's spelling is not worth keeping.
@@ -940,7 +994,7 @@ pub fn analyse_with(
 /// first word to halfway through the gap after its last. A pinned time that
 /// lands far from where routing put the word is discarded: when the two
 /// disagree that much, the forced path has gone wrong, not the route.
-fn pin(script: &ScriptDoc, emissions: &Emissions, pass: &mut Pass) {
+fn pin(script: &ScriptDoc, emissions: &Emissions, memo: &Memo, pass: &mut Pass) {
     let n = pass.words.len();
     let mut k = 0;
     while k < n {
@@ -1002,7 +1056,7 @@ fn pin(script: &ScriptDoc, emissions: &Emissions, pass: &mut Pass) {
         }
         if ok
             && let Some(placed) =
-                ctc::force_align(emissions, emissions.frame_at(lo), emissions.frame_at(hi), &spelled)
+                memo.force_align(emissions, emissions.frame_at(lo), emissions.frame_at(hi), spelled)
         {
             for j in 0..end - k {
                 let parts: Vec<_> = placed.iter().zip(&owner).filter(|(_, o)| **o == j).map(|(p, _)| *p).collect();
