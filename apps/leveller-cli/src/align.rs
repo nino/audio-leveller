@@ -103,7 +103,7 @@ pub fn run<I: IntoIterator<Item = String>>(argv: I) -> Result<(), String> {
         Some(id) => transcriber(id).ok_or_else(|| format!("no model called {id}\n\n{USAGE}"))?,
         None => &WAV2VEC2_READING,
     };
-    let (project, _) = analyse_recording(&recording, &script, None, model, &progress).map_err(|e| e.to_string())?;
+    let (project, _, _) = analyse_recording(&recording, &script, None, model, &progress).map_err(|e| e.to_string())?;
 
     let json = || serde_json::to_string_pretty(&project.analysis).map_err(|e| format!("could not render the analysis: {e}"));
     if let Some(path) = &args.report {

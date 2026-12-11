@@ -142,6 +142,127 @@ pub fn distance(a: &str, b: &str) -> f32 {
     row[b.len()] as f32 / longest as f32
 }
 
+/// One word to measure [`distance`] from, against many: the edit distance
+/// worked out a machine word at a time (Hyyrö's bit-parallel form of Myers'
+/// algorithm) rather than a cell at a time. The router measures every
+/// distinct heard word against every distinct script word, a million pairs on
+/// a long chapter, and that was half the time a correction to the retakes
+/// took. The answer is the same number [`distance`] gives; a word longer than
+/// a machine word, which no real one is, falls back to it.
+struct Pattern<'a> {
+    text: &'a str,
+    /// For each byte, the positions in `text` that hold it.
+    peq: Option<Box<[u64; 256]>>,
+}
+
+impl<'a> Pattern<'a> {
+    fn new(text: &'a str) -> Self {
+        let bytes = text.as_bytes();
+        let peq = (!bytes.is_empty() && bytes.len() <= 64).then(|| {
+            let mut peq = Box::new([0u64; 256]);
+            for (i, &b) in bytes.iter().enumerate() {
+                peq[usize::from(b)] |= 1 << i;
+            }
+            peq
+        });
+        Self { text, peq }
+    }
+
+    fn distance(&self, other: &str) -> f32 {
+        let Some(peq) = &self.peq else {
+            return distance(self.text, other);
+        };
+        let m = self.text.len();
+        let last = 1u64 << (m - 1);
+        // The vertical differences of the current column of the edit
+        // distance table, as bit sets: +1 in `pv`, -1 in `mv`.
+        let mut pv = u64::MAX;
+        let mut mv = 0u64;
+        let mut score = m;
+        for &b in other.as_bytes() {
+            let eq = peq[usize::from(b)];
+            let xv = eq | mv;
+            let xh = ((eq & pv).wrapping_add(pv) ^ pv) | eq;
+            let mut ph = mv | !(xh | pv);
+            let mut mh = pv & xh;
+            if ph & last != 0 {
+                score += 1;
+            } else if mh & last != 0 {
+                score -= 1;
+            }
+            // The table's top row counts up by one per byte of `other`.
+            ph = (ph << 1) | 1;
+            mh <<= 1;
+            pv = mh | !(xv | ph);
+            mv = ph & xv;
+        }
+        score as f32 / m.max(other.len()) as f32
+    }
+}
+
+/// The quantised substitution cost of each heard word against each script
+/// word. A million pairs on a long chapter, each independent of the rest, so
+/// they are shared out over the machine's cores: on its own thread this was a
+/// fifth of the time a correction to the retakes took.
+fn substitutions(heard: &[&str], texts: &[&str]) -> Vec<Vec<u8>> {
+    let row = |h: &str| {
+        let pattern = Pattern::new(h);
+        texts.iter().map(|t| (pattern.distance(t) * 255.0).round() as u8).collect::<Vec<u8>>()
+    };
+    let threads = std::thread::available_parallelism().map_or(1, usize::from);
+    // Below this many pairs a thread costs more to start than it saves.
+    if threads < 2 || heard.len() * texts.len() < 50_000 {
+        return heard.iter().map(|h| row(h)).collect();
+    }
+    let chunk = heard.len().div_ceil(threads);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = heard
+            .chunks(chunk)
+            .map(|part| scope.spawn(move || part.iter().map(|h| row(h)).collect::<Vec<_>>()))
+            .collect();
+        handles.into_iter().flat_map(|h| h.join().expect("a substitution thread")).collect()
+    })
+}
+
+/// Where a row's moves go: nowhere on the forward pass, which wants only the
+/// costs, and into the block's tables while tracing back. A trait rather
+/// than an `Option`, so the forward pass is compiled without the checks.
+trait Moves {
+    /// The read or insert into cell `j`, before any jump or deletion.
+    fn base(&mut self, j: usize, base_move: u8);
+    /// A jump into cell `j` from `source` replaced it.
+    fn jump(&mut self, j: usize, source: usize);
+    /// A deletion into cell `j` replaced it, and any jump.
+    fn delete(&mut self, j: usize);
+}
+
+struct NoMoves;
+
+impl Moves for NoMoves {
+    fn base(&mut self, _: usize, _: u8) {}
+    fn jump(&mut self, _: usize, _: usize) {}
+    fn delete(&mut self, _: usize) {}
+}
+
+struct Recorded<'a> {
+    cells: &'a mut [u8],
+    sources: &'a mut [u32],
+}
+
+impl Moves for Recorded<'_> {
+    fn base(&mut self, j: usize, base_move: u8) {
+        self.cells[j] = base_move;
+        self.sources[j] = 0;
+    }
+    fn jump(&mut self, j: usize, source: usize) {
+        self.cells[j] |= FINAL_JUMP;
+        self.sources[j] = source as u32;
+    }
+    fn delete(&mut self, j: usize) {
+        self.cells[j] = (self.cells[j] & 3) | FINAL_DELETE;
+    }
+}
+
 // Moves recorded per cell during the traceback's recomputation.
 const BASE_READ: u8 = 0;
 const BASE_INSERT: u8 = 1;
@@ -160,6 +281,8 @@ struct Grid<'a> {
     substitution: Vec<Vec<u8>>,
     heard_kind: Vec<usize>,
     target_kind: Vec<usize>,
+    /// Whether each token is a wildcard.
+    wildcard: Vec<bool>,
     /// Extra cost of landing a jump on each token.
     landing: Vec<f32>,
 }
@@ -186,13 +309,11 @@ impl<'a> Grid<'a> {
                 *heard_kinds.entry(h).or_insert(n)
             })
             .collect();
-        let mut substitution = vec![Vec::new(); heard_kinds.len()];
+        let mut heard_texts = vec![""; heard_kinds.len()];
         for (h, &k) in &heard_kinds {
-            substitution[k] = texts
-                .iter()
-                .map(|t| (distance(h, t) * 255.0).round() as u8)
-                .collect();
+            heard_texts[k] = h;
         }
+        let substitution = substitutions(&heard_texts, &texts);
         let landing = targets
             .iter()
             .map(|t| {
@@ -215,19 +336,9 @@ impl<'a> Grid<'a> {
             substitution,
             heard_kind,
             target_kind,
+            wildcard: targets.iter().map(|t| t.wildcard).collect(),
             landing,
         }
-    }
-
-    fn read_cost(&self, i: usize, j: usize) -> f32 {
-        let t = &self.targets[j];
-        if t.wildcard {
-            // A wildcard absorbs whatever was said, at about the price of a
-            // near miss, so it neither attracts nor repels the route.
-            return 0.3;
-        }
-        let q = self.substitution[self.heard_kind[i]][self.target_kind[j]];
-        f32::from(q) / 255.0 * self.costs.substitute
     }
 
     fn insert_cost(&self, i: usize) -> f32 {
@@ -238,44 +349,54 @@ impl<'a> Grid<'a> {
         }
     }
 
-    /// Row `i` (after `i` heard words) from row `i - 1`. When `moves` is
-    /// given, the move into each cell is written to it, with the jump source.
-    fn row(&self, i: usize, previous: &[f32], out: &mut [f32], mut moves: Option<(&mut [u8], &mut [u32])>) {
+    /// Row `i` (after `i` heard words) from row `i - 1`, telling `moves` the
+    /// move into each cell.
+    ///
+    /// This is nearly all of an analysis's time, and a correction to the
+    /// retakes runs it again while the person waits, so it allocates nothing
+    /// and looks up a heard word's substitution costs once per row rather
+    /// than once per cell. The arithmetic is the same, in the same order, as
+    /// the plain version it replaced, so the route is too.
+    fn row(&self, i: usize, previous: &[f32], out: &mut [f32], moves: &mut impl Moves) {
         let m = self.targets.len();
         let insert = self.insert_cost(i - 1);
+        let substitution = &self.substitution[self.heard_kind[i - 1]];
+        let substitute = self.costs.substitute;
         // Read or insert.
-        let mut base_move = vec![BASE_INSERT; m + 1];
-        for j in 0..=m {
-            let mut best = previous[j] + insert;
-            if j > 0 {
-                let read = previous[j - 1] + self.read_cost(i - 1, j - 1);
-                if read < best {
-                    best = read;
-                    base_move[j] = BASE_READ;
-                }
-            }
+        out[0] = previous[0] + insert;
+        moves.base(0, BASE_INSERT);
+        for j in 1..=m {
+            let inserted = previous[j] + insert;
+            let read_cost = if self.wildcard[j - 1] {
+                // A wildcard absorbs whatever was said, at about the price of
+                // a near miss, so it neither attracts nor repels the route.
+                0.3
+            } else {
+                f32::from(substitution[self.target_kind[j - 1]]) / 255.0 * substitute
+            };
+            let read = previous[j - 1] + read_cost;
+            let (best, base_move) = if read < inserted { (read, BASE_READ) } else { (inserted, BASE_INSERT) };
             out[j] = best;
+            moves.base(j, base_move);
         }
         // Backward jumps: the best source to the right of each cell, as a
-        // running minimum of `base[j'] + λ·j'` from the right.
+        // running minimum of `base[j'] + λ·j'` from the right, where `base`
+        // is the cell before any jump into it.
         let lambda = self.costs.jump_per_token;
-        let mut finals = vec![FINAL_BASE; m + 1];
-        let mut sources = vec![0u32; m + 1];
         let mut best_right = f32::INFINITY;
         let mut best_source = m;
-        let base = out.to_vec();
         let allowed = self.hints.forbid.binary_search(&i).is_err();
         let jump = if self.hints.force.binary_search(&i).is_ok() { self.costs.jump - FORCE_BONUS } else { self.costs.jump };
         for j in (0..=m).rev() {
+            let base = out[j];
             if allowed && best_right.is_finite() {
                 let jumped = best_right - lambda * j as f32 + jump + self.landing[j];
-                if jumped < out[j] {
+                if jumped < base {
                     out[j] = jumped;
-                    finals[j] = FINAL_JUMP;
-                    sources[j] = best_source as u32;
+                    moves.jump(j, best_source);
                 }
             }
-            let candidate = base[j] + lambda * j as f32;
+            let candidate = base + lambda * j as f32;
             if candidate < best_right {
                 best_right = candidate;
                 best_source = j;
@@ -286,13 +407,7 @@ impl<'a> Grid<'a> {
             let deleted = out[j - 1] + self.costs.delete;
             if deleted < out[j] {
                 out[j] = deleted;
-                finals[j] = FINAL_DELETE;
-            }
-        }
-        if let Some((cells, jumps)) = moves.as_mut() {
-            for j in 0..=m {
-                cells[j] = finals[j] | base_move[j];
-                jumps[j] = sources[j];
+                moves.delete(j);
             }
         }
     }
@@ -587,7 +702,7 @@ fn route_once(heard: &[&str], targets: &[Target<'_>], costs: Costs, hints: &Hint
     let mut previous = start;
     let mut current = vec![0.0f32; m + 1];
     for i in 1..=n {
-        grid.row(i, &previous, &mut current, None);
+        grid.row(i, &previous, &mut current, &mut NoMoves);
         std::mem::swap(&mut previous, &mut current);
         if i % CHECKPOINT == 0 {
             checkpoints.push(previous.clone());
@@ -602,21 +717,24 @@ fn route_once(heard: &[&str], targets: &[Target<'_>], costs: Costs, hints: &Hint
     let mut i = n;
     // After a jump, the cell it came from must be left by its base move.
     let mut base_only = false;
+    // One block's tables, reused for every block: a few megabytes on a long
+    // chapter, and allocating them afresh each time showed in the timings.
+    let mut cells = vec![0u8; CHECKPOINT * (m + 1)];
+    let mut sources = vec![0u32; CHECKPOINT * (m + 1)];
+    let mut row_prev = vec![0.0f32; m + 1];
+    let mut row_cur = vec![0.0f32; m + 1];
     while i > 0 {
         let block = (i - 1) / CHECKPOINT;
         let first = block * CHECKPOINT;
         let rows = i - first;
-        let mut cells = vec![0u8; rows * (m + 1)];
-        let mut sources = vec![0u32; rows * (m + 1)];
-        let mut row_prev = checkpoints[block].clone();
-        let mut row_cur = vec![0.0f32; m + 1];
+        row_prev.copy_from_slice(&checkpoints[block]);
         for r in 0..rows {
             let span = r * (m + 1)..(r + 1) * (m + 1);
             grid.row(
                 first + r + 1,
                 &row_prev,
                 &mut row_cur,
-                Some((&mut cells[span.clone()], &mut sources[span])),
+                &mut Recorded { cells: &mut cells[span.clone()], sources: &mut sources[span] },
             );
             std::mem::swap(&mut row_prev, &mut row_cur);
         }
@@ -689,6 +807,24 @@ mod tests {
         assert!((distance("cat", "cut") - 1.0 / 3.0).abs() < 1e-6);
         assert_eq!(distance("abc", "xyz"), 1.0);
         assert_eq!(distance("", "ab"), 1.0);
+    }
+
+    #[test]
+    fn the_bit_parallel_distance_is_the_same_number() {
+        // Every pair from a list that has empty, equal, reordered, repeated
+        // and 64-byte words, and one longer than that.
+        let long = "a".repeat(64);
+        let longer = format!("{long}b");
+        let words = [
+            "", "a", "ab", "ba", "abc", "cab", "the", "then", "there", "theirs", "undergound", "underground",
+            "mississippi", "missus", "mrs", "aaaa", "aaab", "towards", "toward", long.as_str(), longer.as_str(),
+        ];
+        for a in words {
+            let pattern = Pattern::new(a);
+            for b in words {
+                assert_eq!(pattern.distance(b).to_bits(), distance(a, b).to_bits(), "{a:?} against {b:?}");
+            }
+        }
     }
 
     #[test]
