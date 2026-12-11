@@ -48,6 +48,25 @@ pub struct ReadWord {
     /// letters can sit outside the pinned span of the written word, so this
     /// is the span a divergence is judged over.
     pub heard_span: (f64, f64),
+    /// Heard as another reading of the script than the one the aligner looks
+    /// for ([`crate::readings`]). Only for the analysis: the divergences
+    /// report what it means.
+    #[serde(skip)]
+    pub(crate) said: Option<SaidAs>,
+}
+
+/// How a word was read where it was read another way than the aligner's.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SaidAs {
+    /// What was said, as the decoder spelled it.
+    text: String,
+    /// The first script word of what was said; any others it covers are
+    /// followers.
+    lead: bool,
+    group: usize,
+    /// The script's spelling it was taken for.
+    written: Vec<String>,
+    minor: bool,
 }
 
 /// Heard words that are not in the script, in one place.
@@ -338,17 +357,33 @@ const MERGE_GAP: usize = 3;
 /// Words per forced-alignment chunk.
 const PIN_CHUNK: usize = 24;
 
-const MINOR_PAIRS: [(&str, &str); 10] = [
+/// Words a reader swaps for the written one without changing what it says:
+/// articles, and the forms that British and American English spell or say
+/// differently. Compared exactly: one letter is the difference between
+/// "burned" and "turned".
+const MINOR_PAIRS: [(&str, &str); 22] = [
     ("a", "the"),
     ("an", "the"),
     ("a", "an"),
     ("toward", "towards"),
     ("forward", "forwards"),
     ("upward", "upwards"),
+    ("downward", "downwards"),
+    ("backward", "backwards"),
+    ("afterward", "afterwards"),
+    ("onward", "onwards"),
+    ("inward", "inwards"),
+    ("outward", "outwards"),
     ("amongst", "among"),
     ("whilst", "while"),
     ("till", "until"),
     ("okay", "ok"),
+    ("learnt", "learned"),
+    ("spelt", "spelled"),
+    ("burnt", "burned"),
+    ("dreamt", "dreamed"),
+    ("leapt", "leaped"),
+    ("got", "gotten"),
 ];
 
 const FUNCTION_WORDS: [&str; 24] = [
@@ -429,7 +464,8 @@ pub fn analyse_remembering(
             sentence_start: t.sentence_start,
         })
         .collect();
-    let heard = &join_split_words(heard, &tokens);
+    let (heard, said) = crate::readings::rewrite(&join_split_words(heard, &tokens), script);
+    let heard = &heard;
     let heard_text: Vec<&str> = heard.iter().map(|h| h.text.as_str()).collect();
     let sec = |frame: usize| emissions.seconds(frame);
     let hints = overrides.hints(heard, sec);
@@ -474,6 +510,29 @@ pub fn analyse_remembering(
         }
     }
     let word_of = |token: usize| tokens.get(token).map_or(nwords, |t| t.word);
+    // A rewrite the route split, part read and part added, is no longer one
+    // reading of anything: its pieces are judged as heard, each where it
+    // went.
+    let mut said = said;
+    {
+        let groups = |read: bool| -> std::collections::HashSet<usize> {
+            steps
+                .iter()
+                .filter_map(|s| match *s {
+                    Step::Read { heard: h, .. } if read => Some(h),
+                    Step::Insert { heard: h } if !read => Some(h),
+                    _ => None,
+                })
+                .filter_map(|h| said[h].as_ref().map(|s| s.group))
+                .collect()
+        };
+        let (read, added) = (groups(true), groups(false));
+        for s in &mut said {
+            if s.as_ref().is_some_and(|s| read.contains(&s.group) && added.contains(&s.group)) {
+                *s = None;
+            }
+        }
+    }
 
     let mut passes: Vec<Pass> = Vec::new();
     // Per pass, per word: the heard words read against it and whether any of
@@ -494,10 +553,34 @@ pub fn analyse_remembering(
             kept_jumps.push(jumps_at[k - 1]);
         }
         let mut words: Vec<ReadWord> = Vec::new();
+        let mut groups_seen: Vec<usize> = Vec::new();
         for &(h, t) in &build.reads {
             let w = word_of(t);
             let heard_word = &heard[h];
+            let said_as = said[h].as_ref().map(|s| {
+                let lead = !groups_seen.contains(&s.group);
+                if lead {
+                    groups_seen.push(s.group);
+                }
+                SaidAs {
+                    text: s.text.clone(),
+                    lead,
+                    group: s.group,
+                    written: s.written.clone(),
+                    minor: s.minor,
+                }
+            });
             match words.last_mut() {
+                Some(last)
+                    if last.word == w
+                        && said_as.is_some()
+                        && last.said.as_ref().map(|s| s.group)
+                            == said_as.as_ref().map(|s| s.group) =>
+                {
+                    // Another piece of the same rewrite: its text is already there.
+                    last.end = sec(heard_word.end);
+                    last.heard_span.1 = last.end;
+                }
                 Some(last) if last.word == w => {
                     last.end = sec(heard_word.end);
                     last.heard_span.1 = last.end;
@@ -509,13 +592,45 @@ pub fn analyse_remembering(
                     word: w,
                     start: sec(heard_word.start),
                     end: sec(heard_word.end),
-                    heard: Some(heard_word.text.clone()),
+                    heard: Some(match &said_as {
+                        Some(s) if s.lead => s.text.clone(),
+                        // A follower was said with the lead word ("don't"
+                        // for "do not"); its piece is spelled as the word it
+                        // was taken for, which holds if the rewrite is
+                        // vouched for below and is judged as heard if not.
+                        Some(_) => heard_word.text.clone(),
+                        None => heard_word.text.clone(),
+                    }),
                     gap_before: 0.0,
                     gap_after: 0.0,
                     pinned: false,
                     heard_span: (sec(heard_word.start), sec(heard_word.end)),
+                    said: said_as,
                 }),
             }
+        }
+        // A rewrite was made before routing, wherever the heard words fit
+        // some script word's other reading, so it vouches for the read only
+        // where the route put it on words spelled as it was rewritten to.
+        // Elsewhere ("two thousand and twenty four" where the script says
+        // 2025) the words are judged as heard, like any others.
+        let mut k = 0;
+        while k < words.len() {
+            let Some(s) = words[k].said.clone().filter(|s| s.lead) else {
+                k += 1;
+                continue;
+            };
+            let mut end = k + 1;
+            while end < words.len() && words[end].said.as_ref().is_some_and(|o| o.group == s.group) {
+                end += 1;
+            }
+            let landed = words[k..end].iter().flat_map(|r| &script.words[r.word].spoken);
+            if !landed.eq(s.written.iter()) {
+                for r in &mut words[k..end] {
+                    r.said = None;
+                }
+            }
+            k = end;
         }
         // A word can be reached twice in one pass only through a
         // read-then-read of its tokens, which the loop above folds; sorting is
@@ -552,6 +667,24 @@ pub fn analyse_remembering(
         for &(h, before_token) in inserts {
             let before = word_of(before_token);
             let hw = &heard[h];
+            // Added words that were rewritten are reported as they were said,
+            // once, by the first of their pieces.
+            let hw = &match &said[h] {
+                Some(s) if s.group == h => Heard {
+                    text: s.text.clone(),
+                    ..hw.clone()
+                },
+                Some(s) => {
+                    if let Some(run) = runs
+                        .last_mut()
+                        .filter(|r| r.end >= sec(heard[s.group].start))
+                    {
+                        run.end = sec(hw.end);
+                    }
+                    continue;
+                }
+                None => hw.clone(),
+            };
             match runs.last_mut() {
                 Some(run) if run.before == before && sec(hw.start) - run.end < 1.0 => {
                     run.end = sec(hw.end);
@@ -616,12 +749,50 @@ pub fn analyse_remembering(
     for p in &mut passes {
         pin(script, emissions, memo, p);
     }
+    // A contraction said for two words ("don't" for "do not") was pinned
+    // whole onto the first; share its time out between them by letters, so
+    // that the words do not overlap.
+    for p in &mut passes {
+        let mut k = 0;
+        while k < p.words.len() {
+            let Some(group) = p.words[k].said.as_ref().filter(|s| s.lead).map(|s| s.group) else {
+                k += 1;
+                continue;
+            };
+            let mut end = k + 1;
+            while end < p.words.len() && p.words[end].said.as_ref().is_some_and(|s| s.group == group) {
+                end += 1;
+            }
+            if end > k + 1 && p.words[k].pinned {
+                let (start, stop) = (p.words[k].start, p.words[k].end);
+                let letters: Vec<usize> =
+                    p.words[k..end].iter().map(|r| script.words[r.word].spoken.concat().len().max(1)).collect();
+                let total: usize = letters.iter().sum();
+                let (mut at, mut so_far) = (start, 0);
+                for (r, n) in p.words[k..end].iter_mut().zip(&letters) {
+                    so_far += n;
+                    let to = start + (stop - start) * so_far as f64 / total as f64;
+                    r.start = at;
+                    r.end = to;
+                    r.pinned = true;
+                    at = to;
+                }
+            }
+            k = end;
+        }
+    }
 
     // Heard text equal to the script's spelling is not worth keeping.
     for p in &mut passes {
         for r in &mut p.words {
-            let exp = script.words[r.word].spoken.concat();
-            if r.heard.as_deref().map(|h| h.replace(' ', "")) == Some(exp) {
+            let sw = &script.words[r.word];
+            let heard = r.heard.as_deref().map(|h| h.replace([' ', '\''], ""));
+            let as_written = heard.as_ref().is_some_and(|h| {
+                std::iter::once(&sw.spoken)
+                    .chain(&sw.alternatives)
+                    .any(|reading| reading.concat().replace('\'', "") == *h)
+            });
+            if as_written || r.said.as_ref().is_some_and(|s| !s.minor) {
                 r.heard = None;
             }
         }
@@ -722,12 +893,63 @@ pub fn analyse_remembering(
                 // Cut off by the restart; the retake group deals with it.
                 continue;
             }
+            if let Some(s) = &r.said {
+                // Said another way, and checked when it was found. Only a
+                // contraction made or undone is worth a mention, once, by
+                // the first word it covers.
+                if s.minor && s.lead {
+                    let to = p
+                        .words
+                        .iter()
+                        .filter(|o| o.said.as_ref().is_some_and(|o| o.group == s.group))
+                        .map(|o| o.word + 1)
+                        .max()
+                        .unwrap_or(r.word + 1);
+                    let written = script.excerpt(r.word, to);
+                    divergences.push(Divergence {
+                        id: format!("sub-{}-{:.0}", r.word, r.start * 100.0),
+                        pass: k,
+                        kind: Kind::Substitution,
+                        class: Class::Minor,
+                        from: r.word,
+                        to,
+                        start: r.start,
+                        end: p
+                            .words
+                            .iter()
+                            .filter(|o| o.word < to && o.word >= r.word)
+                            .map(|o| o.end)
+                            .fold(r.end, f64::max),
+                        heard: s.text.clone(),
+                        confidence: 0.9,
+                        why: format!(
+                            "“{}” for “{written}”: the same words, contracted differently.",
+                            s.text
+                        ),
+                        retake_at: None,
+                    });
+                }
+                continue;
+            }
             let expected = sw.spoken.join(" ");
             let (lo, hi) = (r.start.min(r.heard_span.0), r.end.max(r.heard_span.1));
             let (f0, f1) = (emissions.frame_at(lo), emissions.frame_at(hi).max(emissions.frame_at(lo) + 1));
             let clarity = emissions.clarity(f0, f1);
-            let d = distance(&heard_text.replace(' ', ""), &expected.replace(' ', ""));
-            let margin = if r.pinned { sw.spoken.iter().map(|t| ctc::spell(t)).collect::<Option<Vec<_>>>().and_then(|spelled| ctc::margin(emissions, f0, f1, &spelled)) } else { None };
+            // Against every reading of the word, so "street" for "St." is
+            // judged as the road it is and not as a misread "saint".
+            let readings = || std::iter::once(&sw.spoken).chain(&sw.alternatives);
+            let heard_letters = heard_text.replace(' ', "");
+            let d = readings().map(|reading| distance(&heard_letters, &reading.concat())).fold(f32::INFINITY, f32::min);
+            let margin = if r.pinned {
+                readings()
+                    .filter_map(|reading| {
+                        let spelled = reading.iter().map(|t| ctc::spell(t)).collect::<Option<Vec<_>>>()?;
+                        ctc::margin(emissions, f0, f1, &spelled)
+                    })
+                    .reduce(f32::min)
+            } else {
+                None
+            };
             let noise = match margin {
                 Some(m) => m < MARGIN_NOISE,
                 None => d <= DISTANCE_NOISE,
@@ -737,7 +959,7 @@ pub fn analyse_remembering(
             }
             let minor_pair = MINOR_PAIRS
                 .iter()
-                .any(|&(x, y)| (x == heard_text && y == expected) || (y == heard_text && x == expected));
+                .any(|&(x, y)| (heard_letters == x && expected == y) || (heard_letters == y && expected == x));
             // With a forced score, a large margin says the audio really is not
             // the written word, however similar the spellings look ("reliable"
             // and "dependable" are four edits apart). Without one, spelling is
@@ -745,10 +967,25 @@ pub fn analyse_remembering(
             // A very large margin is a different word even when the spellings
             // are close: "old" for "cold" is one letter away and means
             // something else.
-            let clearly_different = match margin {
-                Some(m) => m >= MARGIN_MISREAD && (d > 0.3 || m >= 2.0 * MARGIN_MISREAD),
-                None => d > 0.5,
+            // A number read with other number words than any of its readings
+            // is a different number, however few letters it changes:
+            // "twenty four" for "twenty five" is one word in a long reading.
+            // A misspelled one ("eighty fore") is judged like any word.
+            let numeric = sw.raw.chars().any(|c| c.is_ascii_digit());
+            let other_number = numeric && {
+                let numbers = |words: &mut dyn Iterator<Item = &str>| {
+                    let mut n: Vec<String> = words.filter(|w| is_number_word(w)).map(str::to_string).collect();
+                    n.sort();
+                    n
+                };
+                let heard_numbers = numbers(&mut heard_text.split(' '));
+                readings().all(|reading| numbers(&mut reading.iter().map(String::as_str)) != heard_numbers)
             };
+            let clearly_different = other_number
+                || match margin {
+                    Some(m) => m >= MARGIN_MISREAD && (d > 0.3 || m >= 2.0 * MARGIN_MISREAD),
+                    None => d > 0.5,
+                };
             let (class, why) = if clarity < UNCERTAIN_CLARITY {
                 (Class::Uncertain, "The model could not hear this clearly enough to say what was read.".to_string())
             } else if minor_pair {
@@ -1039,7 +1276,7 @@ fn pin(script: &ScriptDoc, emissions: &Emissions, memo: &Memo, pass: &mut Pass) 
         let mut owner = Vec::new();
         let mut ok = true;
         for (j, r) in pass.words[k..end].iter().enumerate() {
-            for tok in &script.words[r.word].spoken {
+            for tok in &spelling(script, r) {
                 match ctc::spell(tok) {
                     Some(s) if !s.is_empty() => {
                         spelled.push(s);
@@ -1073,6 +1310,37 @@ fn pin(script: &ScriptDoc, emissions: &Emissions, memo: &Memo, pass: &mut Pass) 
         pass.start = first.start;
         pass.end = last.end;
     }
+}
+
+/// Whether a word names a number or part of one.
+fn is_number_word(word: &str) -> bool {
+    const NUMBERS: [&str; 34] = [
+        "zero", "oh", "nought", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+        "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen",
+        "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety", "hundred", "thousand",
+        "million", "billion",
+    ];
+    NUMBERS.contains(&word)
+}
+
+/// The tokens to force onto a read word's frames: what was said, where it
+/// was said another way, or else the script's reading nearest what was
+/// heard ("street" for "St.", where the aligner looked for "saint"). Nothing
+/// for a word said together with the one before it ("don't" for "do not"):
+/// that one is spelled with all of it, and this one keeps its time.
+fn spelling(script: &ScriptDoc, r: &ReadWord) -> Vec<String> {
+    let sw = &script.words[r.word];
+    match &r.said {
+        Some(s) if s.lead => return s.text.split(' ').map(str::to_string).collect(),
+        Some(_) => return Vec::new(),
+        None => {}
+    }
+    let heard = r.heard.as_deref().unwrap_or_default().replace(' ', "");
+    std::iter::once(&sw.spoken)
+        .chain(&sw.alternatives)
+        .min_by(|a, b| distance(&heard, &a.concat()).total_cmp(&distance(&heard, &b.concat())))
+        .unwrap_or(&sw.spoken)
+        .clone()
 }
 
 /// Heard words put back together where the model split one of the script's
@@ -1381,30 +1649,138 @@ mod tests {
     }
 
     #[test]
-    fn the_person_can_call_added_words_a_retake_or_a_retake_one_reading() {
+    fn a_short_reread_is_a_retake_that_the_person_can_call_one_reading() {
         let script = "So Mr. Bucket took his hat off and sat down.";
         let said = "so mister bucket took the mister buckett took his hat off and sat down";
         let (doc, e, heard, levels) = crate::synthetic::said(script, said);
         let levels = Levels { frame_db: &levels };
         let a = analyse(&doc, &e, &heard, &levels);
-        assert!(a.groups.is_empty(), "too short to be a retake on its own: {:#?}", a.divergences);
-        let added = a.divergences.iter().find(|d| d.kind == Kind::Insertion).expect("added words");
+        assert_eq!(a.groups.len(), 1, "{:#?}", a.divergences);
+        let mr = doc.words.iter().position(|w| w.raw == "Mr.").unwrap();
+        assert_eq!(
+            a.passes[1].from, mr,
+            "the retake starts at “Mr.”, not at “the”"
+        );
+
+        let mut o = Overrides::default();
+        let second = &a.passes[a.groups[0].passes[1]];
+        o.mark_not_retake(second.start - 0.2, second.start + 1.0);
+        let b = analyse_with(&doc, &e, &heard, &levels, &o);
+        assert!(b.groups.is_empty(), "{:#?}", b.divergences);
+        let added = b
+            .divergences
+            .iter()
+            .find(|d| d.kind == Kind::Insertion)
+            .expect("added words");
         // "the" belongs to the abandoned reading; the retake starts at "mister".
         let at = added.retake_at.expect("a retake can start inside them");
         assert!(at > added.start, "{added:?}");
 
-        let mut o = Overrides::default();
         o.mark_retake(at);
-        let b = analyse_with(&doc, &e, &heard, &levels, &o);
-        assert_eq!(b.groups.len(), 1, "{:#?}", b.divergences);
-        let mr = doc.words.iter().position(|w| w.raw == "Mr.").unwrap();
-        assert_eq!(b.passes[1].from, mr, "the retake starts at “Mr.”, not at “the”");
-
-        let second = &b.passes[b.groups[0].passes[1]];
-        o.mark_not_retake(second.start - 0.2, second.start + 1.0);
-        assert!(o.retakes.is_empty(), "calling it one reading undoes the retake");
+        assert!(
+            o.not_retakes.is_empty(),
+            "calling it a retake again undoes “one reading”"
+        );
         let c = analyse_with(&doc, &e, &heard, &levels, &o);
-        assert!(c.groups.is_empty());
+        assert_eq!(c.groups.len(), 1, "{:#?}", c.divergences);
+        assert_eq!(c.passes[1].from, mr);
+    }
+
+    #[test]
+    fn spoken_forms_of_the_script_are_not_divergences() {
+        for (script, said) in [
+            ("Mr Brown met Mrs Brown.", "mister brown met missus brown"),
+            (
+                "It was 2024 & 1,500 people came.",
+                "it was two thousand and twenty four and fifteen hundred people came",
+            ),
+            (
+                "She lived at 4 Baker St with Dr Watson.",
+                "she lived at four baker street with doctor watson",
+            ),
+            (
+                "They paid $5.50 for it.",
+                "they paid five dollars and fifty cents for it",
+            ),
+        ] {
+            let (_, a) = analyse_said(script, said);
+            assert!(a.divergences.is_empty(), "{script}: {:#?}", a.divergences);
+            assert!(
+                a.passes
+                    .iter()
+                    .flat_map(|p| &p.words)
+                    .all(|w| w.heard.is_none()),
+                "{script}: {:#?}",
+                a.passes
+            );
+        }
+    }
+
+    #[test]
+    fn a_contraction_made_or_undone_is_minor() {
+        for (script, said, heard) in [
+            (
+                "I do not know where it is.",
+                "i don't know where it is",
+                "don't",
+            ),
+            ("It's a fine day.", "it is a fine day", "it is"),
+        ] {
+            let (_, a) = analyse_said(script, said);
+            assert_eq!(a.divergences.len(), 1, "{script}: {:#?}", a.divergences);
+            let d = &a.divergences[0];
+            assert_eq!((d.class, d.heard.as_str()), (Class::Minor, heard), "{d:#?}");
+        }
+    }
+
+    #[test]
+    fn british_and_american_forms_are_minor() {
+        let (_, a) = analyse_said("He walked towards the door.", "he walked toward the door");
+        assert_eq!(a.divergences.len(), 1, "{:#?}", a.divergences);
+        assert_eq!(a.divergences[0].class, Class::Minor, "{:#?}", a.divergences);
+    }
+
+    #[test]
+    fn another_reading_of_a_different_word_is_still_a_misreading() {
+        let (_, a) = analyse_said("In 2024 we met, and in 2025 we wed.", "in twenty twenty four we met and in two thousand and twenty four we wed");
+        assert_eq!(a.divergences.len(), 1, "{:#?}", a.divergences);
+        assert_eq!(a.divergences[0].class, Class::Misreading, "{:#?}", a.divergences);
+    }
+
+    #[test]
+    fn a_contraction_said_for_two_words_shares_their_time() {
+        let (doc, a) = analyse_said("I do not know.", "i don't know");
+        let at = |raw: &str| doc.words.iter().position(|w| w.raw == raw).unwrap();
+        let (d, n) = (a.passes[0].read(at("do")).unwrap(), a.passes[0].read(at("not")).unwrap());
+        assert!(d.end <= n.start + 1e-9 && d.start < d.end && n.start < n.end, "{d:?} {n:?}");
+    }
+
+    #[test]
+    fn a_contraction_is_not_heard_across_a_sentence_or_onto_other_words() {
+        let (_, a) = analyse_said("What do I do? Not much, he said.", "what do i don't much he said");
+        assert!(a.divergences.iter().any(|d| d.class == Class::Misreading || d.class == Class::Skip), "{:#?}", a.divergences);
+        let (_, a) = analyse_said("We do not care. They do anything here.", "we do not care they don't here");
+        assert!(a.divergences.iter().any(|d| d.class != Class::Minor), "{:#?}", a.divergences);
+    }
+
+    #[test]
+    fn a_contraction_without_its_apostrophe_is_still_one() {
+        let (_, a) = analyse_said("I do not know where it is.", "i dont know where it is");
+        assert_eq!(a.divergences.len(), 1, "{:#?}", a.divergences);
+        assert_eq!(a.divergences[0].class, Class::Minor, "{:#?}", a.divergences);
+    }
+
+    #[test]
+    fn a_two_word_reread_is_a_retake() {
+        let script = "He sighed. “I’m a very rare sort of bear.”";
+        let said = "he sighed i'm a i'm a very rare sort of bear";
+        let (_, a) = analyse_said(script, said);
+        assert_eq!(a.groups.len(), 1, "{:#?}", a.divergences);
+        assert!(
+            !a.divergences.iter().any(|d| d.kind == Kind::Insertion),
+            "{:#?}",
+            a.divergences
+        );
     }
 
     #[test]
