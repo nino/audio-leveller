@@ -12,7 +12,7 @@
  */
 
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
-import type { EditorView, TakeFolder, TakeLane } from "./ipc";
+import type { EditorView, Segment, Side, TakeFolder, TakeLane } from "./ipc";
 import type { Send } from "./App";
 import { classColor, columnAt, formatTime, passHue } from "./format";
 import { type Axis, peakIn, peakOnAxis, tickStep } from "./geometry";
@@ -22,6 +22,8 @@ import { currentPlayhead, onPlayhead, playheadOn, usePlayhead, useStable } from 
 const MAX_ZOOM = 600;
 const LANE_HEIGHT = 96;
 const TAKE_HEIGHT = 26;
+/** The retake label above a folder's takes. */
+const FOLDER_HEAD = 16;
 /** A retake narrower than this shows as a block to zoom into, not as lanes. */
 const MIN_FOLDER_PX = 160;
 /** Pixels a press may move and still be a click. */
@@ -38,7 +40,11 @@ export interface Reveal {
 export function folderSpan(folder: TakeFolder): [number, number] | null {
   const cols = folder.columns.filter((c): c is [number, number] => c !== null);
   if (folder.status === "rejected" || cols.length === 0) return null;
-  return [cols[0]![0], cols[cols.length - 1]![1]];
+  // A trimmed segment can start before its first word's column, or end
+  // after its last word's.
+  const at = Math.min(cols[0]![0], ...folder.segments.map((s) => s.at));
+  const until = Math.max(cols[cols.length - 1]![1], ...folder.segments.map((s) => s.until));
+  return [at, until];
 }
 
 export interface Selection {
@@ -561,9 +567,7 @@ function Folder(props: {
   send: Send;
 }) {
   const { folder, l, scale, send } = props;
-  const cols = folder.columns.filter((c): c is [number, number] => c !== null);
-  const start = cols[0]![0];
-  const end = cols[cols.length - 1]![1];
+  const [start, end] = folderSpan(folder)!;
   const left = (start - l) * scale;
   const width = Math.max(8, (end - start) * scale);
   const selected = props.editor.selected === folder.id;
@@ -605,10 +609,12 @@ function Folder(props: {
         if (!c) return null;
         const shown = drag?.join === w ? folder.columns[drag.to]?.[0] ?? c[0] : c[0];
         return (
+          // The line runs through every take; only its knob in the head
+          // takes the pointer, so the edges of the takes either side of it
+          // can be moved in time in their own rows.
+          <div key={w} className={`tl-take-join ${drag?.join === w ? "drag" : ""}`} style={{ left: (shown - start) * scale }}>
           <div
-            key={w}
-            className={`tl-take-join ${drag?.join === w ? "drag" : ""}`}
-            style={{ left: (shown - start) * scale }}
+            className="tl-take-join-knob"
             title="Drag to join the takes at another word"
             onPointerDown={(e) => {
               e.stopPropagation();
@@ -617,7 +623,7 @@ function Folder(props: {
             }}
             onPointerMove={(e) => {
               if (drag?.join !== w) return;
-              const k = colAt(e.clientX, e.currentTarget.parentElement!);
+              const k = colAt(e.clientX, e.currentTarget.closest<HTMLElement>(".tl-folder")!);
               if (k !== null && k > 0) setDrag({ join: w, to: k });
             }}
             onPointerUp={() => {
@@ -636,8 +642,70 @@ function Folder(props: {
               }
             }}
           />
+          </div>
         );
       })}
+      {folder.segments.flatMap((seg) =>
+        (["start", "end"] as const).map((side) => (
+          <SegmentEdge
+            key={`${seg.member}:${seg.from}:${side}`}
+            seg={seg}
+            side={side}
+            row={folder.lanes.findIndex((lane) => lane.member === seg.member)}
+            origin={start}
+            scale={scale}
+            onTrim={(at) => send({ kind: "trim", group: folder.group, member: seg.member, from: seg.from, to: seg.to, side, at })}
+          />
+        )),
+      )}
+    </div>
+  );
+}
+
+/**
+ * One edge of a segment of the comp, dragged in time: a drag of so many
+ * pixels moves the edge that many seconds' worth of the take's own audio, so
+ * it can keep a breath, or reach a word the transcript did not count. Pulled
+ * past the segment's other edge, the segment is left out of the comp.
+ */
+function SegmentEdge(props: {
+  seg: Segment;
+  side: Side;
+  row: number;
+  origin: number;
+  scale: number;
+  onTrim: (at: number) => void;
+}) {
+  const { seg, side, scale } = props;
+  const [drag, setDrag] = useState<{ x0: number; dt: number } | null>(null);
+  const was = side === "start" ? seg.start : seg.end;
+  const clamp = (t: number) => Math.min(seg.reach[1], Math.max(seg.reach[0], t));
+  const dt = drag ? clamp(was + drag.dt) - was : 0;
+  const x = ((side === "start" ? seg.at : seg.until) + dt - props.origin) * scale;
+  const trimmed = side === "start" ? seg.trimmedStart : seg.trimmedEnd;
+  if (props.row < 0) return null;
+  return (
+    <div
+      className={`tl-seg-edge ${side} ${trimmed ? "trimmed" : ""} ${drag ? "drag" : ""}`}
+      style={{ left: x, top: FOLDER_HEAD + props.row * TAKE_HEIGHT }}
+      title={side === "start" ? "Drag to start this take earlier or later" : "Drag to end this take earlier or later"}
+      onPointerDown={(e) => {
+        e.stopPropagation();
+        e.currentTarget.setPointerCapture(e.pointerId);
+        setDrag({ x0: e.clientX, dt: 0 });
+      }}
+      onPointerMove={(e) => drag && setDrag({ x0: drag.x0, dt: (e.clientX - drag.x0) / scale })}
+      onPointerCancel={() => setDrag(null)}
+      onLostPointerCapture={() => setDrag(null)}
+      onPointerUp={() => {
+        if (!drag) return;
+        setDrag(null);
+        // A press without a drag is a click, not a trim.
+        if (Math.abs(drag.dt * scale) < 2) return;
+        props.onTrim(was + drag.dt);
+      }}
+    >
+      {drag && <span className="tl-seg-delta">{`${dt >= 0 ? "+" : "−"}${Math.abs(dt).toFixed(2)} s`}</span>}
     </div>
   );
 }

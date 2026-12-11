@@ -13,7 +13,7 @@
 
 use leveller_io::reader::{PauseSettings, Project};
 use leveller_reader::analysis::{Class, Divergence, Kind};
-use leveller_reader::edit::{self, EditMap, GroupStatus, Placed, PunchItem, Resolution};
+use leveller_reader::edit::{self, EditMap, GroupStatus, Placed, PunchItem, Resolution, Side};
 use leveller_reader::script::ScriptDoc;
 use serde::{Deserialize, Serialize};
 
@@ -130,6 +130,18 @@ pub struct EditorView {
     pub pause_settings: PauseSettings,
     /// Long pauses not yet tightened.
     pub long_pauses: usize,
+    /// A correction of what was said, being written.
+    pub said: Option<SaidView>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaidView {
+    /// Seconds of the recording.
+    pub start: f64,
+    pub end: f64,
+    /// What the transcript heard there.
+    pub heard: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -250,7 +262,29 @@ pub struct TakeFolder {
     pub suggested: Vec<Option<usize>>,
     /// Script indices of the first word after each change of take.
     pub joins: Vec<usize>,
+    /// The comp's runs of words from one take, with their edges in time.
+    pub segments: Vec<SegmentView>,
     pub doubtful: bool,
+}
+
+/// A run of a comp's words from one take, as its edges can be moved.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SegmentView {
+    pub member: usize,
+    /// Script words `from..to`.
+    pub from: usize,
+    pub to: usize,
+    /// Where it starts and ends in the recording, and how far either edge
+    /// may go.
+    pub start: f64,
+    pub end: f64,
+    pub reach: (f64, f64),
+    pub trimmed_start: bool,
+    pub trimmed_end: bool,
+    /// Where it starts and ends in the edit.
+    pub at: f64,
+    pub until: f64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -309,6 +343,12 @@ pub enum Input {
     Take { group: usize, member: usize, from: usize, to: usize },
     TakeAll { group: usize, member: usize },
     Nudge { group: usize, at: usize, direction: i32 },
+    Trim { group: usize, member: usize, from: usize, to: usize, side: Side, at: f64 },
+    AskSaid { from: f64, to: f64 },
+    AskSaidAt { id: String },
+    Said { text: String },
+    CancelSaid,
+    PlaySaid,
     ResetGroup { group: usize },
     SetGroupStatus { group: usize, status: GroupStatus },
     Hear { hear: Hear },
@@ -356,6 +396,12 @@ impl From<Input> for Msg {
             Input::Take { group, member, from, to } => Msg::Take { group, member, from, to },
             Input::TakeAll { group, member } => Msg::TakeAll { group, member },
             Input::Nudge { group, at, direction } => Msg::Nudge { group, at, direction },
+            Input::Trim { group, member, from, to, side, at } => Msg::Trim { group, member, from, to, side, at },
+            Input::AskSaid { from, to } => Msg::AskSaid { from, to },
+            Input::AskSaidAt { id } => Msg::AskSaidAt(id),
+            Input::Said { text } => Msg::Said(text),
+            Input::CancelSaid => Msg::CancelSaid,
+            Input::PlaySaid => Msg::PlaySaid,
             Input::ResetGroup { group } => Msg::ResetGroup(group),
             Input::SetGroupStatus { group, status } => Msg::SetGroupStatus { group, status },
             Input::Hear { hear } => Msg::Hear(hear),
@@ -643,6 +689,7 @@ fn editor(model: &Model, p: &Project, doc: &ScriptDoc) -> EditorView {
         clarity: a.clarity.exp().clamp(0.0, 1.0),
         pause_settings: model.settings.pauses,
         long_pauses: model.pauses.iter().filter(|x| x.shortened.is_none()).count(),
+        said: model.said.as_ref().map(|s| SaidView { start: s.start, end: s.end, heard: s.heard.clone() }),
     }
 }
 
@@ -812,6 +859,25 @@ fn takes(p: &Project, doc: &ScriptDoc, map: &EditMap, owners: &[Option<usize>]) 
                     }
                 })
                 .collect();
+            let segments = if comped {
+                d.comp_segments(a, g)
+                    .into_iter()
+                    .map(|s| SegmentView {
+                        member: s.member,
+                        from: s.from,
+                        to: s.to,
+                        start: s.start,
+                        end: s.end,
+                        reach: s.reach,
+                        trimmed_start: s.trimmed_start,
+                        trimmed_end: s.trimmed_end,
+                        at: edit_time_near(map, s.start),
+                        until: edit_time_near(map, s.end),
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let joins = (1..owner.len())
                 .filter(|&i| matches!((owner[i - 1], owner[i]), (Some(x), Some(y)) if x != y))
                 .map(|i| g.from + i)
@@ -835,6 +901,7 @@ fn takes(p: &Project, doc: &ScriptDoc, map: &EditMap, owners: &[Option<usize>]) 
                 owner,
                 suggested: g.suggested.clone(),
                 joins,
+                segments,
                 doubtful: g.doubtful,
             }
         })
@@ -893,7 +960,7 @@ pub(crate) fn edits(p: &Project, doc: &ScriptDoc) -> Vec<EditView> {
     }
     for g in &a.groups {
         let Some(decision) = d.groups.get(&g.id) else { continue };
-        let changed = d.owner(g) != g.suggested;
+        let changed = d.owner(g) != g.suggested || !d.trims(g).is_empty();
         let label = match (decision.status, changed) {
             (GroupStatus::Rejected, _) => format!("Kept every take of “{}”", short(doc, g.from, g.to)),
             (_, true) => format!("Takes changed in “{}”", short(doc, g.from, g.to)),
@@ -916,6 +983,10 @@ pub(crate) fn edits(p: &Project, doc: &ScriptDoc) -> Vec<EditView> {
     for (i, x) in d.added.iter().enumerate() {
         let label = format!("Added a {:.1} s pause", x.seconds);
         out.push(EditView { id: format!("added:{i}"), kind: "pause", label, at: x.at });
+    }
+    for (i, x) in d.overrides.said.iter().enumerate() {
+        let label = if x.text.is_empty() { "Said nothing".to_string() } else { format!("Said “{}”", x.text) };
+        out.push(EditView { id: format!("said:{i}"), kind: "said", label, at: x.start });
     }
     for (i, &(t, _)) in d.overrides.not_retakes.iter().enumerate() {
         out.push(EditView { id: format!("notRetake:{i}"), kind: "retake", label: "Marked as read once".into(), at: t });
