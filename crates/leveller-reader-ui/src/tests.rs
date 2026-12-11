@@ -50,7 +50,7 @@ fn a_new_recording_asks_for_its_script_and_an_old_one_opens_its_project() {
     assert_eq!(m.update(Msg::Analyse), None, "no script yet");
     assert!(m.view().notice.is_some());
     m.update(Msg::SetScript("Hello.".into()));
-    assert!(matches!(m.update(Msg::Analyse), Some(Effect::Analyse { .. })));
+    assert!(matches!(m.update(Msg::Analyse), Some(Effect::Analyse { correction: false, .. })));
     assert!(m.is_working());
     m.update(Msg::Progress { phase: Phase::Listening, fraction: 0.5 });
     assert!(matches!(m.view().status, view::StatusView::Working { fraction, .. } if fraction == 0.5));
@@ -134,7 +134,8 @@ fn added_words_can_be_called_a_retake_and_a_group_can_be_called_one_reading() {
     let mut m = opened();
     let p = m.project().unwrap().clone();
     let aside = p.analysis.divergences.iter().find(|d| d.class == Class::Aside).unwrap();
-    let Some(Effect::Analyse { decisions: Some(d), .. }) = m.update(Msg::MarkRetake(aside.id.clone())) else {
+    // As a correction, which the shell may run from what it kept.
+    let Some(Effect::Analyse { decisions: Some(d), correction: true, .. }) = m.update(Msg::MarkRetake(aside.id.clone())) else {
         panic!("a correction runs the analysis again");
     };
     let o = d.overrides;

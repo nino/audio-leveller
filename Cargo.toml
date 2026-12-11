@@ -57,5 +57,12 @@ strip = "symbols"
 [profile.dev.package."*"]
 opt-level = 2
 
+# The Script Reader's alignment runs again, while the person waits, every
+# time they mark a retake or take the mark back; at the workspace's
+# `opt-level = 1` that wait was several times what it is in a release, which
+# made `tauri dev` a poor guide to how the app feels.
+[profile.dev.package.leveller-reader]
+opt-level = 3
+
 [profile.dev]
 opt-level = 1
