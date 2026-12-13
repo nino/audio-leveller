@@ -82,15 +82,6 @@ export function formatOpened(opened: number, now: number): string {
   return date.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" });
 }
 
-/** Which column of a take folder a point falls in, or null between and beside them. */
-export function columnAt(columns: ([number, number] | null)[], t: number): number | null {
-  for (let i = 0; i < columns.length; i++) {
-    const c = columns[i];
-    if (c && t >= c[0] && t < c[1]) return i;
-  }
-  return null;
-}
-
 /** A download's size, to two figures: "378 MB", "2.7 GB". */
 export function formatBytes(bytes: number): string {
   if (bytes >= 1e9) return `${(bytes / 1e9).toFixed(1)} GB`;
