@@ -7,21 +7,42 @@
  * Zoom and scroll are the timeline's own: they change nothing the model
  * cares about. ⌘-scroll or a pinch zooms around the pointer, scrolling moves
  * along, a click puts the cursor down, a drag selects. In a take, a click or
- * a drag takes those words from it, and a join between takes can be dragged
- * to another word.
+ * a drag takes those words from it. The edges of the takes in the comp, and
+ * the changeovers between them, are dragged in time, and the edit follows
+ * the drag as it happens: the model works out each step of it on a copy
+ * (`preview`), and the timeline draws that until the drag is let go and the
+ * edit it made arrives, so nothing moves when the pointer is released.
  */
 
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
-import type { EditorView, TakeFolder, TakeLane } from "./ipc";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { shell, type EditorView, type Input, type Placed, type Preview, type TakeFolder, type TakeLane, type Waveform } from "./ipc";
 import type { Send } from "./App";
-import { classColor, columnAt, formatTime, passHue } from "./format";
-import { type Axis, peakIn, peakOnAxis, tickStep } from "./geometry";
+import { classColor, formatTime, passHue } from "./format";
+import {
+  type Axis,
+  type LaneSpan,
+  LANE_PAD,
+  axisOf,
+  changeovers,
+  laneSourceAt,
+  laneSpans,
+  laneWordAt,
+  tickStep,
+  wordPositions,
+} from "./geometry";
 import { currentPlayhead, onPlayhead, playheadOn, usePlayhead, useStable } from "./live";
+import { type Wave, fillWave } from "./waveform";
 
 /** The closest zoom, in pixels per second: a word is then a hand wide. */
 const MAX_ZOOM = 600;
 const LANE_HEIGHT = 96;
-const TAKE_HEIGHT = 26;
+/** A take lane's height, which the person sets by dragging, and its limits. */
+const TAKE_HEIGHT = 40;
+const MIN_TAKE_HEIGHT = 20;
+const MAX_TAKE_HEIGHT = 200;
+const TAKE_HEIGHT_KEY = "script-reader.take-height";
+/** The retake label above a folder's takes. */
+const FOLDER_HEAD = 16;
 /** A retake narrower than this shows as a block to zoom into, not as lanes. */
 const MIN_FOLDER_PX = 160;
 /** Pixels a press may move and still be a click. */
@@ -36,9 +57,12 @@ export interface Reveal {
 
 /** Where a retake's comp starts and ends in the edit, if it has one. */
 export function folderSpan(folder: TakeFolder): [number, number] | null {
+  if (folder.status === "rejected") return null;
+  if (folder.segments.length > 0) {
+    return [Math.min(...folder.segments.map((s) => s.at)), Math.max(...folder.segments.map((s) => s.until))];
+  }
   const cols = folder.columns.filter((c): c is [number, number] => c !== null);
-  if (folder.status === "rejected" || cols.length === 0) return null;
-  return [cols[0]![0], cols[cols.length - 1]![1]];
+  return cols.length === 0 ? null : [cols[0]![0], cols[cols.length - 1]![1]];
 }
 
 export interface Selection {
@@ -51,7 +75,8 @@ export interface Selection {
 interface Props {
   editor: EditorView;
   axis: Axis;
-  envelope: Uint8Array | null;
+  envelope: Wave | null;
+  waveform: Waveform;
   positions: ([number, number] | null)[];
   cursor: number;
   selection: Selection | null;
@@ -99,8 +124,57 @@ function useCanvas(
   return ref;
 }
 
+/**
+ * A comp edge being dragged: the retake, the edit as it was when the drag
+ * began, the edge that stays put on screen (the far side of the segment from
+ * the edge dragged, so the take being trimmed holds still and the rest of the
+ * edit makes room), and the latest preview. `done` once let go, until the
+ * edit it made arrives.
+ */
+interface Drag {
+  id: number;
+  group: number;
+  base: Placed[];
+  /** The segment that holds still, and which of its edges. */
+  segment: number;
+  edge: "at" | "until";
+  /** Where that edge was in the edit when the drag began. */
+  was: number;
+  preview: Preview | null;
+  done: boolean;
+}
+
+/**
+ * What a folder needs to drag its edges: begun (with the segment that holds
+ * still on screen, and which of its edges), moved, let go (with what to
+ * make, or nothing).
+ */
+export interface CompDrag {
+  /** False when it cannot start yet: the last drag's edit has not arrived. */
+  start(group: number, segment: number, edge: "at" | "until", was: number): boolean;
+  move(input: Input): void;
+  end(input: Input | null): void;
+}
+
+/** Where the segment a drag holds still has its edge in a folder, if it has it. */
+function anchorIn(folder: TakeFolder | undefined, d: Drag): number | null {
+  const seg = folder?.segments[d.segment];
+  return seg ? seg[d.edge] : null;
+}
+
+/** The take lanes' height, kept between launches: how the person likes to see them, not part of any chapter. */
+function useTakeHeight(): [number, (h: number) => void, () => void] {
+  const [height, setHeight] = useState(() => {
+    const saved = Number(localStorage.getItem(TAKE_HEIGHT_KEY));
+    return Number.isFinite(saved) && saved >= MIN_TAKE_HEIGHT ? Math.min(MAX_TAKE_HEIGHT, saved) : TAKE_HEIGHT;
+  });
+  const set = useCallback((h: number) => setHeight(Math.round(Math.min(MAX_TAKE_HEIGHT, Math.max(MIN_TAKE_HEIGHT, h)))), []);
+  const save = useCallback(() => setHeight((h) => (localStorage.setItem(TAKE_HEIGHT_KEY, String(h)), h)), []);
+  return [height, set, save];
+}
+
 export function Timeline(props: Props) {
-  const { editor, axis, envelope, cursor, selection, reveal, onCursor, onSelect, send } = props;
+  const { editor, axis, envelope, waveform, cursor, selection, reveal, onCursor, onSelect, send } = props;
   const box = useRef<HTMLDivElement>(null);
   const width = useWidth(box);
   const duration = Math.max(axis.duration, 0.1);
@@ -110,7 +184,115 @@ export function Timeline(props: Props) {
   const scale = Math.min(MAX_ZOOM, Math.max(fit, zoom ?? fit));
   const span = width / scale;
   const l = Math.min(Math.max(0, left), Math.max(0, duration - span));
-  const x = (t: number) => (t - l) * scale;
+  const [takeHeight, setTakeHeight, saveTakeHeight] = useTakeHeight();
+
+  // ---- a comp edge being dragged ----
+  const [drag, setDrag] = useState<Drag | null>(null);
+  const dragRef = useRef(drag);
+  dragRef.current = drag;
+  const editorMap = useRef(editor.map);
+  editorMap.current = editor.map;
+  const scaleRef = useRef(scale);
+  scaleRef.current = scale;
+  // One preview asked for at a time, and only the latest move: the pointer
+  // moves faster than the model answers on a long chapter.
+  const queue = useRef<{ busy: boolean; next: { input: Input; id: number } | null }>({ busy: false, next: null });
+  const ask = useCallback(() => {
+    const q = queue.current;
+    const next = q.next;
+    q.next = null;
+    if (!next) {
+      q.busy = false;
+      return;
+    }
+    q.busy = true;
+    shell
+      .preview(next.input)
+      .then((preview) => {
+        // Not for a drag let go since, nor for the next one.
+        if (preview) setDrag((d) => (d && !d.done && d.id === next.id ? { ...d, preview } : d));
+      })
+      .catch((error: unknown) => console.error(error))
+      .finally(ask);
+  }, []);
+  const drags = useRef(0);
+  const compDrag = useMemo<CompDrag>(
+    () => ({
+      start: (group, segment, edge, was) => {
+        // Until the last drag's edit arrives, the timeline is still drawn
+        // from its preview, and a new drag would measure from that.
+        if (dragRef.current?.done) return false;
+        setDrag({ id: ++drags.current, group, base: editorMap.current, segment, edge, was, preview: null, done: false });
+        return true;
+      },
+      move: (input) => {
+        const d = dragRef.current;
+        if (!d) return;
+        // Fitted to the window, the zoom would change with the edit's
+        // length, and everything would move when it is let go.
+        setZoom((z) => z ?? scaleRef.current);
+        queue.current.next = { input, id: d.id };
+        if (!queue.current.busy) ask();
+      },
+      end: (input) => {
+        queue.current.next = null;
+        const d = dragRef.current;
+        if (!input || !d) {
+          setDrag(null);
+          if (input) send(input);
+          return;
+        }
+        send(input);
+        // Nothing in the edit moves: put the drag down now, rather than
+        // wait for an edit that looks the same.
+        if (d.preview && JSON.stringify(d.preview.map) === JSON.stringify(d.base)) setDrag(null);
+        else setDrag({ ...d, done: true });
+      },
+    }),
+    [ask, send],
+  );
+  // The edit the drag made has arrived: draw it, scrolled so the anchor is
+  // where the preview had it, in the same frame.
+  useLayoutEffect(() => {
+    const d = dragRef.current;
+    if (!d?.done || editor.map === d.base) return;
+    const now = anchorIn(editor.takes.find((f) => f.group === d.group), d);
+    if (now !== null) setLeft(l + now - d.was);
+    setDrag(null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editor.map]);
+  // Should the edit never arrive (the model turned it down), stop drawing
+  // the preview rather than hold it forever.
+  useEffect(() => {
+    if (!drag?.done) return;
+    const timer = setTimeout(() => setDrag(null), 1000);
+    return () => clearTimeout(timer);
+  }, [drag?.done]);
+
+  // What is drawn: the edit, or while dragging the preview of it, scrolled
+  // so the anchor holds still.
+  const preview = drag?.preview ?? null;
+  const shown = useMemo(
+    () =>
+      preview
+        ? axisOf({ hear: editor.hear, map: preview.map, duration: editor.duration, editDuration: preview.editDuration })
+        : axis,
+    [preview, axis, editor.hear, editor.duration],
+  );
+  const shift = (() => {
+    const now = drag && preview ? anchorIn(preview.folder, drag) : null;
+    return drag && now !== null ? now - drag.was : 0;
+  })();
+  const lv = l + shift;
+  const shownPositions = useMemo(
+    () => (preview ? wordPositions(editor.words, shown) : props.positions),
+    [preview, editor.words, shown, props.positions],
+  );
+  const takes = useMemo(
+    () => (preview && drag ? editor.takes.map((f) => (f.group === drag.group ? preview.folder : f)) : editor.takes),
+    [preview, drag?.group, editor.takes],
+  );
+  const x = (t: number) => (t - lv) * scale;
 
   // Keep the playhead on screen, a page at a time, as a DAW does. Followed
   // outside React's render: the timeline is drawn again only when it pages.
@@ -184,9 +366,9 @@ export function Timeline(props: Props) {
   const marks = useMemo(
     () =>
       issues
-        .map((i) => ({ issue: i, a: axis.toAxis(i.start), b: axis.toAxis(i.end) }))
+        .map((i) => ({ issue: i, a: shown.toAxis(i.start), b: shown.toAxis(i.end) }))
         .filter((m): m is { issue: (typeof issues)[number]; a: number; b: number } => m.a !== null && m.b !== null),
-    [issues, axis],
+    [issues, shown],
   );
 
   return (
@@ -225,18 +407,20 @@ export function Timeline(props: Props) {
           issues={editor.issues}
           axis={axis}
           envelope={envelope}
+          waveform={waveform}
           width={width}
           from={l}
           to={l + span}
           onJump={jump}
         />
-        <Ruler width={width} l={l} scale={scale} positions={props.positions} words={raw} />
+        <Ruler width={width} l={lv} scale={scale} positions={shownPositions} words={raw} />
         <Lane
           editor={editor}
-          axis={axis}
+          axis={shown}
           envelope={envelope}
+          waveform={waveform}
           width={width}
-          l={l}
+          l={lv}
           scale={scale}
           cursor={cursor}
           selection={selection}
@@ -246,9 +430,24 @@ export function Timeline(props: Props) {
           send={send}
         />
         {axis.edit && (
-          <Takes editor={editor} envelope={envelope} width={width} l={l} scale={scale} onFocus={focus} send={send} />
+          <Takes
+            takes={takes}
+            selected={editor.selected}
+            envelope={envelope}
+            waveform={waveform}
+            width={width}
+            l={lv}
+            scale={scale}
+            takeHeight={takeHeight}
+            onTakeHeight={setTakeHeight}
+            onTakeHeightDone={saveTakeHeight}
+            drag={compDrag}
+            dragging={drag?.group ?? null}
+            onFocus={focus}
+            send={send}
+          />
         )}
-        <Playhead axis={axis} at={(t) => (t >= l && t <= l + span ? x(t) : null)} />
+        <Playhead axis={shown} at={(t) => (t >= lv && t <= lv + span ? x(t) : null)} />
       </div>
     </div>
   );
@@ -258,13 +457,14 @@ export function Timeline(props: Props) {
 const Overview = memo(function Overview(props: {
   issues: EditorView["issues"];
   axis: Axis;
-  envelope: Uint8Array | null;
+  envelope: Wave | null;
+  waveform: Waveform;
   width: number;
   from: number;
   to: number;
   onJump: (t: number) => void;
 }) {
-  const { issues, axis, envelope, width, from, to, onJump } = props;
+  const { issues, axis, envelope, waveform, width, from, to, onJump } = props;
   const height = 22;
   const duration = Math.max(axis.duration, 0.1);
   const ref = useCanvas(
@@ -273,12 +473,7 @@ const Overview = memo(function Overview(props: {
       ctx.fillRect(0, 0, w, h);
       if (envelope) {
         ctx.fillStyle = "#5d7799";
-        for (let px = 0; px < w; px++) {
-          const a = (px / w) * duration;
-          const b = ((px + 1) / w) * duration;
-          const p = (peakOnAxis(envelope, axis, a, b) / 255) * (h / 2 - 1);
-          ctx.fillRect(px, h / 2 - p, 1, Math.max(1, p * 2));
-        }
+        fillWave(ctx, 0, w, h / 2, h / 2 - 1, (px, pw) => envelope.peakOnAxis(axis, (px / w) * duration, ((px + pw) / w) * duration), waveform);
       }
       for (const i of issues) {
         const t = axis.toAxis(i.start);
@@ -289,7 +484,7 @@ const Overview = memo(function Overview(props: {
     },
     width,
     height,
-    [envelope, axis, issues, duration],
+    [envelope, waveform, axis, issues, duration],
   );
   const drag = useRef(false);
   const at = (e: ReactPointerEvent<HTMLDivElement>) =>
@@ -372,7 +567,8 @@ interface Mark {
 function Lane(props: {
   editor: EditorView;
   axis: Axis;
-  envelope: Uint8Array | null;
+  envelope: Wave | null;
+  waveform: Waveform;
   width: number;
   l: number;
   scale: number;
@@ -383,7 +579,7 @@ function Lane(props: {
   onSelect: (selection: Selection | null) => void;
   send: Send;
 }) {
-  const { editor, axis, envelope, width, l, scale, cursor, selection, marks, onCursor, onSelect, send } = props;
+  const { editor, axis, envelope, waveform, width, l, scale, cursor, selection, marks, onCursor, onSelect, send } = props;
   const x = (t: number) => (t - l) * scale;
   const ref = useCanvas(
     (ctx, w, h) => {
@@ -412,18 +608,22 @@ function Lane(props: {
       ctx.lineTo(w, h / 2 + 0.5);
       ctx.stroke();
       if (!envelope) return;
-      const removed = (t: number) => !axis.edit && editor.removed.some(([a, b]) => t >= a && t < b);
-      for (let px = 0; px < w; px++) {
-        const a = l + px / scale;
-        if (a >= axis.duration) break;
-        const p = (peakOnAxis(envelope, axis, a, a + 1 / scale) / 255) * (h / 2 - 3);
-        ctx.fillStyle = removed(a) ? "#6b5555" : "#8ab4f0";
-        ctx.fillRect(px, h / 2 - p, 1, Math.max(1, p * 2));
+      const end = Math.min(w, x(axis.duration));
+      const peak = (px: number, pw: number) => envelope.peakOnAxis(axis, l + px / scale, l + (px + pw) / scale);
+      ctx.fillStyle = "#8ab4f0";
+      fillWave(ctx, 0, end, h / 2, h / 2 - 3, peak, waveform);
+      // What the edit leaves out, drawn again in its own colour.
+      if (!axis.edit) {
+        ctx.fillStyle = "#6b5555";
+        for (const [a, b] of editor.removed) {
+          const [x0, x1] = [Math.max(0, x(a)), Math.min(end, x(b))];
+          if (x1 > x0) fillWave(ctx, x0, x1, h / 2, h / 2 - 3, peak, waveform);
+        }
       }
     },
     width,
     LANE_HEIGHT,
-    [envelope, axis, l, scale, editor.removed, editor.cuts],
+    [envelope, waveform, axis, l, scale, editor.removed, editor.cuts],
   );
 
   const press = useRef<{ t: number; px: number; moved: boolean } | null>(null);
@@ -495,219 +695,353 @@ function Lane(props: {
 
 /** Every retake in view, its takes lined up under the comp. */
 const Takes = memo(function Takes(props: {
-  editor: EditorView;
-  envelope: Uint8Array | null;
+  takes: TakeFolder[];
+  selected: string | null;
+  envelope: Wave | null;
+  waveform: Waveform;
   width: number;
   l: number;
   scale: number;
+  takeHeight: number;
+  onTakeHeight: (h: number) => void;
+  onTakeHeightDone: () => void;
+  drag: CompDrag;
+  /** The retake an edge of which is being dragged, which stays open however narrow it gets. */
+  dragging: number | null;
   onFocus: (a: number, b: number) => void;
   send: Send;
 }) {
-  const { editor, width, l, scale, send } = props;
+  const { takes, width, l, scale, takeHeight, send } = props;
   const r = l + width / scale;
-  const visible = editor.takes.filter((f) => {
+  const visible = takes.filter((f) => {
     const s = folderSpan(f);
-    return s ? s[1] >= l && s[0] <= r : f.at >= l && f.at <= r;
+    return s ? s[1] + LANE_PAD >= l && s[0] - LANE_PAD <= r : f.at >= l && f.at <= r;
   });
   const open = (f: TakeFolder) => {
     const s = folderSpan(f);
-    return s !== null && (s[1] - s[0]) * scale >= MIN_FOLDER_PX;
+    return s !== null && (f.group === props.dragging || (s[1] - s[0]) * scale >= MIN_FOLDER_PX);
   };
   const rows = Math.max(0, ...visible.filter(open).map((f) => f.lanes.length));
+  const resize = useRef<{ y: number; h: number } | null>(null);
   return (
-    <div className="tl-takes" style={{ height: rows > 0 ? rows * TAKE_HEIGHT + 18 : 20 }}>
-      {visible.map((f) => {
-        const s = folderSpan(f);
-        if (s && !open(f)) {
-          return (
+    <>
+      <div className="tl-takes" style={{ height: rows > 0 ? FOLDER_HEAD + rows * takeHeight + 4 : 20 }}>
+        {visible.map((f) => {
+          const s = folderSpan(f);
+          if (s && !open(f)) {
+            return (
+              <button
+                key={f.id}
+                className={`tl-compact ${f.status} ${props.selected === f.id ? "sel" : ""}`}
+                style={{ left: (s[0] - l) * scale, width: Math.max(12, (s[1] - s[0]) * scale) }}
+                title={`Retake, ${f.lanes.length} takes: “${f.label}”`}
+                onClick={() => {
+                  send({ kind: "selectIssue", id: f.id });
+                  props.onFocus(s[0], s[1]);
+                }}
+              >
+                {f.lanes.length}
+              </button>
+            );
+          }
+          return s === null ? (
             <button
               key={f.id}
-              className={`tl-compact ${f.status} ${editor.selected === f.id ? "sel" : ""}`}
-              style={{ left: (s[0] - l) * scale, width: Math.max(12, (s[1] - s[0]) * scale) }}
-              title={`Retake, ${f.lanes.length} takes: “${f.label}”`}
-              onClick={() => {
-                send({ kind: "selectIssue", id: f.id });
-                props.onFocus(s[0], s[1]);
-              }}
+              className="tl-kept"
+              style={{ left: (f.at - l) * scale }}
+              title={`Every take of “${f.label}” is kept`}
+              onClick={() => send({ kind: "setGroupStatus", group: f.group, status: "rejected" })}
             >
-              {f.lanes.length}
+              all {f.lanes.length} takes kept · comp them
             </button>
+          ) : (
+            <Folder
+              key={f.id}
+              folder={f}
+              selected={props.selected === f.id}
+              envelope={props.envelope}
+              waveform={props.waveform}
+              l={l}
+              scale={scale}
+              takeHeight={takeHeight}
+              drag={props.drag}
+              send={send}
+            />
           );
-        }
-        return s === null ? (
-          <button
-            key={f.id}
-            className="tl-kept"
-            style={{ left: (f.at - l) * scale }}
-            title={`Every take of “${f.label}” is kept`}
-            onClick={() => props.send({ kind: "setGroupStatus", group: f.group, status: "rejected" })}
-          >
-            all {f.lanes.length} takes kept · comp them
-          </button>
-        ) : (
-          <Folder key={f.id} folder={f} {...props} />
-        );
-      })}
-    </div>
+        })}
+      </div>
+      {rows > 0 && (
+        <div
+          className="tl-takes-resize"
+          title="Drag to make the takes taller or shorter"
+          onPointerDown={(e) => {
+            e.currentTarget.setPointerCapture(e.pointerId);
+            resize.current = { y: e.clientY, h: takeHeight };
+          }}
+          onPointerMove={(e) => {
+            const r = resize.current;
+            if (r) props.onTakeHeight(r.h + (e.clientY - r.y) / rows);
+          }}
+          onPointerUp={() => {
+            resize.current = null;
+            props.onTakeHeightDone();
+          }}
+          onLostPointerCapture={() => (resize.current = null)}
+        />
+      )}
+    </>
   );
 });
 
+/**
+ * One retake: its takes, each in its own lane at its own pace (see
+ * `laneSpans`), under a head row with a handle at each changeover. Each take
+ * in the comp has a handle at either edge in its own lane.
+ */
 function Folder(props: {
   folder: TakeFolder;
-  envelope: Uint8Array | null;
+  selected: boolean;
+  envelope: Wave | null;
+  waveform: Waveform;
   l: number;
   scale: number;
-  editor: EditorView;
+  takeHeight: number;
+  drag: CompDrag;
   send: Send;
 }) {
-  const { folder, l, scale, send } = props;
-  const cols = folder.columns.filter((c): c is [number, number] => c !== null);
-  const start = cols[0]![0];
-  const end = cols[cols.length - 1]![1];
+  const { folder, l, scale, takeHeight, drag, send } = props;
+  const [compAt, compUntil] = folderSpan(folder)!;
+  const start = compAt - LANE_PAD;
   const left = (start - l) * scale;
-  const width = Math.max(8, (end - start) * scale);
-  const selected = props.editor.selected === folder.id;
-  // A join being dragged, and the word it would move to.
-  const [drag, setDrag] = useState<{ join: number; to: number } | null>(null);
-  const colAt = (clientX: number, el: HTMLElement) =>
-    columnAt(folder.columns, start + (clientX - el.getBoundingClientRect().left) / scale);
+  const width = Math.max(8, (compUntil + LANE_PAD - start) * scale);
+  const spans = useMemo(() => laneSpans(folder), [folder]);
+  const px = (t: number) => (t - start) * scale;
+  const segs = folder.segments;
 
   return (
-    <div
-      className={`tl-folder ${folder.status} ${selected ? "sel" : ""}`}
-      style={{ left, width }}
-      onPointerDown={() => send({ kind: "selectIssue", id: folder.id })}
-    >
-      <div className="tl-folder-head">
-        <span>
+    <div className={`tl-folder ${folder.status} ${props.selected ? "sel" : ""}`} style={{ left, width }}>
+      <div className="tl-folder-head" onPointerDown={() => send({ kind: "selectIssue", id: folder.id })}>
+        <span style={{ left: Math.max(-left, px(compAt)) }}>
           Retake · {folder.lanes.length} takes{folder.status === "applied" ? " · ✓" : ""}
         </span>
       </div>
-      {folder.lanes.map((lane) => (
+      {folder.lanes.map((lane, m) => (
         <TakeRow
           key={lane.member}
           folder={folder}
           lane={lane}
+          spans={spans[m]!}
           envelope={props.envelope}
+          waveform={props.waveform}
           start={start}
           width={width}
+          height={takeHeight}
+          nameAt={Math.max(0, -left)}
           scale={scale}
+          onSelect={() => send({ kind: "selectIssue", id: folder.id })}
           onTake={(a, b) =>
             send({ kind: "take", group: folder.group, member: lane.member, from: folder.from + Math.min(a, b), to: folder.from + Math.max(a, b) })
           }
           onTakeAll={() => send({ kind: "takeAll", group: folder.group, member: lane.member })}
-          colAt={colAt}
         />
       ))}
-      {folder.joins.map((w) => {
-        const i = w - folder.from;
-        const c = folder.columns[i];
-        if (!c) return null;
-        const shown = drag?.join === w ? folder.columns[drag.to]?.[0] ?? c[0] : c[0];
-        return (
-          <div
-            key={w}
-            className={`tl-take-join ${drag?.join === w ? "drag" : ""}`}
-            style={{ left: (shown - start) * scale }}
-            title="Drag to join the takes at another word"
-            onPointerDown={(e) => {
-              e.stopPropagation();
-              e.currentTarget.setPointerCapture(e.pointerId);
-              setDrag({ join: w, to: i });
-            }}
-            onPointerMove={(e) => {
-              if (drag?.join !== w) return;
-              const k = colAt(e.clientX, e.currentTarget.parentElement!);
-              if (k !== null && k > 0) setDrag({ join: w, to: k });
-            }}
-            onPointerUp={() => {
-              if (!drag || drag.join !== w) return;
-              setDrag(null);
-              const to = drag.to;
-              if (to === i) return;
-              // Moving the join is taking the words it passes over from the
-              // take on the other side of it.
-              const leftOwner = folder.owner[i - 1];
-              const rightOwner = folder.owner[i];
-              if (to < i && rightOwner != null) {
-                send({ kind: "take", group: folder.group, member: rightOwner, from: folder.from + to, to: folder.from + i - 1 });
-              } else if (to > i && leftOwner != null) {
-                send({ kind: "take", group: folder.group, member: leftOwner, from: folder.from + i, to: folder.from + to - 1 });
-              }
-            }}
-          />
-        );
-      })}
+      {changeovers(folder).map((k) => (
+        <div key={`line:${k}`} className="tl-changeover-line" style={{ left: px(segs[k]!.until), height: FOLDER_HEAD + folder.lanes.length * takeHeight }} />
+      ))}
+      {changeovers(folder).map((k) => (
+        <Handle
+          key={`over:${k}`}
+          className="tl-changeover"
+          style={{ left: px(segs[k]!.until), height: FOLDER_HEAD }}
+          title="Drag to change over between the takes earlier or later"
+          scale={scale}
+          moved={segs[k]!.until}
+          onStart={() => {
+            const a = segs[k]!;
+            if (!drag.start(folder.group, k, "at", a.at)) return null;
+            return (dt) => ({ kind: "slide", group: folder.group, member: a.member, from: a.from, to: a.to, by: dt });
+          }}
+          drag={drag}
+        />
+      ))}
+      {segs.flatMap((seg, k) =>
+        (["start", "end"] as const).map((side) => {
+          const row = folder.lanes.findIndex((lane) => lane.member === seg.member);
+          if (row < 0) return null;
+          const trimmed = side === "start" ? seg.trimmedStart : seg.trimmedEnd;
+          const at = side === "start" ? seg.at : seg.until;
+          return (
+            <Handle
+              key={`${k}:${side}`}
+              className={`tl-seg-edge ${side} ${trimmed ? "trimmed" : ""}`}
+              style={{ left: px(at), top: FOLDER_HEAD + row * takeHeight, height: takeHeight - 2 }}
+              title={side === "start" ? "Drag to start this take earlier or later" : "Drag to end this take earlier or later"}
+              scale={scale}
+              moved={at}
+              onStart={() => {
+                const was = side === "start" ? seg.start : seg.end;
+                const still = side === "start" ? "until" : "at";
+                if (!drag.start(folder.group, k, still, seg[still])) return null;
+                return (dt) => ({ kind: "trim", group: folder.group, member: seg.member, from: seg.from, to: seg.to, side, at: was + dt });
+              }}
+              drag={drag}
+            />
+          );
+        }),
+      )}
     </div>
   );
 }
 
-/** One take of a retake, each word of it stretched into the comp's column for that word. */
+/**
+ * Something dragged in time: a pixel is a pixel's worth of audio, so the
+ * edge stays under the pointer. `onStart` says what the drag makes for a
+ * move of so many seconds; `moved` is where the edge is drawn now, which
+ * the label of how far it has gone is measured from.
+ */
+function Handle(props: {
+  className: string;
+  style: React.CSSProperties;
+  title: string;
+  scale: number;
+  moved: number;
+  /** What a move of so many seconds makes, or null if the drag cannot start. */
+  onStart: () => ((dt: number) => Input) | null;
+  drag: CompDrag;
+}) {
+  const { scale, drag } = props;
+  const [held, setHeld] = useState<{ x0: number; from: number; make: (dt: number) => Input; dt: number } | null>(null);
+  // Whether a drag is on, as of this event rather than the last render:
+  // letting go also loses the pointer capture, and the drag ends once.
+  const live = useRef(false);
+  const finish = (make: Input | null) => {
+    if (!live.current) return;
+    live.current = false;
+    setHeld(null);
+    drag.end(make);
+  };
+  // Gone mid-drag (its retake was closed, say): the drag ends, unmade.
+  const end = useRef(drag.end);
+  end.current = drag.end;
+  useEffect(
+    () => () => {
+      if (live.current) end.current(null);
+    },
+    [],
+  );
+  const shown = held ? props.moved - held.from : 0;
+  return (
+    <div
+      className={`${props.className} ${held ? "drag" : ""}`}
+      style={props.style}
+      title={held ? undefined : props.title}
+      onPointerDown={(e) => {
+        if (e.button !== 0) return;
+        e.stopPropagation();
+        const make = props.onStart();
+        if (!make) return;
+        e.currentTarget.setPointerCapture(e.pointerId);
+        live.current = true;
+        setHeld({ x0: e.clientX, from: props.moved, make, dt: 0 });
+      }}
+      onPointerMove={(e) => {
+        if (!held) return;
+        const dt = (e.clientX - held.x0) / scale;
+        setHeld({ ...held, dt });
+        drag.move(held.make(dt));
+      }}
+      onPointerUp={() => {
+        if (!held) return;
+        // A press without a drag is a click, not an edit.
+        finish(Math.abs(held.dt * scale) < 2 ? null : held.make(held.dt));
+      }}
+      onPointerCancel={() => finish(null)}
+      onLostPointerCapture={() => finish(null)}
+    >
+      {held && Math.abs(shown) > 1e-4 && <span className="tl-seg-delta">{`${shown >= 0 ? "+" : "−"}${Math.abs(shown).toFixed(2)} s`}</span>}
+    </div>
+  );
+}
+
+/** One take of a retake, drawn at its own pace wherever `spans` put it. */
 function TakeRow(props: {
   folder: TakeFolder;
   lane: TakeLane;
-  envelope: Uint8Array | null;
+  spans: LaneSpan[];
+  envelope: Wave | null;
+  waveform: Waveform;
   start: number;
   width: number;
+  height: number;
   scale: number;
+  /** Where the take's name goes, so it stays in view when the folder starts off screen. */
+  nameAt: number;
+  onSelect: () => void;
   onTake: (a: number, b: number) => void;
   onTakeAll: () => void;
-  colAt: (clientX: number, el: HTMLElement) => number | null;
 }) {
-  const { folder, lane, envelope, start, width, scale } = props;
+  const { folder, lane, spans, envelope, waveform, start, width, height, scale } = props;
   const hue = passHue(lane.number);
+  const h = height - 2;
   const ref = useCanvas(
-    (ctx, w, h) => {
+    (ctx, w, hh) => {
       ctx.fillStyle = "#24262a";
-      ctx.fillRect(0, 0, w, h);
-      folder.columns.forEach((c, i) => {
-        const read = lane.reads[i];
-        if (!c || !read) return;
-        const x0 = (c[0] - start) * scale;
-        const x1 = (c[1] - start) * scale;
-        const owned = folder.owner[i] === lane.member;
-        const misread = lane.misread.includes(folder.from + i);
-        ctx.fillStyle = owned ? "rgba(255,255,255,0.10)" : "rgba(255,255,255,0.03)";
-        ctx.fillRect(x0, 0, x1 - x0, h);
-        if (misread) {
-          ctx.fillStyle = "rgba(217,138,18,0.35)";
-          ctx.fillRect(x0, h - 4, x1 - x0, 4);
+      ctx.fillRect(0, 0, w, hh);
+      for (const span of spans) {
+        const x0 = Math.max(0, (span.at - start) * scale);
+        const x1 = Math.min(w, (span.until - start) * scale);
+        if (x1 <= x0) continue;
+        if (span.owned) {
+          ctx.fillStyle = "rgba(255,255,255,0.10)";
+          ctx.fillRect(x0, 0, x1 - x0, hh);
         }
-        if (!envelope) return;
-        ctx.fillStyle = owned ? hue : "#5b6068";
-        const cols = Math.max(1, Math.floor(x1 - x0));
-        const per = (read[1] - read[0]) / cols;
-        for (let k = 0; k < cols; k++) {
-          const s = read[0] + k * per;
-          const p = (peakIn(envelope, s, s + per) / 255) * (h / 2 - 2);
-          ctx.fillRect(x0 + k, h / 2 - p, 1, Math.max(1, p * 2));
+        // The words this take misread, underlined where they are drawn.
+        ctx.fillStyle = "rgba(217,138,18,0.45)";
+        for (const w of lane.misread) {
+          const r = lane.reads[w - folder.from];
+          if (!r) continue;
+          const a = Math.max(x0, (span.at + r[0] - span.origin - start) * scale);
+          const b = Math.min(x1, (span.at + r[1] - span.origin - start) * scale);
+          if (b > a) ctx.fillRect(a, hh - 3, b - a, 3);
         }
-        ctx.fillStyle = "rgba(0,0,0,0.5)";
-        ctx.fillRect(x1 - 1, 0, 1, h);
-      });
+        if (envelope) {
+          ctx.fillStyle = span.owned ? hue : "#5b6068";
+          const sourceAt = (px: number) => span.origin + (start + px / scale - span.at);
+          fillWave(ctx, x0, x1, hh / 2, hh / 2 - 2, (px, pw) => envelope.peak(sourceAt(px), sourceAt(px + pw)), waveform);
+        }
+      }
+      // A seam wherever the lane is lined up afresh.
+      ctx.fillStyle = "rgba(0,0,0,0.6)";
+      for (const span of spans.slice(1)) ctx.fillRect(Math.round((span.at - start) * scale) - 0.5, 0, 1, hh);
     },
     width,
-    TAKE_HEIGHT - 2,
-    [envelope, folder, lane, start, scale],
+    h,
+    [envelope, waveform, folder, lane, spans, start, scale],
   );
+  const wordAt = (e: { clientX: number; currentTarget: HTMLElement }) => {
+    const t = start + (e.clientX - e.currentTarget.getBoundingClientRect().left) / scale;
+    const source = laneSourceAt(spans, t);
+    return source === null ? null : laneWordAt(folder, folder.lanes.indexOf(lane), source);
+  };
   const press = useRef<number | null>(null);
   return (
-    <div className="tl-take">
+    <div className="tl-take" style={{ height }}>
       <canvas
         ref={ref}
-        style={{ width, height: TAKE_HEIGHT - 2 }}
+        style={{ width, height: h }}
         onPointerDown={(e) => {
           e.currentTarget.setPointerCapture(e.pointerId);
-          press.current = props.colAt(e.clientX, e.currentTarget);
+          props.onSelect();
+          press.current = wordAt(e);
         }}
         onPointerUp={(e) => {
           const a = press.current;
           press.current = null;
-          const b = props.colAt(e.clientX, e.currentTarget) ?? a;
+          const b = wordAt(e) ?? a;
           if (a !== null && b !== null) props.onTake(a, b);
         }}
       />
-      <button className="tl-take-name" style={{ color: hue }} onClick={props.onTakeAll} title="Use this take for all the words it read">
+      <button className="tl-take-name" style={{ color: hue, left: props.nameAt + 2 }} onClick={props.onTakeAll} title="Use this take for all the words it read">
         Take {lane.number}
         {lane.truncated ? " (stops)" : ""}
       </button>

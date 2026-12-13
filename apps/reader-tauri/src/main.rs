@@ -44,6 +44,8 @@ const REPAINT_INTERVAL: Duration = Duration::from_millis(50);
 struct Open {
     path: PathBuf,
     audio: Arc<Audio>,
+    /// The waveform the webview draws, worked out once per recording.
+    wave: Arc<Vec<u8>>,
 }
 
 struct Shell {
@@ -470,7 +472,8 @@ fn hold(app: &AppHandle, path: PathBuf, audio: Audio) {
         return;
     }
     let envelope = envelope(&audio);
-    *app.state::<Shell>().audio.lock().expect("the audio lock") = Some(Open { path, audio: Arc::new(audio) });
+    let wave = Arc::new(wave(&audio));
+    *app.state::<Shell>().audio.lock().expect("the audio lock") = Some(Open { path, audio: Arc::new(audio), wave });
     publish(app, Msg::Envelope(envelope));
 }
 
@@ -487,6 +490,46 @@ fn envelope(audio: &Audio) -> Vec<f32> {
                 .iter()
                 .flat_map(|c| c[range.clone()].iter())
                 .fold(0.0f32, |peak, s| peak.max(s.abs()))
+        })
+        .collect()
+}
+
+/// Seconds of audio per peak of the waveform the webview draws. The
+/// envelope the model reads is ten times coarser, which is plenty to find
+/// pauses in but drew a word at the closest zoom as a row of boxes.
+const WAVE_SEC: f64 = 0.001;
+/// The quietest level the waveform tells apart from silence.
+const WAVE_FLOOR_DB: f32 = -96.0;
+
+/// The peak of every [`WAVE_SEC`] across all channels, each a byte on a
+/// decibel scale from [`WAVE_FLOOR_DB`] (0, and silence) to the
+/// recording's loudest peak (255). In decibels, not as a fraction of the
+/// peak, so a breath twenty or forty decibels down still has a shape when
+/// the waveform is drawn on a logarithmic scale; as a fraction it would be
+/// a byte or two, or nothing. An hour is 3.6 MB, fetched once.
+fn wave(audio: &Audio) -> Vec<u8> {
+    let channels = audio.signal.channels();
+    let step = ((f64::from(audio.signal.sample_rate()) * WAVE_SEC).round() as usize).max(1);
+    let len = channels.first().map_or(0, Vec::len);
+    let peaks: Vec<f32> = (0..len.div_ceil(step))
+        .map(|k| {
+            let range = k * step..((k + 1) * step).min(len);
+            channels.iter().flat_map(|c| c[range.clone()].iter()).fold(0.0f32, |peak, s| peak.max(s.abs()))
+        })
+        .collect();
+    decibel_bytes(&peaks)
+}
+
+fn decibel_bytes(peaks: &[f32]) -> Vec<u8> {
+    let loudest = peaks.iter().copied().fold(0.0f32, f32::max);
+    if loudest <= 0.0 {
+        return vec![0; peaks.len()];
+    }
+    peaks
+        .iter()
+        .map(|&x| {
+            let db = 20.0 * (x / loudest).max(1e-9).log10();
+            ((db - WAVE_FLOOR_DB) / -WAVE_FLOOR_DB * 255.0).round().clamp(0.0, 255.0) as u8
         })
         .collect()
 }
@@ -752,23 +795,21 @@ fn notes(app: AppHandle) -> Notes {
     }
 }
 
-/// The recording's peaks, a byte each, scaled so the loudest is 255: the
-/// webview draws the waveform from them at any zoom, and asks once per
-/// recording rather than receiving them with every view. As raw bytes, an
-/// hour is 360 kB instead of several megabytes of JSON numbers.
+/// The recording's waveform (see [`wave`]): the webview draws it at any
+/// zoom, and asks once per recording rather than receiving it with every
+/// view. As raw bytes rather than JSON numbers, which would be several times
+/// the size.
 #[tauri::command]
 fn envelope_bytes(app: AppHandle) -> tauri::ipc::Response {
-    let shell = app.state::<Shell>();
-    let model = shell.model.lock().expect("the model lock");
-    tauri::ipc::Response::new(quantise(model.envelope()))
+    let wave = app.state::<Shell>().audio.lock().expect("the audio lock").as_ref().map(|o| o.wave.clone());
+    tauri::ipc::Response::new(wave.map(|w| w.to_vec()).unwrap_or_default())
 }
 
-fn quantise(envelope: &[f32]) -> Vec<u8> {
-    let peak = envelope.iter().copied().fold(0.0f32, f32::max);
-    if peak <= 0.0 {
-        return vec![0; envelope.len()];
-    }
-    envelope.iter().map(|&x| (x / peak * 255.0).round().clamp(0.0, 255.0) as u8).collect()
+/// The edit as a comp edge being dragged would leave it, made on a copy:
+/// nothing is decided until the edge is let go.
+#[tauri::command]
+fn preview(app: AppHandle, input: Input) -> Option<leveller_reader_ui::Preview> {
+    app.state::<Shell>().model.lock().expect("the model lock").preview(input.into())
 }
 
 /// Show a written file in Finder.
@@ -794,7 +835,7 @@ fn main() {
             downloads: Mutex::new(Vec::new()),
             asked: Mutex::new(0),
         })
-        .invoke_handler(tauri::generate_handler![view, send, choose_file, notes, reveal, envelope_bytes])
+        .invoke_handler(tauri::generate_handler![view, send, choose_file, notes, reveal, envelope_bytes, preview])
         .setup(move |app| {
             #[cfg(target_os = "macos")]
             if let Some(window) = app.get_webview_window("main") {
@@ -886,9 +927,10 @@ mod tests {
     }
 
     #[test]
-    fn the_envelope_is_sent_as_bytes_scaled_to_its_peak() {
-        assert_eq!(quantise(&[0.0, 0.25, 0.5]), [0, 128, 255]);
-        assert_eq!(quantise(&[0.0, 0.0]), [0, 0]);
+    fn the_waveform_is_sent_as_decibels_below_its_peak() {
+        // The peak, 24 dB down (a quarter of the range), and silence.
+        assert_eq!(decibel_bytes(&[0.5, 0.5 * 10f32.powf(-24.0 / 20.0), 0.0]), [255, 191, 0]);
+        assert_eq!(decibel_bytes(&[0.0, 0.0]), [0, 0]);
     }
 
     #[test]

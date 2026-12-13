@@ -861,9 +861,16 @@ kbd {
   overflow: hidden;
 }
 
-.tl-takes {
-  max-height: 124px;
-  overflow-y: auto;
+/* The bottom edge of the takes, dragged to make every lane taller. */
+.tl-takes-resize {
+  height: 6px;
+  cursor: ns-resize;
+  touch-action: none;
+  background: linear-gradient(transparent 2px, rgba(255, 255, 255, 0.12) 2px, rgba(255, 255, 255, 0.12) 4px, transparent 4px);
+}
+
+.tl-takes-resize:hover {
+  background: linear-gradient(transparent 2px, rgba(255, 255, 255, 0.3) 2px, rgba(255, 255, 255, 0.3) 4px, transparent 4px);
 }
 
 .tl-compact {
@@ -907,18 +914,22 @@ kbd {
 }
 
 .tl-folder-head {
+  position: relative;
   height: 16px;
   font-size: 10px;
   line-height: 16px;
-  padding: 0 4px;
   color: #b98ede;
   white-space: nowrap;
   overflow: hidden;
 }
 
+.tl-folder-head span {
+  position: absolute;
+  padding: 0 4px;
+}
+
 .tl-take {
   position: relative;
-  height: 26px;
 }
 
 .tl-take canvas {
@@ -938,27 +949,97 @@ kbd {
   white-space: nowrap;
 }
 
-.tl-take-join {
+/* Where one take changes over to the next, slid in time from the head row. */
+.tl-changeover {
   position: absolute;
-  top: 16px;
-  bottom: 0;
+  top: 0;
+  z-index: 3;
   width: 9px;
   margin-left: -4px;
   cursor: ew-resize;
+  touch-action: none;
 }
 
-.tl-take-join::before {
+.tl-changeover::before {
   content: "";
   position: absolute;
-  left: 4px;
-  top: 0;
-  bottom: 0;
-  width: 2px;
+  top: 3px;
+  left: 0;
+  width: 9px;
+  height: 11px;
+  border-radius: 2px;
   background: #f0a35e;
 }
 
-.tl-take-join.drag::before {
+.tl-changeover.drag::before {
   background: #ffcf4a;
+}
+
+.tl-changeover-line {
+  position: absolute;
+  top: 0;
+  z-index: 1;
+  width: 1px;
+  background: #f0a35e;
+  pointer-events: none;
+}
+
+/* One edge of a take in the comp, moved in time in its own row. */
+.tl-seg-edge {
+  position: absolute;
+  z-index: 2;
+  width: 7px;
+  cursor: ew-resize;
+  touch-action: none;
+}
+
+.tl-seg-edge.start {
+  margin-left: 0;
+}
+
+.tl-seg-edge.end {
+  margin-left: -7px;
+}
+
+.tl-seg-edge::before {
+  content: "";
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  width: 3px;
+  background: rgba(255, 255, 255, 0.55);
+}
+
+.tl-seg-edge.start::before {
+  left: 0;
+}
+
+.tl-seg-edge.end::before {
+  right: 0;
+}
+
+.tl-seg-edge:hover::before,
+.tl-seg-edge.trimmed::before {
+  background: #fff;
+}
+
+.tl-seg-edge.drag::before {
+  background: #ffcf4a;
+}
+
+.tl-seg-delta {
+  position: absolute;
+  bottom: 100%;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 0 4px;
+  font: 10px "Lucida Grande", sans-serif;
+  font-variant-numeric: tabular-nums;
+  color: #fff;
+  background: rgba(0, 0, 0, 0.75);
+  border-radius: 2px;
+  white-space: nowrap;
+  pointer-events: none;
 }
 
 .tl-kept {
@@ -1182,6 +1263,22 @@ body.inactive .toolbar {
   margin-bottom: 10px;
 }
 
+.settings h2 + .panel + h2 {
+  margin-top: 18px;
+}
+
+.waveform-scales {
+  display: flex;
+  gap: 16px;
+  padding: 10px 14px;
+}
+
+.waveform-scales label {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
 .small {
   font-size: 11px;
 }
@@ -1248,4 +1345,42 @@ body.inactive .toolbar {
 .downloading .figures {
   min-width: 30px;
   text-align: right;
+}
+
+/* Telling the transcript what was said: a sheet over the top of the text. */
+.said-sheet {
+  flex: none;
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: linear-gradient(to bottom, #fdfdfd, #eef1f6);
+  border: 1px solid rgba(0, 0, 0, 0.3);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.2);
+  font: 11px "Lucida Grande", sans-serif;
+}
+
+.said-label {
+  display: block;
+  margin-bottom: 6px;
+  color: #333;
+}
+
+.said-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.said-text {
+  flex: 1;
+  min-width: 0;
+  padding: 3px 5px;
+  font: 13px "Lucida Grande", sans-serif;
+  border: 1px solid #8e8e8e;
+  border-radius: 2px;
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.2);
+}
+
+.said-row .aqua-button {
+  white-space: nowrap;
 }

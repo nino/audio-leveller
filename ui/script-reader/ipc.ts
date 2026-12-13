@@ -152,12 +152,54 @@ export interface TakeFolder {
   suggested: (number | null)[];
   /** Script indices of the first word after each change of take. */
   joins: number[];
+  /** The comp's runs of words from one take, with their edges in time. */
+  segments: Segment[];
   doubtful: boolean;
+}
+
+/** A run of a comp's words from one take, as its edges can be moved. */
+export interface Segment {
+  member: number;
+  /** Script words `from..to`. */
+  from: number;
+  to: number;
+  /** In seconds of the recording, and how far either edge may go. */
+  start: number;
+  end: number;
+  reach: [number, number];
+  trimmedStart: boolean;
+  trimmedEnd: boolean;
+  /** Where it starts and ends in the edit. */
+  at: number;
+  until: number;
+  /** Which stretch of the group it was read in: segments meet only within one. */
+  stretch: number;
+}
+
+/** The edit and one retake's folder as a dragged comp edge would leave them. */
+export interface Preview {
+  map: Placed[];
+  editDuration: number;
+  folder: TakeFolder;
+}
+
+/** How a waveform's height follows the level. */
+export type Waveform = "linear" | "squareRoot" | "decibels";
+
+export type Side = "start" | "end";
+
+/** A correction of what was said, being written. */
+export interface SaidView {
+  /** In seconds of the recording. */
+  start: number;
+  end: number;
+  /** What the transcript heard there. */
+  heard: string;
 }
 
 export interface EditView {
   id: string;
-  kind: "cut" | "script" | "pickup" | "takes" | "retake" | "pause" | "heard";
+  kind: "cut" | "script" | "pickup" | "takes" | "retake" | "pause" | "heard" | "said";
   label: string;
   /** In seconds of the recording. */
   at: number;
@@ -197,6 +239,8 @@ export interface EditorView {
   pauseSettings: PauseSettings;
   /** Long pauses not yet tightened. */
   longPauses: number;
+  /** A correction of what was said, being written. */
+  said: SaidView | null;
 }
 
 export interface Chapter {
@@ -250,6 +294,7 @@ export interface View {
   dragOver: boolean;
   chapters: Chapter[];
   editor: EditorView | null;
+  waveform: Waveform;
 }
 
 /**
@@ -281,6 +326,14 @@ export type Input =
   | { kind: "take"; group: number; member: number; from: number; to: number }
   | { kind: "takeAll"; group: number; member: number }
   | { kind: "nudge"; group: number; at: number; direction: number }
+  | { kind: "trim"; group: number; member: number; from: number; to: number; side: Side; at: number }
+  | { kind: "slide"; group: number; member: number; from: number; to: number; by: number }
+  | { kind: "setWaveform"; waveform: Waveform }
+  | { kind: "askSaid"; from: number; to: number }
+  | { kind: "askSaidAt"; id: string }
+  | { kind: "said"; text: string }
+  | { kind: "cancelSaid" }
+  | { kind: "playSaid" }
   | { kind: "resetGroup"; group: number }
   | { kind: "setGroupStatus"; group: number; status: GroupStatus }
   | { kind: "hear"; hear: Hear }
@@ -312,8 +365,13 @@ export const shell = {
   /** The open panel, for the recording or for a script file. */
   chooseFile: (script: boolean): Promise<View> => invoke("choose_file", { script }),
   notes: (): Promise<Notes> => invoke("notes"),
-  /** The recording's peaks, a byte each, scaled so the loudest is 255. */
+  /**
+   * The recording's waveform: the peak of every millisecond, a byte each,
+   * from 0 (96 dB below the loudest peak, or silence) to 255 (the loudest).
+   */
   envelope: async (): Promise<Uint8Array> => new Uint8Array(await invoke<ArrayBuffer>("envelope_bytes")),
+  /** The edit as a trim or a slide would leave it, without making it. */
+  preview: (input: Input): Promise<Preview | null> => invoke("preview", { input }),
   reveal: (path: string): Promise<void> => invoke("reveal", { path }),
   onView: (callback: (view: View) => void): Promise<UnlistenFn> =>
     listen<View>("view", (event) => callback(event.payload)),

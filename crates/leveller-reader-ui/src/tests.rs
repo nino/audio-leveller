@@ -154,6 +154,130 @@ fn added_words_can_be_called_a_retake_and_a_group_can_be_called_one_reading() {
 }
 
 #[test]
+fn what_was_said_starts_from_what_was_heard_and_runs_the_analysis_again() {
+    let mut m = opened();
+    let p = m.project().unwrap().clone();
+    let aside = p.analysis.divergences.iter().find(|d| d.class == Class::Aside).unwrap();
+    assert_eq!(m.update(Msg::AskSaidAt(aside.id.clone())), None);
+    let said = m.view().editor.unwrap().said.expect("the question is open");
+    assert_eq!(said.heard, aside.heard, "it starts from what the transcript heard");
+    assert_eq!((said.start, said.end), (aside.start, aside.end));
+
+    // Saying what it already says changes nothing.
+    assert_eq!(m.update(Msg::Said(format!(" {} ", aside.heard))), None);
+    assert!(m.view().editor.unwrap().said.is_none());
+
+    m.update(Msg::AskSaidAt(aside.id.clone()));
+    let Some(Effect::Analyse { decisions: Some(d), .. }) = m.update(Msg::Said("and  so forth".into())) else {
+        panic!("a correction runs the analysis again");
+    };
+    assert_eq!(d.overrides.said.len(), 1);
+    assert_eq!(d.overrides.said[0].text, "and so forth");
+    m.update(Msg::Analysed(Ok(Box::new(Project { decisions: *d, ..p.clone() }))));
+    let editor = m.view().editor.unwrap();
+    assert!(editor.said.is_none());
+    let edit = editor.edits.iter().find(|e| e.kind == "said").expect("the correction is in the list");
+    assert!(
+        matches!(m.update(Msg::RemoveEdit(edit.id.clone())), Some(Effect::Analyse { decisions: Some(d), .. }) if d.overrides.said.is_empty())
+    );
+}
+
+#[test]
+fn a_correction_the_transcript_cannot_spell_or_make_yet_stays_open() {
+    let mut m = opened();
+    let p = m.project().unwrap().clone();
+    let aside = p.analysis.divergences.iter().find(|d| d.class == Class::Aside).unwrap();
+    m.update(Msg::AskSaidAt(aside.id.clone()));
+    assert_eq!(m.update(Msg::Said("Søren said".into())), None);
+    assert!(m.view().notice.unwrap().contains("Søren"));
+    assert!(m.view().editor.unwrap().said.is_some(), "kept open to be written again");
+
+    let g = p.analysis.groups[0].id.clone();
+    assert!(m.update(Msg::AskSaidAt(g)).is_none());
+    let Some(Effect::Analyse { .. }) = m.update(Msg::Said("nobody has".into())) else { panic!("runs") };
+    // Another correction asked while that runs waits for it.
+    m.update(Msg::AskSaidAt(aside.id.clone()));
+    assert_eq!(m.update(Msg::Said("and so forth".into())), None);
+}
+
+#[test]
+fn a_retake_asks_about_every_take_and_a_long_selection_is_refused() {
+    let mut m = opened();
+    let g = m.project().unwrap().analysis.groups[0].clone();
+    m.update(Msg::AskSaidAt(g.id.clone()));
+    let said = m.view().editor.unwrap().said.unwrap();
+    assert!(said.heard.contains("dependable") && said.heard.contains("secon"), "{}", said.heard);
+    assert!(said.heard.starts_with("Nobody"), "words read as written are given as the script writes them: {}", said.heard);
+    m.update(Msg::CancelSaid);
+    assert!(m.view().editor.unwrap().said.is_none());
+
+    m.update(Msg::Hear(Hear::Original));
+    m.update(Msg::AskSaid { from: 0.0, to: 100.0 });
+    assert!(m.view().editor.unwrap().said.is_none());
+    assert!(m.view().notice.is_some());
+}
+
+#[test]
+fn a_comp_edge_moves_in_time_and_can_be_undone() {
+    let mut m = opened();
+    let folder = m.view().editor.unwrap().takes[0].clone();
+    let seg = folder.segments.last().unwrap().clone();
+    let effect =
+        m.update(Msg::Trim { group: 0, member: seg.member, from: seg.from, to: seg.to, side: Side::Start, at: seg.start - 0.1 });
+    assert!(matches!(effect, Some(Effect::Save(_))));
+    let now = m.view().editor.unwrap().takes[0].segments.last().unwrap().clone();
+    assert!(now.trimmed_start && now.start < seg.start, "{now:?}");
+    assert!(m.view().editor.unwrap().edits.iter().any(|e| e.kind == "takes"));
+    m.update(Msg::Undo);
+    assert_eq!(m.view().editor.unwrap().takes[0].segments.last().unwrap(), &seg);
+
+    let input: Input =
+        serde_json::from_str(r#"{"kind":"trim","group":0,"member":1,"from":3,"to":5,"side":"end","at":2.5}"#).unwrap();
+    assert_eq!(Msg::from(input), Msg::Trim { group: 0, member: 1, from: 3, to: 5, side: Side::End, at: 2.5 });
+}
+
+#[test]
+fn a_dragged_edge_is_previewed_as_it_lands_and_nothing_is_made_until_it_is_let_go() {
+    let mut m = opened();
+    let before = m.view().editor.unwrap();
+    let folder = before.takes[0].clone();
+    let k = (0..folder.segments.len() - 1)
+        .find(|&k| folder.segments[k + 1].from == folder.segments[k].to && folder.segments[k + 1].stretch == folder.segments[k].stretch)
+        .expect("a changeover");
+    let seg = folder.segments[k].clone();
+    for msg in [
+        Msg::Trim { group: 0, member: seg.member, from: seg.from, to: seg.to, side: Side::End, at: seg.end + 0.04 },
+        Msg::Slide { group: 0, member: seg.member, from: seg.from, to: seg.to, by: 0.04 },
+    ] {
+        let preview = m.preview(msg.clone()).expect("a preview");
+        let still = m.view().editor.unwrap();
+        assert!(still.map == before.map && still.takes == before.takes, "a preview changes nothing");
+        assert!(m.update(msg).is_some());
+        let after = m.view().editor.unwrap();
+        assert_eq!(preview.map, after.map, "the edit lands where the preview drew it");
+        assert_eq!(preview.folder, after.takes[0]);
+        assert!((preview.edit_duration - after.edit_duration).abs() < 1e-9);
+        m.update(Msg::Undo);
+    }
+    // A slide keeps the edit's length; the trim lengthened it by its move.
+    assert!(m.preview(Msg::Slide { group: 0, member: seg.member, from: seg.from, to: seg.to, by: 0.04 }).is_some_and(|p| (p.edit_duration - before.edit_duration).abs() < 1e-6));
+    assert!(m.preview(Msg::Undo).is_none());
+
+    let input: Input = serde_json::from_str(r#"{"kind":"slide","group":0,"member":1,"from":3,"to":5,"by":-0.2}"#).unwrap();
+    assert_eq!(Msg::from(input), Msg::Slide { group: 0, member: 1, from: 3, to: 5, by: -0.2 });
+}
+
+#[test]
+fn the_waveform_scale_is_a_setting() {
+    let mut m = opened();
+    assert_eq!(m.view().waveform, Waveform::Linear);
+    let input: Input = serde_json::from_str(r#"{"kind":"setWaveform","waveform":"decibels"}"#).unwrap();
+    assert!(matches!(m.update(input.into()), Some(Effect::SaveSettings(s)) if s.waveform == Waveform::Decibels));
+    assert_eq!(m.view().waveform, Waveform::Decibels);
+    assert_eq!(m.update(Msg::SetWaveform(Waveform::Decibels)), None, "no change, nothing saved");
+}
+
+#[test]
 fn the_window_opens_on_the_chapters_and_lists_them_again_on_the_way_back() {
     let mut m = ready();
     assert_eq!(m.view().screen, "chapters");

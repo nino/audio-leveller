@@ -212,6 +212,8 @@ pub struct Settings {
     pub pauses: PauseSettings,
     /// The id of the model that says which words were heard.
     pub transcriber: String,
+    /// How loud a waveform is drawn.
+    pub waveform: Waveform,
 }
 
 impl Default for Settings {
@@ -219,8 +221,21 @@ impl Default for Settings {
         Self {
             pauses: PauseSettings::default(),
             transcriber: WAV2VEC2.id.to_string(),
+            waveform: Waveform::default(),
         }
     }
+}
+
+/// How a waveform's height follows the level, as audio editors offer it.
+/// Linear shows peaks as they are, so a quiet breath is a hairline; the
+/// others lift quiet sound so a breath or a page turn can be seen to trim.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Waveform {
+    #[default]
+    Linear,
+    SquareRoot,
+    Decibels,
 }
 
 /// What a long pause is, what to shorten one to, and how long a pause to add.
@@ -646,7 +661,7 @@ mod tests {
         let dir = scratch("settings");
         let file = dir.join("settings.json");
         assert_eq!(load_settings(&file), Settings::default());
-        let settings = Settings { pauses: PauseSettings { longer_than: 1.5, ..PauseSettings::default() }, transcriber: "parakeet-tdt-0.6b-v3".into() };
+        let settings = Settings { pauses: PauseSettings { longer_than: 1.5, ..PauseSettings::default() }, transcriber: "parakeet-tdt-0.6b-v3".into(), waveform: Waveform::Decibels };
         save_settings(&file, &settings).unwrap();
         assert_eq!(load_settings(&file), settings);
         std::fs::write(&file, r#"{"pauses":{"shortenTo":0.4}}"#).unwrap();
