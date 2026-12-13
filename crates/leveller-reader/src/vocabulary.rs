@@ -14,7 +14,8 @@
 //! together (a model that has never seen a name often hears it as two short
 //! words), the rare words that are spelled alike are forced onto the same
 //! frames, and [`ctc::margin`] says how much worse each explains the audio
-//! than what was heard. Where the best of them is within [`BOOST`] nats per
+//! than what was heard. A join must also be about as long as the word: see
+//! [`EXTRA_LETTERS`]. Where the best of them is within [`BOOST`] nats per
 //! letter, it replaces what was heard. A beam search with a boosting trie
 //! would come to the same answer for one word at a time; this is far less code,
 //! reuses the scoring the analysis already trusts, and never touches a word
@@ -56,6 +57,17 @@ const MOST_PIECES: usize = 3;
 /// model's spelling of a name can be wild ("curthy" for "keerthi" is 0.57);
 /// the margin is what decides.
 const SPELLING_GATE: f32 = 0.6;
+
+/// How many more letters than a rare word a join of heard words may hold.
+/// A name heard in pieces is heard with about its own letters ("keer thi"),
+/// so a join much longer than the name is words of their own with the
+/// name's letters among them. [`ctc::margin`] cannot tell the two apart: it
+/// charges a spelling for heard letters around its span, not between its own
+/// letters, so "mary" forced onto "small fairy" sat on the m, a, r and y in
+/// it at no cost, and a retake of "a small furry object" lost two words.
+/// One letter of slack, for a model that hears a letter twice or adds one
+/// at a break.
+const EXTRA_LETTERS: usize = 1;
 
 /// Shorter than this, a word is too easily found inside other words.
 const SHORTEST: usize = 3;
@@ -161,6 +173,9 @@ fn best_at<'a>(emissions: &Emissions, heard: &[Heard], spelled: &[(&'a str, Vec<
         joined.push_str(&last.text);
         for (word, letters) in spelled {
             if distance(&joined, word) > SPELLING_GATE {
+                continue;
+            }
+            if pieces > 1 && joined.chars().count() > word.chars().count() + EXTRA_LETTERS {
                 continue;
             }
             let Some(margin) = ctc::margin(&span, from - lo, (last.end - lo).min(span.frames), std::slice::from_ref(letters)) else {
@@ -275,6 +290,45 @@ mod tests {
         let heard = greedy(&e);
         let boosted = boost(&e, &heard, &["keerthi".to_string()]);
         assert_eq!(boosted, heard);
+    }
+
+    #[test]
+    fn two_clear_words_are_not_joined_into_a_short_name_spelled_inside_them() {
+        // Nino's "made out a small furry objects": the transcriber heard
+        // "small fairy" and put "small" after its "s". "mary" can be spelled
+        // from the m, a, r and y in what is left, and the letters between
+        // them sit inside its span, where its margin does not look.
+        let e = emissions_for("..small fairy..", 2);
+        let mut heard = greedy(&e);
+        heard[0].start += 3;
+        let boosted = boost(&e, &heard, &["mary".to_string()]);
+        assert_eq!(boosted, heard);
+    }
+
+    #[test]
+    fn a_name_whose_second_piece_was_misspelled_is_still_put_together() {
+        // "keer fey", with t, h and i nearly as likely as f, e and y.
+        let mut e = emissions_for("..keer fey..", 2);
+        // Where greedy hears "fey", each letter is two frames and a blank.
+        let fey = greedy(&e)[1].start;
+        for (k, c) in "thi".chars().enumerate() {
+            let first = fey + 3 * k;
+            for f in first..first + 2 {
+                e.logp[f * VOCAB.len() + symbol(c).expect("a letter")] = -0.6;
+            }
+        }
+        let heard = greedy(&e);
+        assert_eq!(heard.len(), 2);
+        let boosted = boost(&e, &heard, &["keerthi".to_string()]);
+        let texts: Vec<_> = boosted.iter().map(|h| h.text.as_str()).collect();
+        assert_eq!(texts, ["keerthi"]);
+    }
+
+    #[test]
+    fn a_clear_word_between_two_pieces_of_a_name_is_not_swallowed() {
+        let e = emissions_for("..mar zz y..", 2);
+        let heard = greedy(&e);
+        assert_eq!(boost(&e, &heard, &["mary".to_string()]), heard);
     }
 
     #[test]

@@ -11,6 +11,8 @@
 //! - [`script`]: the pasted text, cut into words, with how each should sound.
 //! - [`ctc`]: what the acoustic model heard, read greedily or forced onto a
 //!   known text.
+//! - [`readings`]: other ways of saying the script (numbers, abbreviations,
+//!   contractions), found in what was heard.
 //! - [`route`]: which part of the script each heard word was an attempt at,
 //!   allowing backward jumps.
 //! - [`transcript`]: words from a transcriber other than the aligner, as
@@ -27,6 +29,7 @@
 pub mod analysis;
 pub mod ctc;
 pub mod edit;
+pub mod readings;
 pub mod render;
 pub mod route;
 pub mod script;
