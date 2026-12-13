@@ -166,8 +166,9 @@ impl Player {
 ///
 /// Closing the device mid-sound cuts the waveform off wherever it happens to
 /// be, which is a click; so dropping a player that is playing pauses it,
-/// which fades, and waits for the mixer to report a silent buffer after the
-/// fade, so the one carrying the fade has reached the device. Done on drop
+/// which fades, and waits for the mixer to report two silent buffers after
+/// the fade (see [`Shared::quiet`] for why two), so the one carrying the fade
+/// has reached the device. Done on drop
 /// rather than in a `stop` method because every way a player goes away
 /// (stopped, replaced by the next thing to play, the window closing) would
 /// otherwise need to remember to call it, and the one that forgot would

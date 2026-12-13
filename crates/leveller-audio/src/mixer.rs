@@ -257,6 +257,12 @@ impl Mixer {
         let playing = self.shared.playing.load(Ordering::Relaxed);
         // Nothing to play, or stopped and already faded out: silence, and the
         // device may close.
+        if length == 0 && playing {
+            // Nothing to play runs off the end at once, so whoever is waiting
+            // for the end hears about it rather than showing Playing for good.
+            self.shared.playing.store(false, Ordering::Relaxed);
+            self.shared.finished.store(true, Ordering::Relaxed);
+        }
         if out_channels == 0 || length == 0 || (!playing && self.level == 0.0) {
             self.silent_buffers = self.silent_buffers.saturating_add(1).min(2);
             if self.silent_buffers == 2 {
@@ -326,11 +332,15 @@ impl Mixer {
                 break;
             }
             let mut gain = fade_gain(self.level);
-            if !looping {
-                // Running off the end is a stop too, so it tapers to silence
-                // over the last frames rather than cutting off wherever the
-                // clip happens to end.
-                let left = (region_end - position) as f32 / FADE as f32;
+            // Running off the end is a stop too, so it tapers to silence over
+            // the last frames rather than cutting off wherever the clip
+            // happens to end. So does a clip that ends before the timeline
+            // does, or before a loop goes round, since the crossfade at the
+            // loop would have nothing after the end to fade out of. A loop
+            // region inside the clip has, and is left to the crossfade.
+            let clip_end = self.lengths[wanted] as u64;
+            if !looping || region_end >= clip_end {
+                let left = region_end.min(clip_end).saturating_sub(position) as f32 / FADE as f32;
                 gain = gain.min(fade_gain(left.min(1.0)));
             }
 
@@ -433,7 +443,7 @@ mod tests {
 
     #[test]
     fn playing_reads_the_clip_and_advances_the_playhead() {
-        let (mut mixer, shared) = mixer(vec![ramp(100)]);
+        let (mut mixer, shared) = mixer(vec![ramp(10_000)]);
 
         let mut out = vec![0.0f32; 8];
         already_playing(&mut mixer, &shared);
@@ -542,7 +552,7 @@ mod tests {
 
     #[test]
     fn a_mono_clip_plays_out_of_both_speakers() {
-        let (mut mixer, shared) = mixer(vec![clip(0.5, 100)]);
+        let (mut mixer, shared) = mixer(vec![clip(0.5, 10_000)]);
         let mut out = vec![0.0f32; 8];
         already_playing(&mut mixer, &shared);
         mixer.fill(&mut out, 2);
@@ -552,7 +562,7 @@ mod tests {
     #[test]
     fn a_stereo_clip_on_a_mono_device_is_summed() {
         let stereo = Clip {
-            channels: vec![vec![1.0; 100], vec![0.0; 100]],
+            channels: vec![vec![1.0; 10_000], vec![0.0; 10_000]],
             sample_rate: 48_000,
         };
         let (mut mixer, shared) = mixer(vec![stereo]);
@@ -565,25 +575,27 @@ mod tests {
     #[test]
     fn clips_of_different_lengths_share_one_timeline() {
         // The shorter clip runs out and goes quiet rather than looping early or
-        // reading past its end.
-        let (mut mixer, shared) = mixer(vec![clip(1.0, 10), clip(1.0, 100)]);
+        // reading past its end, and tapers into its end rather than stopping
+        // dead there.
+        let (mut mixer, shared) = mixer(vec![clip(1.0, 1_000), clip(1.0, 10_000)]);
         shared.clip.store(0, Ordering::Relaxed);
 
-        let mut out = vec![0.0f32; 20];
+        let mut out = vec![0.0f32; 2_000];
         already_playing(&mut mixer, &shared);
         mixer.fill(&mut out, 1);
         assert_eq!(out[5], 1.0);
-        assert_eq!(out[15], 0.0, "past the short clip's end");
+        assert!(worst_step(&out) < 0.02, "a step of {}", worst_step(&out));
+        assert!(out[1_000..].iter().all(|s| *s == 0.0), "past the short clip's end");
         assert_eq!(
             shared.position.load(Ordering::Relaxed),
-            20,
+            2_000,
             "but time went on"
         );
     }
 
     #[test]
     fn a_clip_index_out_of_range_plays_the_last_one_rather_than_panicking() {
-        let (mut mixer, shared) = mixer(vec![clip(0.25, 100)]);
+        let (mut mixer, shared) = mixer(vec![clip(0.25, 10_000)]);
         shared.clip.store(99, Ordering::Relaxed);
         let mut out = vec![0.0f32; 8];
         already_playing(&mut mixer, &shared);
@@ -682,8 +694,8 @@ mod tests {
     fn a_clip_at_the_device_rate_plays_sample_for_sample() {
         // No filtering when there is nothing to convert: what plays is the
         // file.
-        let clip = sine(440.0, 48_000, 1_000);
-        let samples = clip.channels[0].clone();
+        let clip = sine(440.0, 48_000, 2_000);
+        let samples = clip.channels[0][..1_000].to_vec();
         let (mut mixer, shared) = mixer(vec![clip]);
         let mut out = vec![0.0f32; 1_000];
         already_playing(&mut mixer, &shared);
@@ -696,11 +708,11 @@ mod tests {
         // The converter panics on a zero rate, and a panic on the way to the
         // audio thread would take the app with it.
         let unknown = Clip {
-            channels: vec![vec![0.5; 10]],
+            channels: vec![vec![0.5; 1_000]],
             sample_rate: 0,
         };
         let (mut mixer, shared) = mixer(vec![unknown]);
-        assert_eq!(mixer.length(), 10);
+        assert_eq!(mixer.length(), 1_000);
         let mut out = vec![0.0f32; 4];
         already_playing(&mut mixer, &shared);
         mixer.fill(&mut out, 1);
@@ -833,5 +845,29 @@ mod tests {
         let mut out = vec![0.0f32; 512];
         mixer.fill(&mut out, 1);
         assert!(!shared.finished.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn looping_the_whole_clip_tapers_into_the_end() {
+        // Nothing follows the clip's end for the loop crossfade to fade out
+        // of, so the end tapers instead of stepping from its last sample to
+        // silence.
+        let (mut mixer, shared) = mixer(vec![clip(1.0, 1_000)]);
+        shared.position.store(500, Ordering::Relaxed);
+        already_playing(&mut mixer, &shared);
+        let mut out = vec![0.0f32; 1_000];
+        mixer.fill(&mut out, 1);
+        assert!(worst_step(&out) < 0.05, "a step of {}", worst_step(&out));
+        assert!(shared.playing.load(Ordering::Relaxed), "and it went round");
+    }
+
+    #[test]
+    fn playing_nothing_finishes_at_once() {
+        let (mut mixer, shared) = mixer(vec![clip(1.0, 0)]);
+        shared.playing.store(true, Ordering::Relaxed);
+        let mut out = vec![0.0f32; 8];
+        mixer.fill(&mut out, 1);
+        assert!(!shared.playing.load(Ordering::Relaxed));
+        assert!(shared.finished.load(Ordering::Relaxed));
     }
 }
