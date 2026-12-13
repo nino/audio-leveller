@@ -485,7 +485,10 @@ impl Decisions {
         if (at - if side == Side::Start { seg.start } else { seg.end }).abs() < 1e-6 {
             return Ok(());
         }
-        let mut trims = self.fitting_trims(analysis, group);
+        // Made on the trims as saved, so one set aside (for an analysis
+        // that put the words elsewhere) is kept for when they fit again.
+        let decision = self.groups.entry(group.id.clone()).or_default();
+        let trims = &mut decision.trims;
         let k = match trims.iter().position(|t| (t.member, t.from, t.to) == (member, from, to)) {
             Some(k) => k,
             None => {
@@ -497,8 +500,6 @@ impl Decisions {
             Side::Start => trims[k].start = Some(at),
             Side::End => trims[k].end = Some(at),
         }
-        let decision = self.groups.entry(group.id.clone()).or_default();
-        decision.trims = trims;
         decision.status = GroupStatus::Open;
         Ok(())
     }
@@ -536,30 +537,32 @@ impl Decisions {
         let (a_end, b_start) = (a.end + by, b.start + by);
         let (pa, pb) = (&analysis.passes[group.passes[a.member]], &analysis.passes[group.passes[b.member]]);
         let mid = |r: &crate::analysis::ReadWord| (r.start + r.end) / 2.0;
-        // The first word the take before no longer plays, or the first the
-        // take after now does: whichever take grew decides, and each keeps
-        // at least one word.
-        let split = if by > 0.0 {
-            (a.from + 1..b.to).find(|&w| pa.read(w).is_none_or(|r| mid(r) >= a_end))
+        // Words go only to the take that grew, and only those it read and
+        // now plays; each take keeps at least one word.
+        let mut split = a.to;
+        if by > 0.0 {
+            while split + 1 < b.to && pa.read(split).is_some_and(|r| mid(r) < a_end) {
+                split += 1;
+            }
         } else {
-            (a.from + 1..b.to).find(|&w| pb.read(w).is_some_and(|r| mid(r) >= b_start))
+            while split - 1 > a.from && pb.read(split - 1).is_some_and(|r| mid(r) >= b_start) {
+                split -= 1;
+            }
         }
-        .unwrap_or(b.to - 1)
-        .clamp(a.from + 1, b.to - 1);
-        let mut trims = self.fitting_trims(analysis, group);
+        let fitted = self.fitting_trims(analysis, group);
         let old = |t: &Trim, s: &CompSegment| (t.member, t.from, t.to) == (s.member, s.from, s.to);
-        let a_start = trims.iter().find(|t| old(t, &a)).and_then(|t| t.start);
-        let b_end = trims.iter().find(|t| old(t, &b)).and_then(|t| t.end);
-        trims.retain(|t| !old(t, &a) && !old(t, &b));
-        trims.push(Trim { member: a.member, from: a.from, to: split, start: a_start, end: Some(a_end) });
-        trims.push(Trim { member: b.member, from: split, to: b.to, start: Some(b_start), end: b_end });
+        let a_start = fitted.iter().find(|t| old(t, &a)).and_then(|t| t.start);
+        let b_end = fitted.iter().find(|t| old(t, &b)).and_then(|t| t.end);
         let mut owner = self.owner(group);
         for w in a.from..b.to {
             owner[w - group.from] = Some(if w < split { a.member } else { b.member });
         }
         self.set_owner(group, owner);
+        // The other trims stay as saved, set aside or not.
         let decision = self.groups.entry(group.id.clone()).or_default();
-        decision.trims = trims;
+        decision.trims.retain(|t| !old(t, &a) && !old(t, &b));
+        decision.trims.push(Trim { member: a.member, from: a.from, to: split, start: a_start, end: Some(a_end) });
+        decision.trims.push(Trim { member: b.member, from: split, to: b.to, start: Some(b_start), end: b_end });
         Ok(())
     }
 
@@ -1635,6 +1638,20 @@ mod tests {
         let back = d.comp_segments(&a, g);
         assert!((back[k].end - x.end).abs() < 1e-9 && (back[k + 1].start - y.start).abs() < 1e-9);
         assert_eq!(d.owner(g), g.suggested);
+
+        // However far it slides either way, every word goes to a take that
+        // read it, and no take drops out of the comp.
+        for by in [-5.0, -0.3, 0.3, 5.0] {
+            let mut d = Decisions::default();
+            d.slide(&a, g, x.member, x.from, x.to, by).unwrap();
+            let owner = d.owner(g);
+            for (i, m) in owner.iter().enumerate() {
+                if let Some(m) = m {
+                    assert!(a.passes[g.passes[*m]].read(g.from + i).is_some(), "by {by}: take {m} never read word {}", g.from + i);
+                }
+            }
+            assert_eq!(d.comp_segments(&a, g).len(), segs.len(), "by {by}");
+        }
     }
 
     #[test]

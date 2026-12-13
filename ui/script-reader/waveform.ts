@@ -47,6 +47,8 @@ export class Wave {
 
   /** The loudest byte in `from..to` seconds of the recording. */
   peak(from: number, to: number): number {
+    // Before the recording starts, as a take lane's run-up can be: silence.
+    if (to <= 0) return 0;
     const bytes = this.levels[0]!;
     let a = Math.max(0, Math.floor(from / WAVE_SEC));
     let b = Math.min(bytes.length, Math.max(a + 1, Math.ceil(to / WAVE_SEC - 1e-9)));

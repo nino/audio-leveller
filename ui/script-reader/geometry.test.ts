@@ -119,7 +119,7 @@ describe("takes under a comp", () => {
 
   test("a moment of a take is the word it was reading", () => {
     expect(laneWordAt(folder, 1, 11.5)).toBe(1);
-    expect(laneWordAt(folder, 1, 20)).toBe(2);
+    expect(laneWordAt(folder, 1, 20)).toBeNull();
     expect(laneWordAt(folder, 1, 5)).toBeNull();
   });
 

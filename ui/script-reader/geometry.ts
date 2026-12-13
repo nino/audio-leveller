@@ -42,8 +42,7 @@ export function audioAt(map: Placed[], edit: number): number {
 /** The stretches of the recording that play over `from..to` of the edit, room tone included. */
 export function sources(map: Placed[], from: number, to: number): [number, number][] {
   const out: [number, number][] = [];
-  const first = pieceAt(map, from);
-  for (let i = first ? map.indexOf(first) : 0; i >= 0 && i < map.length; i++) {
+  for (let i = Math.max(0, pieceIndex(map, from)); i < map.length; i++) {
     const p = map[i]!;
     if (p.at >= to) break;
     const a = Math.max(from, p.at);
@@ -54,7 +53,12 @@ export function sources(map: Placed[], from: number, to: number): [number, numbe
 }
 
 function pieceAt(map: Placed[], edit: number): Placed | undefined {
-  if (map.length === 0) return undefined;
+  return map[pieceIndex(map, edit)];
+}
+
+/** The index of the last piece that starts at or before `edit`, or -1 with no pieces. */
+function pieceIndex(map: Placed[], edit: number): number {
+  if (map.length === 0) return -1;
   let lo = 0;
   let hi = map.length - 1;
   // The last piece that starts at or before `edit`.
@@ -63,7 +67,7 @@ function pieceAt(map: Placed[], edit: number): Placed | undefined {
     if ((map[mid]?.at ?? 0) <= edit + 1e-9) lo = mid;
     else hi = mid - 1;
   }
-  return map[lo];
+  return lo;
 }
 
 export interface Axis {
@@ -256,16 +260,14 @@ export function laneSourceAt(spans: LaneSpan[], t: number): number | null {
   return span ? span.origin + (t - span.at) : null;
 }
 
-/** The word of the folder (counted from its first) a take was reading at a moment of the recording. */
+/**
+ * The word of the folder (counted from its first) a take was reading at a
+ * moment of the recording, the pause after it included; null outside them.
+ */
 export function laneWordAt(folder: TakeFolder, m: number, source: number): number | null {
   const reads = folder.lanes[m]?.reads ?? [];
-  let best: number | null = null;
-  for (let i = 0; i < reads.length; i++) {
-    const r = reads[i];
-    if (r && source >= r[0]) best = i;
-    if (r && source < r[1] && source >= r[0]) return i;
-  }
-  return best;
+  const i = reads.findIndex((r) => r !== null && source >= r[0] && source < r[1]);
+  return i < 0 ? null : i;
 }
 
 /** Changeovers in a comp: segment `k` meets segment `k + 1` with no audio between them. */

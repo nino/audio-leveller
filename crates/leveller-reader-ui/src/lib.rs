@@ -1125,7 +1125,8 @@ impl Model {
     /// it lands when let go.
     pub fn preview(&self, msg: Msg) -> Option<view::Preview> {
         let (Msg::Trim { group, .. } | Msg::Slide { group, .. }) = msg else { return None };
-        if self.is_working() {
+        // As `change` would refuse the edit itself.
+        if self.analysing() {
             return None;
         }
         let project = self.project.as_ref()?;

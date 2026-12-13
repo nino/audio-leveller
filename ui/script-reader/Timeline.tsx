@@ -28,7 +28,6 @@ import {
   laneSpans,
   laneWordAt,
   tickStep,
-  toEdit,
   wordPositions,
 } from "./geometry";
 import { currentPlayhead, onPlayhead, playheadOn, usePlayhead, useStable } from "./live";
@@ -127,24 +126,39 @@ function useCanvas(
 
 /**
  * A comp edge being dragged: the retake, the edit as it was when the drag
- * began, the moment of the recording that stays put on screen (the far side
- * of the segment from the edge, so the take being trimmed holds still and the
- * rest of the edit makes room), and the latest preview. `done` once let go,
- * until the edit it made arrives.
+ * began, the edge that stays put on screen (the far side of the segment from
+ * the edge dragged, so the take being trimmed holds still and the rest of the
+ * edit makes room), and the latest preview. `done` once let go, until the
+ * edit it made arrives.
  */
 interface Drag {
+  id: number;
   group: number;
   base: Placed[];
-  anchor: number;
+  /** The segment that holds still, and which of its edges. */
+  segment: number;
+  edge: "at" | "until";
+  /** Where that edge was in the edit when the drag began. */
+  was: number;
   preview: Preview | null;
   done: boolean;
 }
 
-/** What a folder needs to drag its edges: begun, moved, let go (with what to make, or nothing). */
+/**
+ * What a folder needs to drag its edges: begun (with the segment that holds
+ * still on screen, and which of its edges), moved, let go (with what to
+ * make, or nothing).
+ */
 export interface CompDrag {
-  start(group: number, anchor: number): void;
+  start(group: number, segment: number, edge: "at" | "until"): void;
   move(input: Input): void;
   end(input: Input | null): void;
+}
+
+/** Where the segment a drag holds still has its edge in a folder, if it has it. */
+function anchorIn(folder: TakeFolder | undefined, d: Drag): number | null {
+  const seg = folder?.segments[d.segment];
+  return seg ? seg[d.edge] : null;
 }
 
 /** The take lanes' height, kept between launches: how the person likes to see them, not part of any chapter. */
@@ -179,36 +193,44 @@ export function Timeline(props: Props) {
   editorMap.current = editor.map;
   const scaleRef = useRef(scale);
   scaleRef.current = scale;
+  const takesRef = useRef(editor.takes);
+  takesRef.current = editor.takes;
   // One preview asked for at a time, and only the latest move: the pointer
   // moves faster than the model answers on a long chapter.
-  const queue = useRef<{ busy: boolean; next: Input | null }>({ busy: false, next: null });
+  const queue = useRef<{ busy: boolean; next: { input: Input; id: number } | null }>({ busy: false, next: null });
   const ask = useCallback(() => {
     const q = queue.current;
-    const input = q.next;
+    const next = q.next;
     q.next = null;
-    if (!input) {
+    if (!next) {
       q.busy = false;
       return;
     }
     q.busy = true;
     shell
-      .preview(input)
+      .preview(next.input)
       .then((preview) => {
-        if (preview) setDrag((d) => (d && !d.done ? { ...d, preview } : d));
+        // Not for a drag let go since, nor for the next one.
+        if (preview) setDrag((d) => (d && !d.done && d.id === next.id ? { ...d, preview } : d));
       })
       .catch((error: unknown) => console.error(error))
       .finally(ask);
   }, []);
+  const drags = useRef(0);
   const compDrag = useMemo<CompDrag>(
     () => ({
-      start: (group, anchor) => {
+      start: (group, segment, edge) => {
+        const was = anchorIn(takesRef.current.find((f) => f.group === group), { segment, edge } as Drag);
+        if (was === null) return;
+        setDrag({ id: ++drags.current, group, base: editorMap.current, segment, edge, was, preview: null, done: false });
+      },
+      move: (input) => {
+        const d = dragRef.current;
+        if (!d) return;
         // Fitted to the window, the zoom would change with the edit's
         // length, and everything would move when it is let go.
         setZoom((z) => z ?? scaleRef.current);
-        setDrag({ group, base: editorMap.current, anchor, preview: null, done: false });
-      },
-      move: (input) => {
-        queue.current.next = input;
+        queue.current.next = { input, id: d.id };
         if (!queue.current.busy) ask();
       },
       end: (input) => {
@@ -232,9 +254,8 @@ export function Timeline(props: Props) {
   useLayoutEffect(() => {
     const d = dragRef.current;
     if (!d?.done || editor.map === d.base) return;
-    const was = toEdit(d.base, d.anchor);
-    const now = toEdit(editor.map, d.anchor);
-    if (was !== null && now !== null) setLeft(l + now - was);
+    const now = anchorIn(editor.takes.find((f) => f.group === d.group), d);
+    if (now !== null) setLeft(l + now - d.was);
     setDrag(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editor.map]);
@@ -257,10 +278,8 @@ export function Timeline(props: Props) {
     [preview, axis, editor.hear, editor.duration],
   );
   const shift = (() => {
-    if (!drag || !preview) return 0;
-    const was = toEdit(drag.base, drag.anchor);
-    const now = toEdit(preview.map, drag.anchor);
-    return was === null || now === null ? 0 : now - was;
+    const now = drag && preview ? anchorIn(preview.folder, drag) : null;
+    return drag && now !== null ? now - drag.was : 0;
   })();
   const lv = l + shift;
   const shownPositions = useMemo(
@@ -421,6 +440,7 @@ export function Timeline(props: Props) {
             onTakeHeight={setTakeHeight}
             onTakeHeightDone={saveTakeHeight}
             drag={compDrag}
+            dragging={drag?.group ?? null}
             onFocus={focus}
             send={send}
           />
@@ -684,6 +704,8 @@ const Takes = memo(function Takes(props: {
   onTakeHeight: (h: number) => void;
   onTakeHeightDone: () => void;
   drag: CompDrag;
+  /** The retake an edge of which is being dragged, which stays open however narrow it gets. */
+  dragging: number | null;
   onFocus: (a: number, b: number) => void;
   send: Send;
 }) {
@@ -695,7 +717,7 @@ const Takes = memo(function Takes(props: {
   });
   const open = (f: TakeFolder) => {
     const s = folderSpan(f);
-    return s !== null && (s[1] - s[0]) * scale >= MIN_FOLDER_PX;
+    return s !== null && (f.group === props.dragging || (s[1] - s[0]) * scale >= MIN_FOLDER_PX);
   };
   const rows = Math.max(0, ...visible.filter(open).map((f) => f.lanes.length));
   const resize = useRef<{ y: number; h: number } | null>(null);
@@ -834,7 +856,7 @@ function Folder(props: {
           moved={segs[k]!.until}
           onStart={() => {
             const a = segs[k]!;
-            drag.start(folder.group, a.start);
+            drag.start(folder.group, k, "at");
             return (dt) => ({ kind: "slide", group: folder.group, member: a.member, from: a.from, to: a.to, by: dt });
           }}
           drag={drag}
@@ -856,7 +878,7 @@ function Folder(props: {
               moved={at}
               onStart={() => {
                 const was = side === "start" ? seg.start : seg.end;
-                drag.start(folder.group, side === "start" ? seg.end : seg.start);
+                drag.start(folder.group, k, side === "start" ? "until" : "at");
                 return (dt) => ({ kind: "trim", group: folder.group, member: seg.member, from: seg.from, to: seg.to, side, at: was + dt });
               }}
               drag={drag}
@@ -894,6 +916,15 @@ function Handle(props: {
     setHeld(null);
     drag.end(make);
   };
+  // Gone mid-drag (its retake was closed, say): the drag ends, unmade.
+  const end = useRef(drag.end);
+  end.current = drag.end;
+  useEffect(
+    () => () => {
+      if (live.current) end.current(null);
+    },
+    [],
+  );
   const shown = held ? props.moved - held.from : 0;
   return (
     <div
