@@ -150,7 +150,8 @@ interface Drag {
  * make, or nothing).
  */
 export interface CompDrag {
-  start(group: number, segment: number, edge: "at" | "until"): void;
+  /** False when it cannot start yet: the last drag's edit has not arrived. */
+  start(group: number, segment: number, edge: "at" | "until", was: number): boolean;
   move(input: Input): void;
   end(input: Input | null): void;
 }
@@ -193,8 +194,6 @@ export function Timeline(props: Props) {
   editorMap.current = editor.map;
   const scaleRef = useRef(scale);
   scaleRef.current = scale;
-  const takesRef = useRef(editor.takes);
-  takesRef.current = editor.takes;
   // One preview asked for at a time, and only the latest move: the pointer
   // moves faster than the model answers on a long chapter.
   const queue = useRef<{ busy: boolean; next: { input: Input; id: number } | null }>({ busy: false, next: null });
@@ -219,10 +218,12 @@ export function Timeline(props: Props) {
   const drags = useRef(0);
   const compDrag = useMemo<CompDrag>(
     () => ({
-      start: (group, segment, edge) => {
-        const was = anchorIn(takesRef.current.find((f) => f.group === group), { segment, edge } as Drag);
-        if (was === null) return;
+      start: (group, segment, edge, was) => {
+        // Until the last drag's edit arrives, the timeline is still drawn
+        // from its preview, and a new drag would measure from that.
+        if (dragRef.current?.done) return false;
         setDrag({ id: ++drags.current, group, base: editorMap.current, segment, edge, was, preview: null, done: false });
+        return true;
       },
       move: (input) => {
         const d = dragRef.current;
@@ -238,6 +239,7 @@ export function Timeline(props: Props) {
         const d = dragRef.current;
         if (!input || !d) {
           setDrag(null);
+          if (input) send(input);
           return;
         }
         send(input);
@@ -856,7 +858,7 @@ function Folder(props: {
           moved={segs[k]!.until}
           onStart={() => {
             const a = segs[k]!;
-            drag.start(folder.group, k, "at");
+            if (!drag.start(folder.group, k, "at", a.at)) return null;
             return (dt) => ({ kind: "slide", group: folder.group, member: a.member, from: a.from, to: a.to, by: dt });
           }}
           drag={drag}
@@ -878,7 +880,8 @@ function Folder(props: {
               moved={at}
               onStart={() => {
                 const was = side === "start" ? seg.start : seg.end;
-                drag.start(folder.group, k, side === "start" ? "until" : "at");
+                const still = side === "start" ? "until" : "at";
+                if (!drag.start(folder.group, k, still, seg[still])) return null;
                 return (dt) => ({ kind: "trim", group: folder.group, member: seg.member, from: seg.from, to: seg.to, side, at: was + dt });
               }}
               drag={drag}
@@ -902,7 +905,8 @@ function Handle(props: {
   title: string;
   scale: number;
   moved: number;
-  onStart: () => (dt: number) => Input;
+  /** What a move of so many seconds makes, or null if the drag cannot start. */
+  onStart: () => ((dt: number) => Input) | null;
   drag: CompDrag;
 }) {
   const { scale, drag } = props;
@@ -934,9 +938,11 @@ function Handle(props: {
       onPointerDown={(e) => {
         if (e.button !== 0) return;
         e.stopPropagation();
+        const make = props.onStart();
+        if (!make) return;
         e.currentTarget.setPointerCapture(e.pointerId);
         live.current = true;
-        setHeld({ x0: e.clientX, from: props.moved, make: props.onStart(), dt: 0 });
+        setHeld({ x0: e.clientX, from: props.moved, make, dt: 0 });
       }}
       onPointerMove={(e) => {
         if (!held) return;

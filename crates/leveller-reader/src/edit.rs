@@ -485,21 +485,22 @@ impl Decisions {
         if (at - if side == Side::Start { seg.start } else { seg.end }).abs() < 1e-6 {
             return Ok(());
         }
-        // Made on the trims as saved, so one set aside (for an analysis
-        // that put the words elsewhere) is kept for when they fit again.
-        let decision = self.groups.entry(group.id.clone()).or_default();
-        let trims = &mut decision.trims;
-        let k = match trims.iter().position(|t| (t.member, t.from, t.to) == (member, from, to)) {
-            Some(k) => k,
-            None => {
-                trims.push(Trim { member, from, to, start: None, end: None });
-                trims.len() - 1
-            }
-        };
+        // Made from the trim as it plays, so an edge of it set aside (for an
+        // analysis that put the words elsewhere) does not come back with
+        // the edge the person moved; the other segments' trims stay as
+        // saved, set aside or not.
+        let mut trim = self
+            .fitting_trims(analysis, group)
+            .into_iter()
+            .find(|t| (t.member, t.from, t.to) == (member, from, to))
+            .unwrap_or(Trim { member, from, to, start: None, end: None });
         match side {
-            Side::Start => trims[k].start = Some(at),
-            Side::End => trims[k].end = Some(at),
+            Side::Start => trim.start = Some(at),
+            Side::End => trim.end = Some(at),
         }
+        let decision = self.groups.entry(group.id.clone()).or_default();
+        decision.trims.retain(|t| (t.member, t.from, t.to) != (member, from, to));
+        decision.trims.push(trim);
         decision.status = GroupStatus::Open;
         Ok(())
     }
@@ -558,7 +559,8 @@ impl Decisions {
             owner[w - group.from] = Some(if w < split { a.member } else { b.member });
         }
         self.set_owner(group, owner);
-        // The other trims stay as saved, set aside or not.
+        // As in `trim`, the two segments' trims are made from how they
+        // play; the other segments' stay as saved, set aside or not.
         let decision = self.groups.entry(group.id.clone()).or_default();
         decision.trims.retain(|t| !old(t, &a) && !old(t, &b));
         decision.trims.push(Trim { member: a.member, from: a.from, to: split, start: a_start, end: Some(a_end) });

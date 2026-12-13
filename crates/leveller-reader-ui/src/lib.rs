@@ -1125,7 +1125,9 @@ impl Model {
     /// it lands when let go.
     pub fn preview(&self, msg: Msg) -> Option<view::Preview> {
         let (Msg::Trim { group, .. } | Msg::Slide { group, .. }) = msg else { return None };
-        // As `change` would refuse the edit itself.
+        // Refused while the analysis runs, as `change` refuses the edit
+        // itself then: a preview of an edit that cannot be made would show
+        // the person something that will not happen.
         if self.analysing() {
             return None;
         }
