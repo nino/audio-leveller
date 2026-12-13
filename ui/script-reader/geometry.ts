@@ -8,10 +8,7 @@
  * drawn goes through.
  */
 
-import type { EditorView, Placed, WordView } from "./ipc";
-
-/** Seconds of audio per peak in the envelope; `ENVELOPE_SEC` in the model. */
-export const ENVELOPE_SEC = 0.01;
+import type { EditorView, Placed, Segment, TakeFolder, WordView } from "./ipc";
 
 /**
  * Where a moment of the recording is in the edit, or null if the edit leaves
@@ -42,6 +39,20 @@ export function audioAt(map: Placed[], edit: number): number {
   return p ? p.start + Math.min(Math.max(edit - p.at, 0), p.end - p.start) : edit;
 }
 
+/** The stretches of the recording that play over `from..to` of the edit, room tone included. */
+export function sources(map: Placed[], from: number, to: number): [number, number][] {
+  const out: [number, number][] = [];
+  const first = pieceAt(map, from);
+  for (let i = first ? map.indexOf(first) : 0; i >= 0 && i < map.length; i++) {
+    const p = map[i]!;
+    if (p.at >= to) break;
+    const a = Math.max(from, p.at);
+    const b = Math.min(to, p.at + p.end - p.start);
+    if (b > a) out.push([p.start + a - p.at, p.start + b - p.at]);
+  }
+  return out;
+}
+
 function pieceAt(map: Placed[], edit: number): Placed | undefined {
   if (map.length === 0) return undefined;
   let lo = 0;
@@ -64,6 +75,8 @@ export interface Axis {
   toSource(t: number): number;
   /** Where the sound at a time on this axis comes from in the recording. */
   audioAt(t: number): number;
+  /** The stretches of the recording heard over `from..to` of this axis, room tone included. */
+  sources(from: number, to: number): [number, number][];
   /** Where the edit joins two pieces, on this axis. */
   joins: number[];
   /** The pauses the person added, on this axis. */
@@ -78,6 +91,7 @@ export function axisOf(editor: Pick<EditorView, "hear" | "map" | "duration" | "e
       toAxis: (s) => s,
       toSource: (t) => t,
       audioAt: (t) => t,
+      sources: (from, to) => [[from, to]],
       joins: [],
       fills: [],
     };
@@ -102,6 +116,7 @@ export function axisOf(editor: Pick<EditorView, "hear" | "map" | "duration" | "e
     toAxis: (s) => toEdit(map, s),
     toSource: (t) => toSource(map, t),
     audioAt: (t) => audioAt(map, t),
+    sources: (from, to) => sources(map, from, to),
     joins,
     fills,
   };
@@ -118,32 +133,6 @@ export function nearestOnAxis(axis: Axis, map: Placed[], source: number): number
   let best: Placed | null = null;
   for (const p of map) if (p.start >= source && (!best || p.start < best.start)) best = p;
   return best ? best.at : axis.duration;
-}
-
-/** The loudest peak, 0 to 255, in `from..to` of the recording. */
-export function peakIn(envelope: Uint8Array, from: number, to: number): number {
-  const a = Math.max(0, Math.floor(from / ENVELOPE_SEC));
-  const b = Math.min(envelope.length, Math.max(a + 1, Math.ceil(to / ENVELOPE_SEC)));
-  let peak = 0;
-  for (let i = a; i < b; i++) peak = Math.max(peak, envelope[i] ?? 0);
-  return peak;
-}
-
-/**
- * The loudest peak in `from..to` of the axis. A stretch of the edit can come
- * from several places in the recording, so it is sampled through the map at
- * the envelope's own resolution rather than mapped as one range.
- */
-export function peakOnAxis(envelope: Uint8Array, axis: Axis, from: number, to: number): number {
-  if (!axis.edit) return peakIn(envelope, from, to);
-  const n = Math.max(1, Math.ceil((to - from) / ENVELOPE_SEC));
-  const step = (to - from) / n;
-  let peak = 0;
-  for (let k = 0; k < n; k++) {
-    const s = axis.audioAt(from + (k + 0.5) * step);
-    peak = Math.max(peak, envelope[Math.floor(s / ENVELOPE_SEC)] ?? 0);
-  }
-  return peak;
 }
 
 /** Each word's kept reading on the axis, or null where it has none there. */
@@ -203,4 +192,89 @@ export function wordsRange(positions: ([number, number] | null)[], a: number, b:
 export function tickStep(pxPerSec: number, minPx = 70): number {
   const steps = [0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1800];
   return steps.find((s) => s * pxPerSec >= minPx) ?? 3600;
+}
+
+/**
+ * A stretch of the edit where one take of a retake is drawn: `origin` is the
+ * moment of the recording drawn at `at`, and the take's audio runs on from
+ * there at its own pace. `owned` when the comp plays it there.
+ */
+export interface LaneSpan {
+  at: number;
+  until: number;
+  origin: number;
+  owned: boolean;
+}
+
+/** How much of each take is shown before and after its comp, to trim into. */
+export const LANE_PAD = 0.5;
+
+/**
+ * Where each take of a retake is drawn under the comp, lane by lane.
+ *
+ * Each take is drawn at its own pace, never stretched, so a pixel is the
+ * same length of audio in every take and in the edit above; an edge dragged
+ * so many pixels moves that much audio. Under each segment of the comp, the
+ * take that plays it is drawn where it plays, and each other take is lined
+ * up on its own reading of the first word they share, so the takes can be
+ * compared word for word. Before the comp and after it each lane carries on
+ * the way it was lined up, so what an edge can reveal is in view.
+ */
+export function laneSpans(folder: TakeFolder, pad = LANE_PAD): LaneSpan[][] {
+  const segs = [...folder.segments].sort((a, b) => a.at - b.at);
+  return folder.lanes.map((lane, m) => {
+    const out: LaneSpan[] = [];
+    segs.forEach((s, k) => {
+      const origin = originIn(folder, s, m);
+      if (origin === null) return;
+      const until = s.until;
+      if (k === 0) out.push({ at: s.at - pad, until: s.at, origin: origin - pad, owned: false });
+      out.push({ at: s.at, until, origin, owned: s.member === lane.member });
+      if (k === segs.length - 1) out.push({ at: until, until: until + pad, origin: origin + (until - s.at), owned: false });
+    });
+    return out;
+  });
+}
+
+/** The moment of take `m` drawn where segment `s` starts in the edit, or null if it read none of its words. */
+function originIn(folder: TakeFolder, s: Segment, m: number): number | null {
+  const lane = folder.lanes[m]!;
+  if (lane.member === s.member) return s.start;
+  const owner = folder.lanes.find((l) => l.member === s.member);
+  for (let w = s.from; w < s.to; w++) {
+    const mine = lane.reads[w - folder.from];
+    const theirs = owner?.reads[w - folder.from];
+    if (mine && theirs) return mine[0] - (theirs[0] - s.start);
+  }
+  return null;
+}
+
+/** The moment of the recording a lane plays at a time of the edit, if the lane is drawn there. */
+export function laneSourceAt(spans: LaneSpan[], t: number): number | null {
+  // At a changeover, the span that starts there.
+  const span = spans.find((x) => t >= x.at && t < x.until) ?? spans.find((x) => t === x.until);
+  return span ? span.origin + (t - span.at) : null;
+}
+
+/** The word of the folder (counted from its first) a take was reading at a moment of the recording. */
+export function laneWordAt(folder: TakeFolder, m: number, source: number): number | null {
+  const reads = folder.lanes[m]?.reads ?? [];
+  let best: number | null = null;
+  for (let i = 0; i < reads.length; i++) {
+    const r = reads[i];
+    if (r && source >= r[0]) best = i;
+    if (r && source < r[1] && source >= r[0]) return i;
+  }
+  return best;
+}
+
+/** Changeovers in a comp: segment `k` meets segment `k + 1` with no audio between them. */
+export function changeovers(folder: TakeFolder): number[] {
+  const segs = folder.segments;
+  const out: number[] = [];
+  for (let k = 0; k + 1 < segs.length; k++) {
+    const [a, b] = [segs[k]!, segs[k + 1]!];
+    if (b.from === a.to && b.stretch === a.stretch) out.push(k);
+  }
+  return out;
 }

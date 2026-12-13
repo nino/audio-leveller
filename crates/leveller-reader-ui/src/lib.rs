@@ -17,7 +17,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use leveller_io::reader::{PauseSettings, Phase, Project, Recent, Settings};
+use leveller_io::reader::{PauseSettings, Phase, Project, Recent, Settings, Waveform};
 use leveller_model::transcriber::{TranscriberSpec, WAV2VEC2_READING, transcriber};
 use leveller_reader::analysis::{Class, Kind, Overrides, Said};
 use leveller_reader::edit::{self, Decisions, EditMap, GroupStatus, Pause, Piece, Resolution, Side};
@@ -25,7 +25,7 @@ use leveller_reader::script::ScriptDoc;
 use serde::Serialize;
 
 mod view;
-pub use view::{Input, View};
+pub use view::{Input, Preview, View};
 
 /// The open divergences like `id`, itself among them: the same kind, and the
 /// same words in the script and heard once case and punctuation are set
@@ -362,6 +362,10 @@ pub enum Msg {
     /// Move one edge of a comp's segment (member `member`'s words
     /// `from..to`) to `at` seconds of the recording.
     Trim { group: usize, member: usize, from: usize, to: usize, side: Side, at: f64 },
+    /// Slide the changeover after member `member`'s segment of words
+    /// `from..to` by `by` seconds.
+    Slide { group: usize, member: usize, from: usize, to: usize, by: f64 },
+    SetWaveform(Waveform),
     ResetGroup(usize),
     SetGroupStatus { group: usize, status: GroupStatus },
     Hear(Hear),
@@ -949,15 +953,22 @@ impl Model {
                     }
                 }
             }),
-            Msg::Trim { group, member, from, to, side, at } => self.with_group(group, |p, g, notice| {
-                match p.decisions.trim(&p.analysis, &p.analysis.groups[g], member, from, to, side, at) {
+            Msg::Trim { group, .. } | Msg::Slide { group, .. } => {
+                self.with_group(group, |p, g, notice| match comp_edit(&mut p.decisions, &p.analysis, g, &msg) {
                     Ok(()) => true,
                     Err(why) => {
                         *notice = Some(why);
                         false
                     }
+                })
+            }
+            Msg::SetWaveform(waveform) => {
+                if self.settings.waveform == waveform {
+                    return None;
                 }
-            }),
+                self.settings.waveform = waveform;
+                Some(Effect::SaveSettings(self.settings.clone()))
+            }
             Msg::ResetGroup(group) => self.with_group(group, |p, g, _| {
                 p.decisions.reset(&p.analysis.groups[g]);
                 true
@@ -1106,6 +1117,23 @@ impl Model {
         self.project = Some(project);
         self.selected = None;
         self.refresh_edit();
+    }
+
+    /// The edit, and the retake's take folder, as they would be after a
+    /// trim or a slide, without making it: what the timeline draws while an
+    /// edge is dragged, so it moves with the pointer and is already where
+    /// it lands when let go.
+    pub fn preview(&self, msg: Msg) -> Option<view::Preview> {
+        let (Msg::Trim { group, .. } | Msg::Slide { group, .. }) = msg else { return None };
+        if self.is_working() {
+            return None;
+        }
+        let project = self.project.as_ref()?;
+        let doc = self.doc.as_ref()?;
+        project.analysis.groups.get(group)?;
+        let mut decisions = project.decisions.clone();
+        comp_edit(&mut decisions, &project.analysis, group, &msg).ok()?;
+        Some(view::preview(&project.analysis, &decisions, doc, group))
     }
 
     /// Work the edit out again from the decisions.
@@ -1484,3 +1512,14 @@ pub(crate) fn suggestion_order(p: &Project, words: usize, hidden: &BTreeSet<Clas
 
 #[cfg(test)]
 mod tests;
+
+/// Make a trim or a slide of a comp, the same way for the edit and for its
+/// preview.
+fn comp_edit(decisions: &mut Decisions, analysis: &leveller_reader::analysis::Analysis, g: usize, msg: &Msg) -> Result<(), String> {
+    let group = &analysis.groups[g];
+    match *msg {
+        Msg::Trim { member, from, to, side, at, .. } => decisions.trim(analysis, group, member, from, to, side, at),
+        Msg::Slide { member, from, to, by, .. } => decisions.slide(analysis, group, member, from, to, by),
+        _ => Ok(()),
+    }
+}

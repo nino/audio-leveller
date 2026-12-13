@@ -35,6 +35,7 @@ import { currentPlayhead, onPlayhead, playheadOn, usePlayhead, useStable, type P
 import { classColor, formatDuration, formatTime, pluralize } from "./format";
 import { axisOf, nearestOnAxis, wordAt, wordPositions, wordsRange, type Axis } from "./geometry";
 import { folderSpan, Timeline, type Reveal, type Selection } from "./Timeline";
+import { Wave } from "./waveform";
 
 interface Props {
   view: View;
@@ -42,9 +43,9 @@ interface Props {
   send: Send;
 }
 
-/** The recording's peaks, fetched again whenever the shell has new ones. */
-function useEnvelope(recording: string | null, count: number): Uint8Array | null {
-  const [envelope, setEnvelope] = useState<Uint8Array | null>(null);
+/** The recording's waveform, fetched again whenever the shell has a new one. */
+function useEnvelope(recording: string | null, count: number): Wave | null {
+  const [envelope, setEnvelope] = useState<Wave | null>(null);
   useEffect(() => {
     if (count === 0) {
       setEnvelope(null);
@@ -53,7 +54,7 @@ function useEnvelope(recording: string | null, count: number): Uint8Array | null
     let live = true;
     shell
       .envelope()
-      .then((bytes) => live && setEnvelope(bytes))
+      .then((bytes) => live && setEnvelope(bytes.length > 0 ? new Wave(bytes) : null))
       .catch((error: unknown) => console.error(error));
     return () => {
       live = false;
@@ -356,6 +357,7 @@ export function Editor({ view, editor, send }: Props) {
         editor={editor}
         axis={axis}
         envelope={envelope}
+        waveform={view.waveform}
         positions={positions}
         cursor={cursor}
         selection={selection}

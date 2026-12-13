@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { columnAt, formatBytes, formatDuration, formatOpened, formatTime, passHue } from "./format";
+import { formatBytes, formatDuration, formatOpened, formatTime, passHue } from "./format";
 
 describe("formatTime", () => {
   test("keeps tenths under an hour and drops them over it", () => {
@@ -28,14 +28,6 @@ test("a chapter's last opening reads as a day", () => {
   expect(formatOpened(at(5, 23), now)).toBe("yesterday");
   expect(formatOpened(at(2), now)).toBe("Wednesday");
   expect(formatOpened(new Date(2026, 10, 20).getTime() / 1000, now)).toBe("20 Nov 2026");
-});
-
-test("columnAt finds the take column under a time", () => {
-  const columns: ([number, number] | null)[] = [[1, 2], null, [2, 3.5]];
-  expect(columnAt(columns, 1.5)).toBe(0);
-  expect(columnAt(columns, 2)).toBe(2);
-  expect(columnAt(columns, 3.5)).toBe(null);
-  expect(columnAt(columns, 0.5)).toBe(null);
 });
 
 test("a download's size reads in megabytes, then gigabytes", () => {

@@ -1,6 +1,6 @@
 /**
- * The settings window: which speech model transcribes a check, and the
- * models themselves, to download or remove.
+ * The settings window: which speech model transcribes a check, the models
+ * themselves, to download or remove, and how waveforms are drawn.
  *
  * A window of its own, as a Mac app's settings are, opened from the
  * application menu or with ⌘,. It draws the same `View` as the main window
@@ -10,7 +10,7 @@
 
 import { useEffect, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import type { ModelView } from "./ipc";
+import type { ModelView, Waveform } from "./ipc";
 import { useShell, type Send, TitleBar } from "./App";
 import { formatBytes } from "./format";
 
@@ -30,10 +30,30 @@ export function SettingsWindow() {
         <div className="panel glass model-list" role="radiogroup" aria-label="Transcription model">
           {view?.models.map((m) => <ModelRow key={m.id} model={m} send={send} busy={view.status.kind === "working"} />)}
         </div>
+        <h2>Waveform scale</h2>
+        <div className="panel glass waveform-scales" role="radiogroup" aria-label="Waveform scale">
+          {SCALES.map(([id, name]) => (
+            <label key={id}>
+              <input
+                type="radio"
+                name="waveform"
+                checked={view?.waveform === id}
+                onChange={() => send({ kind: "setWaveform", waveform: id })}
+              />
+              {name}
+            </label>
+          ))}
+        </div>
       </div>
     </div>
   );
 }
+
+const SCALES: [Waveform, string][] = [
+  ["linear", "Linear"],
+  ["squareRoot", "Square root"],
+  ["decibels", "Logarithmic (dB)"],
+];
 
 function ModelRow({ model: m, send, busy }: { model: ModelView; send: Send; busy: boolean }) {
   const installed = m.state === "installed";

@@ -11,8 +11,8 @@
 //! on whichever timeline is shown with it; a time the frontend sends back is
 //! on that timeline, and the model maps it to the recording.
 
-use leveller_io::reader::{PauseSettings, Project};
-use leveller_reader::analysis::{Class, Divergence, Kind};
+use leveller_io::reader::{PauseSettings, Project, Waveform};
+use leveller_reader::analysis::{Analysis, Class, Divergence, Kind};
 use leveller_reader::edit::{self, EditMap, GroupStatus, Placed, PunchItem, Resolution, Side};
 use leveller_reader::script::ScriptDoc;
 use serde::{Deserialize, Serialize};
@@ -47,6 +47,8 @@ pub struct View {
     pub drag_over: bool,
     pub chapters: Vec<Chapter>,
     pub editor: Option<EditorView>,
+    /// How waveforms are drawn, in every window.
+    pub waveform: Waveform,
 }
 
 /// A speech model, as the settings window lists it.
@@ -285,6 +287,29 @@ pub struct SegmentView {
     /// Where it starts and ends in the edit.
     pub at: f64,
     pub until: f64,
+    /// Which stretch of the group it was read in: two segments meet at a
+    /// changeover only within one.
+    pub stretch: usize,
+}
+
+/// The edit and one retake's folder as a trim or a slide being dragged
+/// would leave them.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Preview {
+    pub map: Vec<Placed>,
+    pub edit_duration: f64,
+    pub folder: TakeFolder,
+}
+
+pub(crate) fn preview(a: &Analysis, d: &edit::Decisions, doc: &ScriptDoc, group: usize) -> Preview {
+    let map = EditMap::new(&d.pieces(a));
+    let owners = d.owners(a, doc.words.len());
+    Preview {
+        edit_duration: map.duration(),
+        folder: take_folder(a, d, doc, &map, &owners, group),
+        map: map.placed,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -344,6 +369,8 @@ pub enum Input {
     TakeAll { group: usize, member: usize },
     Nudge { group: usize, at: usize, direction: i32 },
     Trim { group: usize, member: usize, from: usize, to: usize, side: Side, at: f64 },
+    Slide { group: usize, member: usize, from: usize, to: usize, by: f64 },
+    SetWaveform { waveform: Waveform },
     AskSaid { from: f64, to: f64 },
     AskSaidAt { id: String },
     Said { text: String },
@@ -397,6 +424,8 @@ impl From<Input> for Msg {
             Input::TakeAll { group, member } => Msg::TakeAll { group, member },
             Input::Nudge { group, at, direction } => Msg::Nudge { group, at, direction },
             Input::Trim { group, member, from, to, side, at } => Msg::Trim { group, member, from, to, side, at },
+            Input::Slide { group, member, from, to, by } => Msg::Slide { group, member, from, to, by },
+            Input::SetWaveform { waveform } => Msg::SetWaveform(waveform),
             Input::AskSaid { from, to } => Msg::AskSaid { from, to },
             Input::AskSaidAt { id } => Msg::AskSaidAt(id),
             Input::Said { text } => Msg::Said(text),
@@ -468,6 +497,7 @@ pub(crate) fn build(model: &Model) -> View {
         script: model.script.clone(),
         model_installed: model.ready_transcriber().is_some(),
         models: models(model),
+        waveform: model.settings.waveform,
         has_project: model.project.is_some(),
         status: match &model.status {
             Status::Idle => StatusView::Idle,
@@ -802,110 +832,109 @@ fn pauses(words: &mut [WordView], p: &Project, pauses: &[edit::Pause]) {
 }
 
 fn takes(p: &Project, doc: &ScriptDoc, map: &EditMap, owners: &[Option<usize>]) -> Vec<TakeFolder> {
-    let a = &p.analysis;
-    let d = &p.decisions;
-    a.groups
+    (0..p.analysis.groups.len()).map(|k| take_folder(&p.analysis, &p.decisions, doc, map, owners, k)).collect()
+}
+
+/// Retake `k`'s takes, lined up under its comp.
+fn take_folder(a: &Analysis, d: &edit::Decisions, doc: &ScriptDoc, map: &EditMap, owners: &[Option<usize>], k: usize) -> TakeFolder {
+    let g = &a.groups[k];
+    let status = d.status(g);
+    let owner = d.owner(g);
+    let comped = status != GroupStatus::Rejected;
+    // Each comp word fills the edit from where it starts to where
+    // the next one does, so the columns tile the comp with its
+    // pauses, and a take drawn into them keeps its own pauses too.
+    let starts: Vec<Option<f64>> = (g.from..g.to)
+        .map(|w| {
+            let r = owners[w].and_then(|o| a.passes[o].read(w))?;
+            map.to_edit(r.start)
+        })
+        .collect();
+    let columns: Vec<Option<(f64, f64)>> = (g.from..g.to)
+        .enumerate()
+        .map(|(i, w)| {
+            if !comped {
+                return None;
+            }
+            let start = starts[i]?;
+            let r = owners[w].and_then(|o| a.passes[o].read(w))?;
+            let end = starts.get(i + 1).copied().flatten().filter(|&e| e > start).or_else(|| map.to_edit(r.end))?;
+            Some((start, end.max(start + 0.01)))
+        })
+        .collect();
+    let lanes = g
+        .passes
         .iter()
         .enumerate()
-        .map(|(k, g)| {
-            let status = d.status(g);
-            let owner = d.owner(g);
-            let comped = status != GroupStatus::Rejected;
-            // Each comp word fills the edit from where it starts to where
-            // the next one does, so the columns tile the comp with its
-            // pauses, and a take drawn into them keeps its own pauses too.
-            let starts: Vec<Option<f64>> = (g.from..g.to)
-                .map(|w| {
-                    let r = owners[w].and_then(|o| a.passes[o].read(w))?;
-                    map.to_edit(r.start)
-                })
-                .collect();
-            let columns: Vec<Option<(f64, f64)>> = (g.from..g.to)
-                .enumerate()
-                .map(|(i, w)| {
-                    if !comped {
-                        return None;
-                    }
-                    let start = starts[i]?;
-                    let r = owners[w].and_then(|o| a.passes[o].read(w))?;
-                    let end = starts.get(i + 1).copied().flatten().filter(|&e| e > start).or_else(|| map.to_edit(r.end))?;
-                    Some((start, end.max(start + 0.01)))
-                })
-                .collect();
-            let lanes = g
-                .passes
-                .iter()
-                .enumerate()
-                .map(|(m, &pk)| {
-                    let pass = &a.passes[pk];
-                    TakeLane {
-                        member: m,
-                        number: pass.number,
-                        reads: (g.from..g.to)
-                            .map(|w| {
-                                let r = pass.read(w)?;
-                                let next = pass.read(w + 1).map(|n| n.start).filter(|&n| n > r.end);
-                                Some((r.start, next.unwrap_or(r.end + r.gap_after.min(0.3))))
-                            })
-                            .collect(),
-                        misread: a
-                            .divergences
-                            .iter()
-                            .filter(|x| x.pass == pk && x.kind != Kind::Insertion && x.from >= g.from && x.from < g.to)
-                            .flat_map(|x| x.from..x.to.max(x.from + 1))
-                            .collect(),
-                        truncated: pass.truncated,
-                        level_offset_db: pass.level_offset_db,
-                    }
-                })
-                .collect();
-            let segments = if comped {
-                d.comp_segments(a, g)
-                    .into_iter()
-                    .map(|s| SegmentView {
-                        member: s.member,
-                        from: s.from,
-                        to: s.to,
-                        start: s.start,
-                        end: s.end,
-                        reach: s.reach,
-                        trimmed_start: s.trimmed_start,
-                        trimmed_end: s.trimmed_end,
-                        at: edit_time_near(map, s.start),
-                        until: edit_time_near(map, s.end),
+        .map(|(m, &pk)| {
+            let pass = &a.passes[pk];
+            TakeLane {
+                member: m,
+                number: pass.number,
+                reads: (g.from..g.to)
+                    .map(|w| {
+                        let r = pass.read(w)?;
+                        let next = pass.read(w + 1).map(|n| n.start).filter(|&n| n > r.end);
+                        Some((r.start, next.unwrap_or(r.end + r.gap_after.min(0.3))))
                     })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            let joins = (1..owner.len())
-                .filter(|&i| matches!((owner[i - 1], owner[i]), (Some(x), Some(y)) if x != y))
-                .map(|i| g.from + i)
-                .collect();
-            let at = starts.iter().flatten().copied().fold(f64::INFINITY, f64::min);
-            let at = if at.is_finite() {
-                at
-            } else {
-                edit::group_region(a, g).map_or(0.0, |(s, _)| edit_time_near(map, s))
-            };
-            TakeFolder {
-                group: k,
-                id: g.id.clone(),
-                status,
-                label: short(doc, g.from, g.to),
-                from: g.from,
-                to: g.to,
-                at,
-                columns,
-                lanes,
-                owner,
-                suggested: g.suggested.clone(),
-                joins,
-                segments,
-                doubtful: g.doubtful,
+                    .collect(),
+                misread: a
+                    .divergences
+                    .iter()
+                    .filter(|x| x.pass == pk && x.kind != Kind::Insertion && x.from >= g.from && x.from < g.to)
+                    .flat_map(|x| x.from..x.to.max(x.from + 1))
+                    .collect(),
+                truncated: pass.truncated,
+                level_offset_db: pass.level_offset_db,
             }
         })
-        .collect()
+        .collect();
+    let segments = if comped {
+        d.comp_segments(a, g)
+            .into_iter()
+            .map(|s| SegmentView {
+                member: s.member,
+                from: s.from,
+                to: s.to,
+                start: s.start,
+                end: s.end,
+                reach: s.reach,
+                trimmed_start: s.trimmed_start,
+                trimmed_end: s.trimmed_end,
+                at: edit_time_near(map, s.start),
+                until: edit_time_near(map, s.end),
+                stretch: s.stretch,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let joins = (1..owner.len())
+        .filter(|&i| matches!((owner[i - 1], owner[i]), (Some(x), Some(y)) if x != y))
+        .map(|i| g.from + i)
+        .collect();
+    let at = starts.iter().flatten().copied().fold(f64::INFINITY, f64::min);
+    let at = if at.is_finite() {
+        at
+    } else {
+        edit::group_region(a, g).map_or(0.0, |(s, _)| edit_time_near(map, s))
+    };
+    TakeFolder {
+        group: k,
+        id: g.id.clone(),
+        status,
+        label: short(doc, g.from, g.to),
+        from: g.from,
+        to: g.to,
+        at,
+        columns,
+        lanes,
+        owner,
+        suggested: g.suggested.clone(),
+        joins,
+        segments,
+        doubtful: g.doubtful,
+    }
 }
 
 /// Script words as a short quotation.

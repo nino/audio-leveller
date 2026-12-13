@@ -237,6 +237,47 @@ fn a_comp_edge_moves_in_time_and_can_be_undone() {
 }
 
 #[test]
+fn a_dragged_edge_is_previewed_as_it_lands_and_nothing_is_made_until_it_is_let_go() {
+    let mut m = opened();
+    let before = m.view().editor.unwrap();
+    let folder = before.takes[0].clone();
+    let k = (0..folder.segments.len() - 1)
+        .find(|&k| folder.segments[k + 1].from == folder.segments[k].to && folder.segments[k + 1].stretch == folder.segments[k].stretch)
+        .expect("a changeover");
+    let seg = folder.segments[k].clone();
+    for msg in [
+        Msg::Trim { group: 0, member: seg.member, from: seg.from, to: seg.to, side: Side::End, at: seg.end + 0.04 },
+        Msg::Slide { group: 0, member: seg.member, from: seg.from, to: seg.to, by: 0.04 },
+    ] {
+        let preview = m.preview(msg.clone()).expect("a preview");
+        let still = m.view().editor.unwrap();
+        assert!(still.map == before.map && still.takes == before.takes, "a preview changes nothing");
+        assert!(m.update(msg).is_some());
+        let after = m.view().editor.unwrap();
+        assert_eq!(preview.map, after.map, "the edit lands where the preview drew it");
+        assert_eq!(preview.folder, after.takes[0]);
+        assert!((preview.edit_duration - after.edit_duration).abs() < 1e-9);
+        m.update(Msg::Undo);
+    }
+    // A slide keeps the edit's length; the trim lengthened it by its move.
+    assert!(m.preview(Msg::Slide { group: 0, member: seg.member, from: seg.from, to: seg.to, by: 0.04 }).is_some_and(|p| (p.edit_duration - before.edit_duration).abs() < 1e-6));
+    assert!(m.preview(Msg::Undo).is_none());
+
+    let input: Input = serde_json::from_str(r#"{"kind":"slide","group":0,"member":1,"from":3,"to":5,"by":-0.2}"#).unwrap();
+    assert_eq!(Msg::from(input), Msg::Slide { group: 0, member: 1, from: 3, to: 5, by: -0.2 });
+}
+
+#[test]
+fn the_waveform_scale_is_a_setting() {
+    let mut m = opened();
+    assert_eq!(m.view().waveform, Waveform::Linear);
+    let input: Input = serde_json::from_str(r#"{"kind":"setWaveform","waveform":"decibels"}"#).unwrap();
+    assert!(matches!(m.update(input.into()), Some(Effect::SaveSettings(s)) if s.waveform == Waveform::Decibels));
+    assert_eq!(m.view().waveform, Waveform::Decibels);
+    assert_eq!(m.update(Msg::SetWaveform(Waveform::Decibels)), None, "no change, nothing saved");
+}
+
+#[test]
 fn the_window_opens_on_the_chapters_and_lists_them_again_on_the_way_back() {
     let mut m = ready();
     assert_eq!(m.view().screen, "chapters");

@@ -861,9 +861,16 @@ kbd {
   overflow: hidden;
 }
 
-.tl-takes {
-  max-height: 124px;
-  overflow-y: auto;
+/* The bottom edge of the takes, dragged to make every lane taller. */
+.tl-takes-resize {
+  height: 6px;
+  cursor: ns-resize;
+  touch-action: none;
+  background: linear-gradient(transparent 2px, rgba(255, 255, 255, 0.12) 2px, rgba(255, 255, 255, 0.12) 4px, transparent 4px);
+}
+
+.tl-takes-resize:hover {
+  background: linear-gradient(transparent 2px, rgba(255, 255, 255, 0.3) 2px, rgba(255, 255, 255, 0.3) 4px, transparent 4px);
 }
 
 .tl-compact {
@@ -907,18 +914,22 @@ kbd {
 }
 
 .tl-folder-head {
+  position: relative;
   height: 16px;
   font-size: 10px;
   line-height: 16px;
-  padding: 0 4px;
   color: #b98ede;
   white-space: nowrap;
   overflow: hidden;
 }
 
+.tl-folder-head span {
+  position: absolute;
+  padding: 0 4px;
+}
+
 .tl-take {
   position: relative;
-  height: 26px;
 }
 
 .tl-take canvas {
@@ -938,16 +949,19 @@ kbd {
   white-space: nowrap;
 }
 
-.tl-take-join {
+/* Where one take changes over to the next, slid in time from the head row. */
+.tl-changeover {
   position: absolute;
   top: 0;
-  bottom: 0;
+  z-index: 3;
   width: 9px;
   margin-left: -4px;
-  pointer-events: none;
+  cursor: ew-resize;
+  touch-action: none;
 }
 
-.tl-take-join-knob {
+.tl-changeover::before {
+  content: "";
   position: absolute;
   top: 3px;
   left: 0;
@@ -955,13 +969,19 @@ kbd {
   height: 11px;
   border-radius: 2px;
   background: #f0a35e;
-  cursor: ew-resize;
-  pointer-events: auto;
-  touch-action: none;
 }
 
-.tl-take-join.drag .tl-take-join-knob {
+.tl-changeover.drag::before {
   background: #ffcf4a;
+}
+
+.tl-changeover-line {
+  position: absolute;
+  top: 0;
+  z-index: 1;
+  width: 1px;
+  background: #f0a35e;
+  pointer-events: none;
 }
 
 /* One edge of a take in the comp, moved in time in its own row. */
@@ -969,7 +989,6 @@ kbd {
   position: absolute;
   z-index: 2;
   width: 7px;
-  height: 24px;
   cursor: ew-resize;
   touch-action: none;
 }
@@ -1021,20 +1040,6 @@ kbd {
   border-radius: 2px;
   white-space: nowrap;
   pointer-events: none;
-}
-
-.tl-take-join::before {
-  content: "";
-  position: absolute;
-  left: 4px;
-  top: 0;
-  bottom: 0;
-  width: 2px;
-  background: #f0a35e;
-}
-
-.tl-take-join.drag::before {
-  background: #ffcf4a;
 }
 
 .tl-kept {
@@ -1256,6 +1261,22 @@ body.inactive .toolbar {
 
 .settings h2 {
   margin-bottom: 10px;
+}
+
+.settings h2 + .panel + h2 {
+  margin-top: 18px;
+}
+
+.waveform-scales {
+  display: flex;
+  gap: 16px;
+  padding: 10px 14px;
+}
+
+.waveform-scales label {
+  display: flex;
+  align-items: center;
+  gap: 5px;
 }
 
 .small {
