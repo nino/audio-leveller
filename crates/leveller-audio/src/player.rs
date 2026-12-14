@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
@@ -14,6 +15,13 @@ pub enum PlayerError {
     #[error("the audio device would not play: {0}")]
     Device(#[from] cpal::Error),
 }
+
+/// The longest a dropped player waits for its fade-out to reach the device.
+///
+/// The fade is five milliseconds and a device buffer is usually ten or so,
+/// so this is only reached if the device has stopped asking for audio, and
+/// then waiting longer would only hold up whoever dropped the player.
+const CLOSE_WAIT: Duration = Duration::from_millis(100);
 
 /// A set of clips, one playhead, and a device playing them.
 pub struct Player {
@@ -78,6 +86,10 @@ impl Player {
     }
 
     pub fn play(&self) {
+        // Not quiet from here, before the callback has had a chance to say
+        // so, or a player dropped straight after this could close the device
+        // on the first buffer of sound.
+        self.shared.quiet.store(false, Ordering::Relaxed);
         self.shared.finished.store(false, Ordering::Relaxed);
         self.shared.playing.store(true, Ordering::Relaxed);
     }
@@ -146,6 +158,27 @@ impl Player {
             Some((start as f64 / rate, end as f64 / rate))
         } else {
             None
+        }
+    }
+}
+
+/// Fade out before the stream closes.
+///
+/// Closing the device mid-sound cuts the waveform off wherever it happens to
+/// be, which is a click; so dropping a player that is playing pauses it,
+/// which fades, and waits for the mixer to report two silent buffers after
+/// the fade (see [`Shared::quiet`] for why two), so the one carrying the fade
+/// has reached the device. Done on drop
+/// rather than in a `stop` method because every way a player goes away
+/// (stopped, replaced by the next thing to play, the window closing) would
+/// otherwise need to remember to call it, and the one that forgot would
+/// click.
+impl Drop for Player {
+    fn drop(&mut self) {
+        self.pause();
+        let deadline = Instant::now() + CLOSE_WAIT;
+        while !self.shared.quiet.load(Ordering::Relaxed) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 }

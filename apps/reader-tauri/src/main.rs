@@ -671,6 +671,11 @@ fn audio_thread(app: AppHandle, commands: mpsc::Receiver<Sound>) {
                 playing = None;
                 match Player::new(vec![clip]) {
                     Ok(player) => {
+                        // Play runs to the end and stops: a player loops by
+                        // default, for the listening test, and left looping
+                        // here the edit would start over with the button
+                        // still showing Playing.
+                        player.set_looping(false);
                         player.play();
                         playing = Some((player, spans));
                         publish(&app, Msg::Playing(true));
