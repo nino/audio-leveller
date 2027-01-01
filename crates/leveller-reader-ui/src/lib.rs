@@ -255,7 +255,7 @@ enum Pending {
     Changed { before: Snapshot, taken: Option<(usize, usize)> },
     /// A step of undo (`back`) or redo to `to`, which goes back where it
     /// came from if the analysis fails.
-    History { back: bool, before: Snapshot, to: Snapshot },
+    History { back: bool, before: Snapshot, to: Box<Snapshot> },
 }
 
 /// The longest stretch whose words can be corrected at once. Longer, a
@@ -799,7 +799,7 @@ impl Model {
                         self.focus_at = None;
                         match pending {
                             Some(Pending::History { back, to, .. }) => {
-                                if back { &mut self.undo } else { &mut self.redo }.push(to);
+                                if back { &mut self.undo } else { &mut self.redo }.push(*to);
                             }
                             // The take is on the disk, but not in the
                             // chapter: its words are still to be recorded.
@@ -1563,7 +1563,7 @@ impl Model {
             let words = changed.filter(|r| !(before.recordings.contains(r) && next.recordings.contains(r))).find_map(|r| r.words);
             let at = words.map_or(0.0, |w| self.recorded_at(w));
             let recordings = next.recordings.clone();
-            return self.analyse_with(decisions, recordings, at, Some(Pending::History { back, before, to: next }));
+            return self.analyse_with(decisions, recordings, at, Some(Pending::History { back, before, to: Box::new(next) }));
         }
         let before = Snapshot::of(project);
         let Snapshot { decisions, .. } = from.pop()?;
