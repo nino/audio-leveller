@@ -20,7 +20,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use leveller_audio::{Clip, Player};
 use leveller_io::reader::{self, Kept, Phase};
-use leveller_io::takes::{ChapterAudio, Recorded};
+use leveller_io::takes::{self, ChapterAudio, Matched, Recorded};
 use leveller_io::models;
 use leveller_model::transcriber::{self, TRANSCRIBERS, TranscriberSpec, WAV2VEC2_READING};
 use leveller_reader::edit::PunchItem;
@@ -571,6 +571,24 @@ fn hold_takes(app: &AppHandle, recording: &Path, recordings: &[Recorded]) -> Res
     }
     publish(app, Msg::Envelope(envelope));
     Ok(Some(audio))
+}
+
+/// What makes the take just recorded as loud as the chapter around the words
+/// it is for, or nothing when that cannot be told.
+fn level_for(app: &AppHandle, file: &str) -> Matched {
+    let shell = app.state::<Shell>();
+    let found = {
+        let model = shell.model.lock().expect("the model lock");
+        let reading = model.project().zip(model.take_words()).map(|(p, words)| takes::Reading::of(&p.analysis, words));
+        reading.zip(model.recording().cloned())
+    };
+    let Some((reading, recording)) = found else { return Matched::default() };
+    let held = shell.audio.lock().expect("the audio lock").as_ref().filter(|o| o.path == recording).map(|o| o.audio.clone());
+    // A chapter only just opened is still being read, and what is chosen here
+    // is kept: better a moment later than without it.
+    let chapter = held.or_else(|| ChapterAudio::read(&recording, &[]).ok().map(Arc::new));
+    let take = reader::read_recording(&takes::takes_dir(&recording).join(file));
+    chapter.zip(take.ok()).map_or_else(Matched::default, |(chapter, take)| takes::matched(&chapter, &reading, &take.signal))
 }
 
 fn audio(app: &AppHandle) -> Option<Arc<ChapterAudio>> {

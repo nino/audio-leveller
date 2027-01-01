@@ -821,7 +821,7 @@ fn story(takes: &[(&str, (usize, usize))]) -> Project {
         .takes
         .iter()
         .enumerate()
-        .map(|(k, t)| Recorded { file: format!("take-{:03}.wav", k + 1), at: t.start, seconds: t.end - t.start, words: t.words })
+        .map(|(k, t)| Recorded { file: format!("take-{:03}.wav", k + 1), at: t.start, seconds: t.end - t.start, words: t.words, level: Matched::default() })
         .collect();
     Project {
         version: PROJECT_VERSION,
@@ -842,12 +842,14 @@ fn story_open() -> Model {
 }
 
 /// Record words `from..to`, up to the analysis that puts the take in.
+const LEVEL: Matched = Matched { gain_db: 7.5, beside_db: Some(-26.0) };
+
 fn record(m: &mut Model, from: usize, to: usize) -> Kept {
     m.update(Msg::AskTake { from, to });
     m.update(Msg::Microphone(Ok("Desk".into())));
     m.update(Msg::StartTake);
     m.update(Msg::StopTake);
-    let taken = Taken { file: "take-001.wav".into(), seconds: 2.0, cut_short: None };
+    let taken = Taken { file: "take-001.wav".into(), seconds: 2.0, level: LEVEL, cut_short: None };
     match m.update(Msg::Taken(Ok(taken))) {
         Some(Effect::Analyse { kept: Some(kept), correction: true, .. }) => *kept,
         other => panic!("the take is analysed: {other:?}"),
@@ -912,7 +914,7 @@ fn a_take_joins_the_comp_and_can_be_undone_and_redone() {
     let kept = record(&mut m, 4, 5);
     assert_eq!(m.microphone(), Microphone::Off);
     assert_eq!(kept.recordings.len(), 1);
-    assert_eq!(kept.recordings[0].words, Some((4, 5)));
+    assert_eq!((kept.recordings[0].words, kept.recordings[0].level), (Some((4, 5)), LEVEL));
     assert!(kept.recordings[0].at > m.project().unwrap().analysis.duration);
 
     let with = story(&[("the old cat sat", (4, 5))]);

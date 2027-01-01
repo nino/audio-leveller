@@ -579,7 +579,7 @@ pub fn analyse_recording(
     progress(Phase::Reading, 0.0);
     let mut audio = ChapterAudio::read(recording, &[])?;
     let kept = kept.clear_of(audio.seconds());
-    audio.set_recordings(recording, &kept.recordings)?;
+    audio.set_recordings(recording, &audio.beside(kept.recordings))?;
     let inputs = prepare(recording, &audio, script, transcriber, progress, true)?.ok_or(ReaderError::NoModel)?;
     let project = analyse_inputs(&inputs, kept.decisions)?;
     Ok((project, audio, inputs))
@@ -1036,7 +1036,7 @@ mod tests {
 
     #[test]
     fn what_follows_a_recording_moves_past_the_end_of_a_longer_one() {
-        let take = Recorded { file: "take-002.wav".into(), at: 15.0, seconds: 1.0, words: None };
+        let take = Recorded { file: "take-002.wav".into(), at: 15.0, seconds: 1.0, words: None, level: Default::default() };
         let mut decisions = Decisions::default();
         decisions.cut(5.0, 5.5);
         // In a take at 12 s that is no longer there.
@@ -1082,7 +1082,7 @@ mod tests {
         let mut writer = TakeWriter::create(wav, 1, 16_000).unwrap();
         writer.append(&vec![0.25; e.frames * FRAME_SAMPLES]).unwrap();
         let (file, seconds) = writer.finish().unwrap();
-        let take = Recorded { file, at, seconds, words: Some(words) };
+        let take = Recorded { file, at, seconds, words: Some(words), level: Default::default() };
         let audio = ChapterAudio::read(wav, std::slice::from_ref(&take)).unwrap();
         let company = audio.company(&frame_levels(&audio.model_input(None)));
         let sound = Sound::in_company(audio.model_input(Some(&take)), &company);

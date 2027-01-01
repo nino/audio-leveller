@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use leveller_io::reader::{Kept, PauseSettings, Phase, Project, Recent, Settings, Waveform};
-use leveller_io::takes::Recorded;
+use leveller_io::takes::{Matched, Recorded};
 use leveller_model::transcriber::{TranscriberSpec, WAV2VEC2_READING, transcriber};
 use leveller_reader::analysis::{Class, Kind, Overrides, RetakeGroup, Said};
 use leveller_reader::edit::{self, Decisions, EditMap, GroupStatus, Pause, Piece, Resolution, Side};
@@ -223,6 +223,8 @@ pub struct Taken {
     /// Its file's name, in the chapter's folder of takes.
     pub file: String,
     pub seconds: f64,
+    /// What makes it as loud as the chapter around it.
+    pub level: Matched,
     /// Why it ended before the person stopped it, if it did.
     pub cut_short: Option<String>,
 }
@@ -615,6 +617,11 @@ impl Model {
             },
             _ => Microphone::Off,
         }
+    }
+
+    /// The script words being recorded.
+    pub fn take_words(&self) -> Option<(usize, usize)> {
+        self.take.as_ref().map(|t| (t.from, t.to))
     }
 
     /// The analysis is running. An export may run alongside decisions, since
@@ -1440,7 +1447,7 @@ impl Model {
         let words = (draft.from, draft.to);
         let at = project.next_position();
         let mut recordings = project.recordings.clone();
-        recordings.push(Recorded { file: taken.file, at, seconds: taken.seconds, words: Some(words) });
+        recordings.push(Recorded { file: taken.file, at, seconds: taken.seconds, words: Some(words), level: taken.level });
         let before = Snapshot::of(project);
         let decisions = project.decisions.clone();
         self.analyse_with(decisions, recordings, at, Some(Pending::Changed { before, taken: Some(words) }))

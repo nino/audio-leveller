@@ -160,7 +160,10 @@ impl Ears {
     /// End the take, if one is being recorded, and hand it over.
     fn finish(&mut self, cut_short: Option<String>) {
         let Some(take) = self.take.take() else { return };
-        let taken = take.finish().map(|(file, seconds)| Taken { file, seconds, cut_short }).map_err(|e| e.to_string());
+        let taken = take
+            .finish()
+            .map(|(file, seconds)| Taken { level: crate::level_for(&self.app, &file), file, seconds, cut_short })
+            .map_err(|e| e.to_string());
         publish(&self.app, Msg::Taken(taken));
     }
 }

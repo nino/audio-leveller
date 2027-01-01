@@ -10,10 +10,14 @@
 
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
+use leveller_dsp::Signal;
+use leveller_dsp::loudness::{Weighted, loudness_from_mean_square};
+use leveller_dsp::signal::to_db;
 use leveller_model::wav2vec2;
-use leveller_reader::analysis::Take;
+use leveller_reader::analysis::{Analysis, Take};
 use leveller_wav::{Audio, SampleFormat};
 use serde::{Deserialize, Serialize};
 
@@ -32,6 +36,21 @@ pub struct Recorded {
     /// Script words `from..to` it was recorded for; none when the script
     /// changed and no longer has them.
     pub words: Option<(usize, usize)>,
+    #[serde(default)]
+    pub level: Matched,
+}
+
+/// How a take is made as loud as the reading it goes in: see [`matched`].
+/// Chosen once, when it is recorded, so that it sounds the same however the
+/// chapter is analysed after that.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Matched {
+    /// What the take is played louder by.
+    pub gain_db: f64,
+    /// How loud the chapter's own recording was then. Another file in its
+    /// place may be louder, and the take goes with it.
+    pub beside_db: Option<f64>,
 }
 
 impl Recorded {
@@ -47,6 +66,166 @@ impl Recorded {
 /// The silence left on the timeline before a recording, so that no search for
 /// a quiet place to cut, and no word's pause, reaches from one into the next.
 pub(crate) const TAKE_GAP: f64 = 1.0;
+
+/// How many script words either side of a take's own are the reading around
+/// it, and how much of that there has to be to say how loud it is.
+const AROUND_WORDS: usize = 20;
+const AROUND_SEC: f64 = 2.0;
+/// Speech is what comes within this of the loud parts of a recording.
+const SPEECH_RANGE_DB: f64 = 20.0;
+/// A single frame counts for no more than this over the loud parts: a key
+/// pressed by the microphone is not how loud somebody spoke.
+const LOUDEST_DB: f64 = 3.0;
+const LEVEL_FRAME_SEC: f64 = 0.02;
+/// A tenth of a second: what is that long is a syllable, and what is shorter
+/// can be a click.
+const SYLLABLE_FRAMES: usize = 5;
+/// The most a take is turned up or down. Further apart, it is not the same
+/// voice at another distance, and what would come up is noise.
+const MOST_GAIN_DB: f64 = 24.0;
+/// How loud the loudest sample spoken in a take may be made.
+const PEAK_DB: f64 = -1.0;
+/// How far from the reading around them words may be because the chapter read
+/// them so: "her" at the end of a sentence is quieter than the sentence. Not
+/// further, since being too quiet can be why they are read again.
+const WORDS_OWN_DB: f64 = 3.0;
+/// Further than this from how loud the chapter was, it is another recording.
+const SAME_DB: f64 = 0.1;
+
+/// Where the chapter's own recording reads what a take is to sound like.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Reading {
+    /// The words it is of, when the chapter has them all.
+    pub words: Vec<(f64, f64)>,
+    /// The words near them, or all the others when those are too little to go
+    /// by. Not the words themselves: a page read again because it was mumbled
+    /// would be matched to the mumbling.
+    pub around: Vec<(f64, f64)>,
+}
+
+impl Reading {
+    pub fn of(analysis: &Analysis, (from, to): (usize, usize)) -> Self {
+        // Every pass that reads any of them, from its first to its last.
+        let read = |from: usize, to: usize| {
+            let own = analysis.passes.iter().filter(|p| p.take.is_none());
+            own.filter_map(move |p| {
+                let mut words = p.words.iter().filter(|r| (from..to).contains(&r.word));
+                let first = words.next()?;
+                let last = words.next_back().unwrap_or(first);
+                Some(((first.start, last.end), (first.word, last.word + 1) == (from, to)))
+            })
+        };
+        let spans = |from, to| read(from, to).map(|(span, _)| span);
+        let words = read(from, to).filter(|(_, whole)| *whole).map(|(span, _)| span).collect();
+        let enough = |spans: &Vec<(f64, f64)>| spans.iter().map(|(a, b)| b - a).sum::<f64>() >= AROUND_SEC;
+        let near = spans(from.saturating_sub(AROUND_WORDS), from).chain(spans(to, to + AROUND_WORDS)).collect();
+        let others = || spans(0, from).chain(spans(to, usize::MAX)).collect();
+        let around = Some(near).filter(enough).or_else(|| Some(others()).filter(enough));
+        // A chapter that is these words and no more is all there is to go by.
+        Self { words, around: around.unwrap_or_else(|| spans(0, usize::MAX).collect()) }
+    }
+}
+
+/// What makes `take` as loud as the chapter's reading.
+///
+/// A take is read on another day, at another distance, and a few words
+/// quieter than the sentence they are in are heard as a patch. The leveller
+/// does not mend that: it gives each stretch of speech one gain, and the
+/// words are in the middle of one. One gain for the whole take, so nothing in
+/// how it was read changes.
+pub fn matched(chapter: &ChapterAudio, reading: &Reading, take: &Signal) -> Matched {
+    let signal = &chapter.audio.signal;
+    let sample = |seconds: f64| ((seconds * f64::from(signal.sample_rate())).round() as usize).min(chapter.own);
+    let level = |spans: &[(f64, f64)]| {
+        let frames = spans.iter().flat_map(|&(a, b)| {
+            let (a, b) = (sample(a), sample(b));
+            let channels: Vec<_> = signal.channels().iter().map(|c| c[a..b.max(a)].to_vec()).collect();
+            loudness_frames(&channels, signal.sample_rate())
+        });
+        speech_level(&frames.collect::<Vec<_>>())
+    };
+    // As it is put in the chapter, the same in every channel: a voice in one
+    // channel of two is as loud as half of it in both.
+    let mono = take.to_mono();
+    let frames = loudness_frames(&vec![mono.clone(); signal.channel_count()], take.sample_rate());
+    let spoken = spoken_frames(&frames);
+    let gain_db = match (level(&reading.around), speech_level(&frames[spoken.clone()])) {
+        (Some(around), Some(take_level)) => {
+            let words = level(&reading.words).unwrap_or(around);
+            let wanted = words.clamp(around - WORDS_OWN_DB, around + WORDS_OWN_DB);
+            let frame = frame_samples(take.sample_rate());
+            let peak = mono[spoken.start * frame..spoken.end * frame].iter().fold(0.0f32, |peak, s| peak.max(s.abs()));
+            let room = (PEAK_DB - to_db(f64::from(peak))).max(0.0);
+            (wanted - take_level).clamp(-MOST_GAIN_DB, MOST_GAIN_DB).min(room)
+        }
+        _ => 0.0,
+    };
+    Matched { gain_db, beside_db: chapter.loudness() }
+}
+
+impl Recorded {
+    /// This beside a chapter's own recording that is `beside_db` loud: as
+    /// much louder or quieter as that is than the one it was matched to.
+    fn beside(mut self, beside_db: Option<f64>) -> Self {
+        if let (Some(then), Some(now)) = (self.level.beside_db, beside_db)
+            && (now - then).abs() > SAME_DB
+        {
+            self.level = Matched { gain_db: self.level.gain_db + now - then, beside_db };
+        }
+        self
+    }
+}
+
+fn frame_samples(rate: u32) -> usize {
+    ((f64::from(rate) * LEVEL_FRAME_SEC) as usize).max(1)
+}
+
+/// The energy of each frame, weighted as loudness is.
+fn loudness_frames(channels: &[Vec<f32>], rate: u32) -> Vec<f64> {
+    let frame = frame_samples(rate);
+    let weighted = Weighted::new(channels, rate);
+    (0..weighted.len() / frame).map(|k| weighted.mean_square(k * frame, (k + 1) * frame)).collect()
+}
+
+fn ratio(db: f64) -> f64 {
+    10.0f64.powf(db / 10.0)
+}
+
+/// The energy of the loud parts of what was spoken, or none in silence.
+///
+/// Counted from the loudest frame down and not as a share of them all: one
+/// word can be all there is in ten seconds.
+fn loud(frames: &[f64]) -> Option<f64> {
+    let mut sorted = frames.to_vec();
+    sorted.sort_by(|a, b| b.total_cmp(a));
+    let nth = |n: usize| sorted.get(n.min(sorted.len().saturating_sub(1))).copied();
+    let loudest = nth(SYLLABLE_FRAMES - 1).filter(|&z| z > 1e-10)?;
+    let spoken = sorted.partition_point(|&z| z >= loudest / ratio(SPEECH_RANGE_DB));
+    nth((spoken / 20).max(SYLLABLE_FRAMES - 1))
+}
+
+/// From the first syllable to the last, without the wait before them and the
+/// click of the key after.
+fn spoken_frames(frames: &[f64]) -> Range<usize> {
+    let all = 0..frames.len();
+    let Some(loud) = loud(frames) else { return all };
+    let quiet = loud / ratio(SPEECH_RANGE_DB);
+    let syllable = |f: &usize| frames[*f..*f + SYLLABLE_FRAMES].iter().all(|&z| z >= quiet);
+    let mut starts = (0..(frames.len() + 1).saturating_sub(SYLLABLE_FRAMES)).filter(syllable);
+    let Some(first) = starts.next() else { return all };
+    first..starts.next_back().unwrap_or(first) + SYLLABLE_FRAMES
+}
+
+/// How loud the speech in some frames is, leaving out the pauses. Not the
+/// integrated loudness: its blocks are as long as a word, so a word on its own
+/// would be measured with the silence around it. None when there is nothing
+/// but silence.
+fn speech_level(frames: &[f64]) -> Option<f64> {
+    let loud = loud(frames)?;
+    let spoken: Vec<f64> = frames.iter().copied().filter(|&z| z >= loud / ratio(SPEECH_RANGE_DB)).collect();
+    let energy = spoken.iter().map(|z| z.min(loud * ratio(LOUDEST_DB))).sum::<f64>() / spoken.len() as f64;
+    Some(loudness_from_mean_square(energy))
+}
 
 /// Where what is recorded in the app for a chapter is kept.
 pub fn takes_dir(recording: &Path) -> PathBuf {
@@ -101,13 +280,36 @@ impl ChapterAudio {
         self.own as f64 / f64::from(self.audio.signal.sample_rate())
     }
 
+    /// How loud the speech in the chapter's own recording is, to know it from
+    /// another. Not weighted: it is compared only with itself, and filtering
+    /// an hour takes seconds.
+    pub(crate) fn loudness(&self) -> Option<f64> {
+        let signal = &self.audio.signal;
+        let frame = frame_samples(signal.sample_rate());
+        let energy = |samples: &[f32]| samples.iter().map(|s| f64::from(*s).powi(2)).sum::<f64>() / frame as f64;
+        let frames: Vec<f64> = (0..self.own / frame)
+            .map(|k| signal.channels().iter().map(|c| energy(&c[k * frame..(k + 1) * frame])).sum())
+            .collect();
+        speech_level(&frames)
+    }
+
+    /// These as loud as they are to be beside this recording, which may not be
+    /// the one they were matched to.
+    pub(crate) fn beside(&self, recordings: Vec<Recorded>) -> Vec<Recorded> {
+        if recordings.is_empty() {
+            return recordings;
+        }
+        let loudness = self.loudness();
+        recordings.into_iter().map(|r| r.beside(loudness)).collect()
+    }
+
     pub fn recordings(&self) -> &[Recorded] {
         &self.recordings
     }
 
     /// Whether all of these are in it, each where it says.
     pub fn holds(&self, recordings: &[Recorded]) -> bool {
-        recordings.iter().all(|r| self.recordings.iter().any(|h| (&h.file, h.at) == (&r.file, r.at)))
+        recordings.iter().all(|r| self.recordings.iter().any(|h| (&h.file, h.at, h.level) == (&r.file, r.at, r.level)))
     }
 
     /// Hold these recordings after the chapter's own, reading only the ones
@@ -117,7 +319,7 @@ impl ChapterAudio {
             return Err(ReaderError::Longer);
         }
         // The words a take was for say nothing about its audio.
-        let same = |a: &Recorded, b: &Recorded| (&a.file, a.at) == (&b.file, b.at);
+        let same = |a: &Recorded, b: &Recorded| (&a.file, a.at, a.level) == (&b.file, b.at, b.level);
         let kept = self.recordings.iter().zip(recordings).take_while(|(a, b)| same(a, b)).count();
         let added = recordings[kept..]
             .iter()
@@ -134,10 +336,12 @@ impl ChapterAudio {
             // Recorded with whatever microphone was to hand: one voice, which
             // every channel of the chapter gets.
             let mono = leveller_dsp::resample::resample(&[take.signal.to_mono()], take.signal.sample_rate(), rate);
+            let gain = leveller_dsp::signal::from_db(r.level.gain_db) as f32;
             let (from, to) = (sample(r.at), sample(r.end()));
             for channel in &mut channels {
                 channel.resize(from.max(channel.len()), 0.0);
-                channel.extend_from_slice(&mono[0]);
+                // What was not spoken may be past full scale now.
+                channel.extend(mono[0].iter().map(|s| (s * gain).clamp(-1.0, 1.0)));
                 // To the sample, whatever the conversion rounded to.
                 channel.resize(to, 0.0);
             }
@@ -155,7 +359,7 @@ impl ChapterAudio {
         self.model_input_between(take.map_or(0..self.own, |r| sample(r.at)..sample(r.end())))
     }
 
-    pub(crate) fn model_input_between(&self, samples: std::ops::Range<usize>) -> Vec<f32> {
+    pub(crate) fn model_input_between(&self, samples: Range<usize>) -> Vec<f32> {
         let rate = self.audio.signal.sample_rate();
         let mono = self.audio.signal.to_mono_between(samples);
         leveller_dsp::resample::resample(&[mono], rate, wav2vec2::SAMPLE_RATE).into_iter().next().unwrap_or_default()
@@ -241,6 +445,8 @@ impl TakeWriter {
 
 #[cfg(test)]
 mod tests {
+    use leveller_reader::synthetic::analyse_said;
+
     use super::*;
 
     fn scratch(name: &str) -> PathBuf {
@@ -276,6 +482,96 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Syllables a fifth of a second long, a pause after each.
+    fn voice(rate: u32, seconds: f64, level: f32) -> Vec<f32> {
+        (0..(seconds * f64::from(rate)) as usize)
+            .map(|i| {
+                let t = i as f64 / f64::from(rate);
+                let on = if t % 0.3 < 0.2 { 1.0 } else { 0.001 };
+                level * on * (t * 300.0 * std::f64::consts::TAU).sin() as f32
+            })
+            .collect()
+    }
+
+    fn chapter(channels: Vec<Vec<f32>>) -> ChapterAudio {
+        let signal = Signal::new(44_100, channels);
+        ChapterAudio { own: signal.len(), audio: Audio { signal, bit_depth: 24, format: SampleFormat::Int }, recordings: Vec::new() }
+    }
+
+    /// One syllable in ten seconds of room, at another rate than the chapter.
+    fn one_word() -> Vec<f32> {
+        let mut take: Vec<f32> = (0..480_000).map(|i| if i % 2 == 0 { 0.0005 } else { -0.0005 }).collect();
+        take[240_000..249_600].copy_from_slice(&voice(48_000, 0.2, 0.1));
+        take
+    }
+
+    fn gain(chapter: &ChapterAudio, around: (f64, f64), words: &[(f64, f64)], take: &[f32]) -> f64 {
+        matched(chapter, &Reading { around: vec![around], words: words.to_vec() }, &Signal::mono(48_000, take.to_vec())).gain_db
+    }
+
+    #[test]
+    fn a_take_is_matched_to_the_reading_around_it() {
+        let read = [voice(44_100, 5.0, 0.2), voice(44_100, 5.0, 0.02)].concat();
+        let both = chapter(vec![read.clone(); 2]);
+        let take = one_word();
+        let plain = gain(&both, (0.0, 5.0), &[], &take);
+        assert!((plain - 6.0).abs() < 0.5, "{plain}");
+        assert!((gain(&both, (5.0, 10.0), &[], &take) + 14.0).abs() < 0.5);
+        assert_eq!(gain(&both, (0.0, 5.0), &[], &[0.0; 9_600]), 0.0);
+        assert_eq!(gain(&both, (0.0, 0.0), &[], &take), 0.0);
+
+        // The key that stops it is not the voice, and does not hold it down.
+        let mut clicked = take.clone();
+        clicked[470_000..470_100].fill(0.8);
+        assert!((gain(&both, (0.0, 5.0), &[], &clicked) - plain).abs() < 0.1);
+        // What was spoken does, rather than clip.
+        let mut burst = take.clone();
+        burst[244_800] = 0.8;
+        assert!((gain(&both, (0.0, 5.0), &[], &burst) - 0.94).abs() < 0.01);
+
+        // Words the chapter read more quietly than the rest stay so, within
+        // reason: these it read 20 dB down.
+        assert!((gain(&both, (0.0, 5.0), &[(6.0, 7.0)], &take) - (plain - 3.0)).abs() < 0.1);
+
+        // A voice in one channel, where the take goes in both.
+        let silent = vec![0.0; read.len()];
+        let one = gain(&chapter(vec![read, silent]), (0.0, 5.0), &[], &take);
+        assert!((one - (plain - 3.0)).abs() < 0.1, "{one}");
+    }
+
+    #[test]
+    fn the_reading_around_a_take_is_of_the_other_words() {
+        let words: Vec<String> = (0..90).map(|i| format!("{}{}", ["ba", "do", "ki", "lu", "me"][i % 5], ["n", "st", "r"][i / 5 % 3])).collect();
+        let script = words.join(" ");
+        let (_, analysis) = analyse_said(&script, &script);
+        let start = |word: usize| analysis.passes.iter().flat_map(|p| &p.words).find(|r| r.word == word).unwrap().start;
+        let clear = |reading: &Reading, from: usize, to: usize| {
+            assert!(!reading.around.is_empty());
+            assert!(reading.around.iter().all(|&(a, b)| b <= start(from) || a >= start(to)), "{reading:?}");
+        };
+        // However many they are, and when there is nothing else near them.
+        let long = Reading::of(&analysis, (25, 65));
+        assert_eq!(long.words.len(), 1);
+        clear(&long, 25, 65);
+        clear(&Reading::of(&analysis, (40, 41)), 40, 41);
+        // The whole chapter read again has only itself to go by.
+        let all = Reading::of(&analysis, (0, 90));
+        assert_eq!(all.around, all.words);
+    }
+
+    #[test]
+    fn a_take_goes_with_the_chapter_when_that_is_replaced_by_a_louder_one() {
+        let read = voice(44_100, 5.0, 0.1);
+        let quiet = chapter(vec![read.clone()]);
+        let level = matched(&quiet, &Reading { around: vec![(0.0, 5.0)], words: Vec::new() }, &Signal::mono(48_000, one_word()));
+        let take = Recorded { file: "take-001.wav".into(), at: 7.0, seconds: 10.0, words: None, level };
+        assert_eq!(quiet.beside(vec![take.clone()]), std::slice::from_ref(&take), "the same recording");
+        let loud = chapter(vec![read.iter().map(|s| s * 3.0).collect()]);
+        let moved = loud.beside(vec![take.clone()]).remove(0);
+        assert!((moved.level.gain_db - take.level.gain_db - to_db(3.0)).abs() < 0.01);
+        assert_eq!(loud.beside(vec![moved.clone()]), [moved]);
+    }
+
     #[test]
     fn a_take_given_up_on_leaves_nothing_and_one_cut_short_keeps_its_number() {
         let dir = scratch("discard");
@@ -300,8 +596,8 @@ mod tests {
         // Another rate, and one channel.
         write(&takes_dir(&wav).join("take-001.wav"), 48_000, vec![vec![0.5; 24_000]]);
         write(&takes_dir(&wav).join("take-002.wav"), 44_100, vec![vec![0.3; 4_410]]);
-        let one = Recorded { file: "take-001.wav".into(), at: 3.0, seconds: 0.5, words: Some((0, 1)) };
-        let two = Recorded { file: "take-002.wav".into(), at: 5.0, seconds: 0.1, words: Some((0, 1)) };
+        let one = Recorded { file: "take-001.wav".into(), at: 3.0, seconds: 0.5, words: Some((0, 1)), level: Matched::default() };
+        let two = Recorded { file: "take-002.wav".into(), at: 5.0, seconds: 0.1, words: Some((0, 1)), level: Matched::default() };
 
         let mut chapter = ChapterAudio::read(&wav, &[one.clone(), two.clone()]).unwrap();
         let level = |c: &ChapterAudio, channel: usize, seconds: f64| c.audio.signal.channel(channel)[(seconds * 44_100.0) as usize];
@@ -311,6 +607,11 @@ mod tests {
         assert!((level(&chapter, 0, 3.25) - 0.5).abs() < 1e-2 && (level(&chapter, 1, 3.25) - 0.5).abs() < 1e-2);
         assert!((level(&chapter, 1, 5.05) - 0.3).abs() < 1e-3);
         assert_eq!(chapter.model_input(Some(&one)).len(), 8_000);
+
+        // Louder, where it was recorded too quietly.
+        let louder = Recorded { level: Matched { gain_db: to_db(1.5), beside_db: None }, ..one.clone() };
+        let matched = ChapterAudio::read(&wav, &[louder]).unwrap();
+        assert!((level(&matched, 0, 3.25) - 0.75).abs() < 1e-2);
 
         // Without the first, the second stays where it was.
         chapter.set_recordings(&wav, std::slice::from_ref(&two)).unwrap();
