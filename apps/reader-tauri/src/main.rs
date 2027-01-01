@@ -19,12 +19,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use leveller_audio::{Clip, Player};
-use leveller_io::reader::{self, Phase};
+use leveller_io::reader::{self, Kept, Phase};
+use leveller_io::takes::{ChapterAudio, Recorded};
 use leveller_io::models;
 use leveller_model::transcriber::{self, TRANSCRIBERS, TranscriberSpec, WAV2VEC2_READING};
-use leveller_reader::edit::{Decisions, PunchItem};
+use leveller_reader::edit::PunchItem;
 use leveller_reader::render;
-use leveller_reader_ui::{Chapter, ENVELOPE_SEC, Effect, Input, Model, Msg, Playback, View};
+use leveller_reader_ui::{Chapter, ENVELOPE_SEC, Effect, Input, Microphone, Model, Msg, Playback, View};
 use leveller_stages::{ChainOptions, build_chain};
 use leveller_wav::Audio;
 use serde::Serialize;
@@ -33,18 +34,19 @@ use tauri_plugin_dialog::DialogExt;
 
 #[cfg(target_os = "macos")]
 mod chrome;
+mod microphone;
 
 /// How often progress and the playhead are sent to the webview. Both arrive
 /// far faster than anyone can see, and a view is kilobytes of JSON.
 const REPAINT_INTERVAL: Duration = Duration::from_millis(50);
 
-/// The recording that is open, read once. An hour of stereo at 48 kHz is
+/// The chapter's audio, read once: its recording and its takes. An hour of stereo at 48 kHz is
 /// about 1.4 GB as `f32`, which is why it is shared rather than copied for
 /// every excerpt that is played.
 struct Open {
     path: PathBuf,
-    audio: Arc<Audio>,
-    /// The waveform the webview draws, worked out once per recording.
+    audio: Arc<ChapterAudio>,
+    /// The waveform the webview draws, worked out again when a take is added.
     wave: Arc<Vec<u8>>,
 }
 
@@ -56,6 +58,8 @@ struct Shell {
     /// the recording and its caches again, which is what made it slow.
     inputs: Mutex<Option<Arc<reader::Inputs>>>,
     player: Sender<Sound>,
+    /// What the microphone was last told to do, and the thread that does it.
+    microphone: Mutex<(Microphone, Sender<Microphone>)>,
     /// The downloads running, by model id, and the switch that stops each.
     downloads: Mutex<Vec<Job>>,
     /// Counts the plays and stops asked for. A play is rendered on a thread
@@ -99,6 +103,14 @@ fn dispatch(app: &AppHandle, msg: Msg) -> View {
     let (view, effect) = {
         let mut model = shell.model.lock().expect("the model lock");
         let effect = model.update(msg);
+        // Told with the model still held, so that two messages at once
+        // cannot tell it in the wrong order.
+        let wanted = model.microphone();
+        let mut microphone = shell.microphone.lock().expect("the microphone lock");
+        if microphone.0 != wanted {
+            let _ = microphone.1.send(wanted.clone());
+            microphone.0 = wanted;
+        }
         (model.view(), effect)
     };
     if let Some(effect) = effect {
@@ -120,8 +132,8 @@ fn is_working(app: &AppHandle) -> bool {
 
 fn run(app: &AppHandle, effect: Effect) {
     match effect {
-        Effect::Analyse { recording, script, decisions, transcriber, correction } => {
-            analyse(app.clone(), recording, script, decisions.map(|d| *d), transcriber, correction)
+        Effect::Analyse { recording, script, kept, transcriber, correction } => {
+            analyse(app.clone(), recording, script, kept.map(|k| *k), transcriber, correction)
         }
         Effect::Save(project) => {
             // Written here, before the click is answered: a save of a long
@@ -389,6 +401,7 @@ fn open(app: &AppHandle, path: PathBuf) {
         Some(p) if !p.is_current() => (None, Some(p.script)),
         other => (other, None),
     };
+    let recordings = project.as_ref().map(|p| p.recordings.clone()).unwrap_or_default();
     publish(app, Msg::Opened { recording: path.clone(), project });
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     if let Err(e) = reader::remember(&reader::recents_file(), &path, now) {
@@ -404,12 +417,14 @@ fn open(app: &AppHandle, path: PathBuf) {
 
     // The audio is read off the main thread: an hour takes a few seconds.
     let app = app.clone();
-    std::thread::spawn(move || match reader::read_recording(&path) {
+    std::thread::spawn(move || match ChapterAudio::read(&path, &recordings) {
         Ok(audio) => {
             hold(&app, path.clone(), audio);
             get_ready(&app, &path);
         }
-        Err(e) => eprintln!("reader: {e}"),
+        // A take that is gone is not played as silence: the chapter stays
+        // quiet until it is put back, or taken off the list of edits.
+        Err(e) => publish(&app, Msg::Notice(format!("This chapter cannot be played: {e}"))),
     });
 }
 
@@ -438,15 +453,15 @@ fn get_ready(app: &AppHandle, path: &Path) {
     }
 }
 
-/// The kept inputs, if they are the ones an analysis of `script` in
-/// `recording` with `model` starts from.
+/// The kept inputs, if an analysis of `script` in `recording` with `model`
+/// starts from them, whatever takes it has.
 fn inputs_for(app: &AppHandle, recording: &Path, script: &str, model: &str) -> Option<Arc<reader::Inputs>> {
     app.state::<Shell>()
         .inputs
         .lock()
         .expect("the inputs lock")
         .as_ref()
-        .filter(|i| i.are_for(recording, script, model))
+        .filter(|i| i.reads(recording, script, model))
         .cloned()
 }
 
@@ -466,13 +481,13 @@ fn keep_inputs(app: &AppHandle, inputs: reader::Inputs, from_analysis: bool) {
 
 /// Keep the recording for playback and draw its waveform, unless another one
 /// was opened while it was being read.
-fn hold(app: &AppHandle, path: PathBuf, audio: Audio) {
+fn hold(app: &AppHandle, path: PathBuf, audio: ChapterAudio) {
     let current = app.state::<Shell>().model.lock().expect("the model lock").recording().cloned();
     if current.as_deref() != Some(path.as_path()) {
         return;
     }
-    let envelope = envelope(&audio);
-    let wave = Arc::new(wave(&audio));
+    let envelope = envelope(&audio.audio);
+    let wave = Arc::new(wave(&audio.audio));
     *app.state::<Shell>().audio.lock().expect("the audio lock") = Some(Open { path, audio: Arc::new(audio), wave });
     publish(app, Msg::Envelope(envelope));
 }
@@ -534,7 +549,31 @@ fn decibel_bytes(peaks: &[f32]) -> Vec<u8> {
         .collect()
 }
 
-fn audio(app: &AppHandle) -> Option<Arc<Audio>> {
+/// Add the takes an analysis needs to the chapter's audio, if it is held.
+///
+/// Takes that are no longer in the chapter are left where they are: until the
+/// analysis is done the window still plays the edit they are in. Their place
+/// on the timeline may be given to a later take, which then replaces them.
+fn hold_takes(app: &AppHandle, recording: &Path, recordings: &[Recorded]) -> Result<Option<Arc<ChapterAudio>>, String> {
+    let (audio, wave, envelope) = {
+        let shell = app.state::<Shell>();
+        let mut held = shell.audio.lock().expect("the audio lock");
+        let Some(open) = held.as_mut().filter(|o| o.path == recording) else { return Ok(None) };
+        if open.audio.holds(recordings) {
+            return Ok(Some(open.audio.clone()));
+        }
+        // In place, unless a play is being rendered from it this moment.
+        Arc::make_mut(&mut open.audio).set_recordings(recording, recordings).map_err(|e| e.to_string())?;
+        (open.audio.clone(), wave(&open.audio.audio), envelope(&open.audio.audio))
+    };
+    if let Some(open) = app.state::<Shell>().audio.lock().expect("the audio lock").as_mut().filter(|o| o.path == recording) {
+        open.wave = Arc::new(wave);
+    }
+    publish(app, Msg::Envelope(envelope));
+    Ok(Some(audio))
+}
+
+fn audio(app: &AppHandle) -> Option<Arc<ChapterAudio>> {
     app.state::<Shell>().audio.lock().expect("the audio lock").as_ref().map(|o| o.audio.clone())
 }
 
@@ -542,7 +581,7 @@ fn analyse(
     app: AppHandle,
     recording: PathBuf,
     script: String,
-    decisions: Option<Decisions>,
+    kept: Option<Kept>,
     transcriber: &'static TranscriberSpec,
     correction: bool,
 ) {
@@ -563,24 +602,35 @@ fn analyse(
         // starts from the kept inputs when there are any. A fresh check of
         // the script reads everything again: the caches may have been
         // replaced, and the time is lost in the listening anyway.
-        let kept = if correction { inputs_for(&app, &recording, &script, transcriber.id) } else { None };
+        let inputs = if correction { inputs_for(&app, &recording, &script, transcriber.id) } else { None };
+        let run = || -> Result<(reader::Project, Option<ChapterAudio>), String> {
+            if let (Some(inputs), Some(kept)) = (&inputs, &kept) {
+                if inputs.recordings == kept.recordings {
+                    return Ok((reader::analyse_inputs(inputs, kept.decisions.clone()).map_err(|e| e.to_string())?, None));
+                }
+                // Only the takes changed: only a new one is listened to.
+                if let Some(audio) = hold_takes(&app, &recording, &kept.recordings)?
+                    && let Some(inputs) = inputs
+                        .with_recordings(&audio, &kept.recordings, transcriber, &progress, true)
+                        .map_err(|e| e.to_string())?
+                {
+                    let project = reader::analyse_inputs(&inputs, kept.decisions.clone()).map_err(|e| e.to_string())?;
+                    keep_inputs(&app, inputs, true);
+                    return Ok((project, None));
+                }
+            }
+            let (project, audio, inputs) = reader::analyse_recording(&recording, &script, kept.clone(), transcriber, &progress)
+                .map_err(|e| e.to_string())?;
+            keep_inputs(&app, inputs, true);
+            Ok((project, Some(audio)))
+        };
         // A panic must still end the run, or the window would show it
         // working for good and refuse every file after it.
-        let result = std::panic::catch_unwind(AssertUnwindSafe(|| match &kept {
-            Some(inputs) => reader::analyse_inputs(inputs, decisions.clone()).map(|project| (project, None)),
-            None => reader::analyse_recording(&recording, &script, decisions.clone(), transcriber, &progress).map(
-                |(project, audio, inputs)| {
-                    keep_inputs(&app, inputs, true);
-                    (project, Some(audio))
-                },
-            ),
-        }
-        .map_err(|e| e.to_string())))
-        .unwrap_or_else(|panic| Err(panic_message(panic.as_ref())));
+        let result = std::panic::catch_unwind(AssertUnwindSafe(run)).unwrap_or_else(|panic| Err(panic_message(panic.as_ref())));
         match result {
             Ok((project, audio)) => {
                 if let Some(audio) = audio
-                    && audio_missing(&app, &recording)
+                    && audio_missing(&app, &recording, &project.recordings)
                 {
                     hold(&app, recording, audio);
                 }
@@ -591,13 +641,13 @@ fn analyse(
     });
 }
 
-fn audio_missing(app: &AppHandle, recording: &Path) -> bool {
+fn audio_missing(app: &AppHandle, recording: &Path, recordings: &[Recorded]) -> bool {
     app.state::<Shell>()
         .audio
         .lock()
         .expect("the audio lock")
         .as_ref()
-        .is_none_or(|o| o.path != recording)
+        .is_none_or(|o| o.path != recording || !o.audio.holds(recordings))
 }
 
 /// Render what to play and hand it to the player. The rendering runs on a
@@ -615,8 +665,8 @@ fn play(app: &AppHandle, playback: Playback) {
     };
     let app = app.clone();
     std::thread::spawn(move || {
-        let rate = audio.signal.sample_rate();
-        let channels = audio.signal.channels();
+        let rate = audio.audio.signal.sample_rate();
+        let channels = audio.audio.signal.channels();
         let (samples, spans) = match playback {
             Playback::Range { start, end } => (
                 render::excerpt(channels, rate, start, end),
@@ -725,11 +775,11 @@ fn write_outputs(
         .recording()
         .cloned()
         .ok_or("no recording is open")?;
-    let audio = match audio(app) {
+    let audio = match audio(app).filter(|a| a.holds(&project.recordings)) {
         Some(audio) => audio,
-        None => Arc::new(reader::read_recording(&recording).map_err(|e| e.to_string())?),
+        None => Arc::new(ChapterAudio::read(&recording, &project.recordings).map_err(|e| e.to_string())?),
     };
-    let edited = reader::write_edit(&recording, &audio, project).map_err(|e| e.to_string())?;
+    let edited = reader::write_edit(&recording, &audio.audio, project).map_err(|e| e.to_string())?;
     if !level {
         return Ok((edited, None));
     }
@@ -825,6 +875,7 @@ fn reveal(path: String) {
 
 fn main() {
     let (player, commands) = mpsc::channel();
+    let (microphone, microphone_commands) = mpsc::channel();
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(Shell {
@@ -832,6 +883,7 @@ fn main() {
             audio: Mutex::new(None),
             inputs: Mutex::new(None),
             player,
+            microphone: Mutex::new((Microphone::Off, microphone)),
             downloads: Mutex::new(Vec::new()),
             asked: Mutex::new(0),
         })
@@ -844,6 +896,8 @@ fn main() {
             app.set_menu(menu(app.handle())?)?;
             let handle = app.handle().clone();
             std::thread::spawn(move || audio_thread(handle, commands));
+            let handle = app.handle().clone();
+            std::thread::spawn(move || microphone::thread(handle, microphone_commands));
             publish(app.handle(), Msg::Settings(reader::load_settings(&reader::settings_file())));
             publish(app.handle(), Msg::ModelsInstalled(installed_models()));
             publish(app.handle(), Msg::ShowChapters);

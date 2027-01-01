@@ -17,11 +17,13 @@ use leveller_reader::edit::{self, EditMap, GroupStatus, Placed, PunchItem, Resol
 use leveller_reader::script::ScriptDoc;
 use serde::{Deserialize, Serialize};
 
-use crate::{Chapter, ExportStatus, Fetch, Hear, Model, Msg, Screen, Status, edit_time_near};
+use crate::{Chapter, TakeStage, ExportStatus, Fetch, Hear, Model, Msg, Screen, Status, edit_time_near};
 use leveller_model::transcriber::{TRANSCRIBERS, WAV2VEC2_READING, transcriber};
 
 /// Script words in a label before it is cut short.
 const LABEL_WORDS: usize = 6;
+/// Script words shown either side of the ones being recorded.
+const TAKE_CONTEXT: usize = 12;
 /// Less taken out between two words than this is the edit's own crossfade
 /// margin, not something the person would call a cut.
 const MARK_MIN_SEC: f64 = 0.05;
@@ -104,8 +106,8 @@ pub struct EditorView {
     pub removed: Vec<(f64, f64)>,
     /// Of those, the ones the person cut by hand.
     pub cuts: Vec<(f64, f64)>,
-    /// How many peaks the shell holds for the recording; the frontend asks
-    /// for them again when this changes.
+    /// Which waveform the shell holds, or none yet; the frontend asks for it
+    /// again when this changes.
     pub envelope: usize,
     pub model: String,
     pub word_count: usize,
@@ -134,6 +136,24 @@ pub struct EditorView {
     pub long_pauses: usize,
     /// A correction of what was said, being written.
     pub said: Option<SaidView>,
+    /// Words being recorded again.
+    pub take: Option<TakeView>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TakeView {
+    /// The words, and the script either side of them to read into and out
+    /// of.
+    pub before: String,
+    pub text: String,
+    pub after: String,
+    /// "waiting", "recording" or "finishing".
+    pub stage: &'static str,
+    pub microphone: Option<String>,
+    pub problem: Option<String>,
+    /// The edit has a reading of the words, which can be played.
+    pub can_play: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -331,7 +351,8 @@ pub struct TakeLane {
 #[serde(rename_all = "camelCase")]
 pub struct EditView {
     pub id: String,
-    /// "cut", "script", "pickup", "takes", "retake", "pause".
+    /// "cut", "script", "pickup", "takes", "retake", "pause", "heard",
+    /// "said", "recorded".
     pub kind: &'static str,
     pub label: String,
     /// In the recording.
@@ -381,7 +402,13 @@ pub enum Input {
     Hear { hear: Hear },
     Cut { from: f64, to: f64 },
     Restore { from: f64, to: f64 },
-    Pickup { from: usize, to: usize },
+    AskTake { from: usize, to: usize },
+    AskTakeAt { id: String },
+    StartTake,
+    StopTake,
+    CancelTake,
+    ListTake,
+    PlayTakeWords,
     ShortenPause { start: f64, end: f64, keep: Option<f64> },
     ShortenAllPauses,
     AddPause { at: f64 },
@@ -436,7 +463,13 @@ impl From<Input> for Msg {
             Input::Hear { hear } => Msg::Hear(hear),
             Input::Cut { from, to } => Msg::Cut { from, to },
             Input::Restore { from, to } => Msg::Restore { from, to },
-            Input::Pickup { from, to } => Msg::Pickup { from, to },
+            Input::AskTake { from, to } => Msg::AskTake { from, to },
+            Input::AskTakeAt { id } => Msg::AskTakeAt(id),
+            Input::StartTake => Msg::StartTake,
+            Input::StopTake => Msg::StopTake,
+            Input::CancelTake => Msg::CancelTake,
+            Input::ListTake => Msg::ListTake,
+            Input::PlayTakeWords => Msg::PlayTakeWords,
             Input::ShortenPause { start, end, keep } => Msg::ShortenPause { start, end, keep },
             Input::ShortenAllPauses => Msg::ShortenAllPauses,
             Input::AddPause { at } => Msg::AddPause { at },
@@ -697,7 +730,7 @@ fn editor(model: &Model, p: &Project, doc: &ScriptDoc) -> EditorView {
         map: map.placed.clone(),
         removed: removed(map, a.duration),
         cuts: d.cuts.clone(),
-        envelope: model.envelope.len(),
+        envelope: if model.envelope.is_empty() { 0 } else { model.envelopes },
         model: p.model.clone(),
         word_count: doc.words.len(),
         words,
@@ -719,6 +752,22 @@ fn editor(model: &Model, p: &Project, doc: &ScriptDoc) -> EditorView {
         clarity: a.clarity.exp().clamp(0.0, 1.0),
         pause_settings: model.settings.pauses,
         long_pauses: model.pauses.iter().filter(|x| x.shortened.is_none()).count(),
+        take: model.take.as_ref().map(|t| {
+            let (a, b) = (t.from.saturating_sub(TAKE_CONTEXT), (t.to + TAKE_CONTEXT).min(doc.words.len()));
+            TakeView {
+                before: if a < t.from { doc.excerpt(a, t.from) } else { String::new() },
+                text: doc.excerpt(t.from, t.to),
+                after: if t.to < b { doc.excerpt(t.to, b) } else { String::new() },
+                stage: match t.stage {
+                    TakeStage::Waiting => "waiting",
+                    TakeStage::Recording => "recording",
+                    TakeStage::Finishing => "finishing",
+                },
+                microphone: t.microphone.clone(),
+                problem: t.problem.clone(),
+                can_play: model.words_in_edit(t.from, t.to).is_some(),
+            }
+        }),
         said: model.said.as_ref().map(|s| SaidView { start: s.start, end: s.end, heard: s.heard.clone() }),
     }
 }
@@ -730,7 +779,9 @@ fn removed(map: &EditMap, duration: f64) -> Vec<(f64, f64)> {
     kept.sort_by(|x, y| x.0.total_cmp(&y.0));
     let mut out = Vec::new();
     let mut cursor = 0.0;
-    for (s, e) in kept {
+    // A take the edit plays lies after the recording, and takes nothing out
+    // of it.
+    for (s, e) in kept.into_iter().filter(|k| k.0 < duration) {
         if s > cursor + 1e-3 {
             out.push((cursor, s));
         }
@@ -974,6 +1025,10 @@ pub(crate) fn edits(p: &Project, doc: &ScriptDoc) -> Vec<EditView> {
     for x in &a.divergences {
         let resolution = d.resolution(&x.id);
         let expected = || short(doc, x.from, x.to.max(x.from));
+        // Recorded again since: the take is in the list instead.
+        if resolution == Resolution::KeepScript && !d.live(a, x, &owners) {
+            continue;
+        }
         let (kind, label) = match (resolution, x.kind) {
             (Resolution::Cut, _) => ("cut", format!("Cut “{}”", x.heard)),
             (Resolution::AcceptRead, Kind::Deletion) => ("script", format!("Script drops “{}”", expected())),
@@ -1001,6 +1056,17 @@ pub(crate) fn edits(p: &Project, doc: &ScriptDoc) -> Vec<EditView> {
     for (i, &(f, t)) in d.pickups.iter().enumerate() {
         let at = (f..t).find_map(|w| owners[w].and_then(|k| a.passes[k].read(w))).map_or(0.0, |r| r.start);
         out.push(EditView { id: format!("pickup:{i}"), kind: "pickup", label: format!("Re-record “{}”", short(doc, f, t)), at });
+    }
+    for (i, r) in p.recordings.iter().enumerate() {
+        let (label, at) = match r.words {
+            Some((f, t)) => {
+                let own = a.passes.iter().filter(|k| k.take.is_none());
+                let at = own.filter_map(|k| (f..t).find_map(|w| k.read(w))).map(|r| r.start).fold(f64::INFINITY, f64::min);
+                (format!("Recorded “{}”", short(doc, f, t)), if at.is_finite() { at } else { 0.0 })
+            }
+            None => (format!("Recorded {:.1} s", r.seconds), 0.0),
+        };
+        out.push(EditView { id: format!("take:{i}"), kind: "recorded", label, at });
     }
     for (i, &t) in d.overrides.retakes.iter().enumerate() {
         out.push(EditView { id: format!("retake:{i}"), kind: "retake", label: "Marked as a retake".into(), at: t });

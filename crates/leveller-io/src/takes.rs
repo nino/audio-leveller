@@ -94,6 +94,11 @@ impl ChapterAudio {
         &self.recordings
     }
 
+    /// Whether all of these are in it, each where it says.
+    pub fn holds(&self, recordings: &[Recorded]) -> bool {
+        recordings.iter().all(|r| self.recordings.iter().any(|h| (&h.file, h.at) == (&r.file, r.at)))
+    }
+
     /// Hold these recordings after the chapter's own, reading only the ones
     /// not held already. When one cannot be read nothing changes.
     pub fn set_recordings(&mut self, recording: &Path, recordings: &[Recorded]) -> Result<(), ReaderError> {
@@ -133,8 +138,12 @@ impl ChapterAudio {
     pub(crate) fn model_input(&self, take: Option<&Recorded>) -> Vec<f32> {
         let rate = self.audio.signal.sample_rate();
         let sample = |seconds: f64| (seconds * f64::from(rate)).round() as usize;
-        let range = take.map_or(0..self.own, |r| sample(r.at)..sample(r.end()));
-        let mono = self.audio.signal.to_mono_between(range);
+        self.model_input_between(take.map_or(0..self.own, |r| sample(r.at)..sample(r.end())))
+    }
+
+    pub(crate) fn model_input_between(&self, samples: std::ops::Range<usize>) -> Vec<f32> {
+        let rate = self.audio.signal.sample_rate();
+        let mono = self.audio.signal.to_mono_between(samples);
         leveller_dsp::resample::resample(&[mono], rate, wav2vec2::SAMPLE_RATE).into_iter().next().unwrap_or_default()
     }
 }

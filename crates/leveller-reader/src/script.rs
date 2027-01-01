@@ -260,6 +260,19 @@ impl ScriptDoc {
             .map(|at| (at, at + wanted.len()))
     }
 
+    /// Words `from..to` out to the ends of the sentences they are in.
+    pub fn sentences_around(&self, from: usize, to: usize) -> (usize, usize) {
+        let Some(last) = self.words.len().checked_sub(1) else { return (0, 0) };
+        let (mut a, mut b) = (from.min(last), to.max(from + 1).min(last + 1));
+        while a > 0 && self.words[a - 1].sentence == self.words[a].sentence {
+            a -= 1;
+        }
+        while b <= last && self.words[b].sentence == self.words[b - 1].sentence {
+            b += 1;
+        }
+        (a, b)
+    }
+
     /// The text of words `from..to`, as written, without what surrounds them.
     pub fn excerpt(&self, from: usize, to: usize) -> String {
         if from >= to || to > self.words.len() {

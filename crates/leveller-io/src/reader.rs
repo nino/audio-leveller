@@ -14,6 +14,7 @@
 //! its recording and its takes on one timeline ([`ChapterAudio`]), which is put
 //! together in memory when the chapter is opened.
 
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use crate::takes::{ChapterAudio, Recorded, TAKE_GAP, takes_dir};
@@ -342,11 +343,85 @@ fn frame_levels(input: &[f32]) -> Vec<f32> {
         .collect()
 }
 
+/// What the models are given of one recording.
+struct Sound {
+    /// Mono at 16 kHz.
+    samples: Vec<f32>,
+    /// Which of them are the recording; the rest is company for it, and what
+    /// is heard there is thrown away.
+    own: Range<usize>,
+}
+
+/// How much of the chapter a take is given for company either side, and the
+/// silence between them.
+const COMPANY_FRAMES: usize = 400;
+const COMPANY_GAP: usize = 25 * FRAME_SAMPLES;
+/// Speech is what comes within this of the loud parts of a recording.
+const SPEECH_RANGE_DB: f32 = 25.0;
+
+impl Sound {
+    fn alone(samples: Vec<f32>) -> Self {
+        Self { own: 0..samples.len(), samples }
+    }
+
+    /// A take, heard after some of the chapter and before it again.
+    ///
+    /// The models were trained on utterances of many seconds, and a word or
+    /// two on their own are lost on them: of a clip of a single word the
+    /// aligner spells nothing at all, and the same clip with eight seconds of
+    /// reading round it is heard nearly every time.
+    fn in_company(take: Vec<f32>, company: &[f32]) -> Self {
+        let company = &company[..company.len() / FRAME_SAMPLES * FRAME_SAMPLES];
+        if company.is_empty() {
+            return Self::alone(take);
+        }
+        // As loud as the take, which has its own distance from its own
+        // microphone: the quieter of two would be the one not listened to.
+        let gain = 10.0f32.powf(((loud_level(&frame_levels(&take)) - loud_level(&frame_levels(company))) / 20.0).clamp(-2.0, 2.0));
+        let (gap, company) = (vec![0.0; COMPANY_GAP], company.iter().map(|s| s * gain).collect::<Vec<_>>());
+        let from = company.len() + gap.len();
+        let own = from..from + take.len();
+        Self { samples: [&company[..], &gap, &take, &gap, &company].concat(), own }
+    }
+
+    fn take(&self) -> &[f32] {
+        &self.samples[self.own.clone()]
+    }
+
+    fn frames(&self) -> usize {
+        self.own.len().div_ceil(FRAME_SAMPLES)
+    }
+}
+
+/// The level of a recording's loud parts: what is exceeded a twentieth of the
+/// time.
+fn loud_level(levels: &[f32]) -> f32 {
+    let mut sorted = levels.to_vec();
+    sorted.sort_by(f32::total_cmp);
+    sorted.get(sorted.len() * 19 / 20).copied().unwrap_or(SILENT_DB)
+}
+
+/// The frames with the most speech in them, of a recording with these levels.
+fn most_speech(levels: &[f32]) -> Range<usize> {
+    let count = COMPANY_FRAMES.min(levels.len());
+    let speech = loud_level(levels) - SPEECH_RANGE_DB;
+    let spoken = |f: &usize| levels[*f] > speech;
+    let mut inside = (0..count).filter(spoken).count();
+    let (mut best, mut from) = (inside, 0);
+    for end in count..levels.len() {
+        inside = inside + usize::from(spoken(&end)) - usize::from(spoken(&(end - count)));
+        if inside > best {
+            (best, from) = (inside, end + 1 - count);
+        }
+    }
+    from..from + count
+}
+
 /// What the model heard, from the cache when the cache is for this
 /// recording, otherwise by running it.
-fn emissions(cache: &Cache, input: &[f32], progress: &(dyn Fn(Phase, f64) + Sync)) -> Result<Emissions, ReaderError> {
-    let fingerprint = fingerprint(input);
-    let frames = input.len().div_ceil(FRAME_SAMPLES);
+fn emissions(cache: &Cache, sound: &Sound, progress: &(dyn Fn(Phase, f64) + Sync)) -> Result<Emissions, ReaderError> {
+    let fingerprint = fingerprint(&sound.samples);
+    let frames = sound.frames();
     if let Some(cached) = read_emissions(&cache.emissions(), fingerprint, frames * SYMBOLS) {
         return Ok(cached);
     }
@@ -357,9 +432,10 @@ fn emissions(cache: &Cache, input: &[f32], progress: &(dyn Fn(Phase, f64) + Sync
     let model = Wav2Vec2::load().map_err(|e| ReaderError::Model(e.to_string()))?;
     progress(Phase::Listening, 0.0);
     let logp = model
-        .emissions(input, &|f| progress(Phase::Listening, f))
+        .emissions(&sound.samples, &|f| progress(Phase::Listening, f))
         .map_err(|e| ReaderError::Model(e.to_string()))?;
-    let e = Emissions::new(FRAME_SEC, SYMBOLS, logp);
+    let from = sound.own.start / FRAME_SAMPLES;
+    let e = Emissions::new(FRAME_SEC, SYMBOLS, logp[from * SYMBOLS..(from + frames) * SYMBOLS].to_vec());
     // A cache that cannot be written only costs time next run.
     let _ = write_emissions(&cache.emissions(), fingerprint, &e);
     Ok(e)
@@ -369,11 +445,11 @@ fn emissions(cache: &Cache, input: &[f32], progress: &(dyn Fn(Phase, f64) + Sync
 /// recording and this model, otherwise by running it.
 fn transcribed(
     cache: &Cache,
-    input: &[f32],
+    sound: &Sound,
     spec: &TranscriberSpec,
     progress: &(dyn Fn(Phase, f64) + Sync),
 ) -> Result<Vec<Written>, ReaderError> {
-    let fingerprint = fingerprint(input);
+    let fingerprint = fingerprint(&sound.samples);
     if let Some(words) = cached_words(cache, fingerprint, spec) {
         return Ok(words);
     }
@@ -384,11 +460,18 @@ fn transcribed(
     progress(Phase::LoadingModel, 0.0);
     let model = Tdt::load(spec).map_err(|e| ReaderError::Model(e.to_string()))?;
     progress(Phase::Transcribing, 0.0);
+    let seconds = |samples: usize| samples as f64 / f64::from(wav2vec2::SAMPLE_RATE);
+    let (from, length) = (seconds(sound.own.start), seconds(sound.own.len()));
+    let company = sound.own.len() < sound.samples.len();
     let words: Vec<(String, f64, f64)> = model
-        .transcribe(input, &|f| progress(Phase::Transcribing, f))
+        .transcribe(&sound.samples, &|f| progress(Phase::Transcribing, f))
         .map_err(|e| ReaderError::Model(e.to_string()))?
         .into_iter()
-        .map(|w| (w.text, w.start, w.end))
+        .map(|w| (w.text, w.start - from, w.end - from))
+        // A word is placed a little early as often as not, into the silence
+        // before it.
+        .filter(|w| !company || (-0.3..length).contains(&w.1))
+        .map(|(text, start, end)| if company { (text, start.max(0.0), end.min(length)) } else { (text, start, end) })
         .collect();
     // A cache that cannot be written only costs time next run.
     if let Ok(text) = serde_json::to_string(&WordsCache {
@@ -537,17 +620,17 @@ impl Inputs {
         self.recording == recording && self.script == script && self.model == model
     }
 
-    /// These with the recordings `audio` holds after the chapter's own, so
+    /// These with `recordings`, which `audio` holds, after the chapter's own, so
     /// that the models listen only to what was not heard before. None when
     /// that needs a model and `run_models` is false.
     pub fn with_recordings(
         &self,
         audio: &ChapterAudio,
+        recordings: &[Recorded],
         transcriber: &TranscriberSpec,
         progress: &(dyn Fn(Phase, f64) + Sync),
         run_models: bool,
     ) -> Result<Option<Self>, ReaderError> {
-        let recordings = audio.recordings();
         let same = |a: &Recorded, b: &Recorded| (&a.file, a.at, a.seconds) == (&b.file, b.at, b.seconds);
         let kept = self.recordings.iter().zip(recordings).take_while(|(a, b)| same(a, b)).count();
         let frame = |seconds: f64| (seconds / FRAME_SEC).round() as usize;
@@ -567,10 +650,16 @@ impl Inputs {
             memo: self.memo.up_to(frames),
         };
         let doc = ScriptDoc::parse(&self.script);
+        let company = audio.company(&self.levels[..self.ends[0]]);
         for r in &recordings[kept..] {
             let cache = Cache::of_take(&self.recording, &r.file);
-            let input = audio.model_input(Some(r));
-            let Some(taken) = listen(&cache, &input, &doc, transcriber, progress, run_models)? else { return Ok(None) };
+            let sound = Sound::in_company(audio.model_input(Some(r)), &company);
+            let Some(mut taken) = listen(&cache, &sound, &doc, transcriber, progress, run_models)? else { return Ok(None) };
+            // A transcriber writes sentences, and can make nothing of a word
+            // said on its own. The aligner spells whatever it hears.
+            if taken.heard.is_empty() {
+                taken.heard = ctc::greedy(&taken.emissions);
+            }
             let at = frame(r.at);
             out.emissions.extend_at(at, &taken.emissions);
             out.heard.extend(taken.heard.into_iter().map(|h| Heard { start: h.start + at, end: h.end + at, ..h }));
@@ -579,6 +668,17 @@ impl Inputs {
             out.ends.push(out.emissions.frames);
         }
         Ok(Some(out))
+    }
+}
+
+impl ChapterAudio {
+    /// Some of the chapter's own recording, at these levels, for a take to be
+    /// heard in the company of.
+    fn company(&self, levels: &[f32]) -> Vec<f32> {
+        let rate = f64::from(self.audio.signal.sample_rate());
+        let frames = most_speech(levels);
+        let sample = |frame: usize| ((frame as f64 * FRAME_SEC * rate).round() as usize).min(self.own);
+        self.model_input_between(sample(frames.start)..sample(frames.end))
     }
 }
 
@@ -594,32 +694,31 @@ struct Listened {
 /// to run.
 fn listen(
     cache: &Cache,
-    input: &[f32],
+    sound: &Sound,
     doc: &ScriptDoc,
     transcriber: &TranscriberSpec,
     progress: &(dyn Fn(Phase, f64) + Sync),
     run_models: bool,
 ) -> Result<Option<Listened>, ReaderError> {
     let e = if run_models {
-        emissions(cache, input, progress)?
+        emissions(cache, sound, progress)?
     } else {
-        let frames = input.len().div_ceil(FRAME_SAMPLES);
-        match read_emissions(&cache.emissions(), fingerprint(input), frames * SYMBOLS) {
+        match read_emissions(&cache.emissions(), fingerprint(&sound.samples), sound.frames() * SYMBOLS) {
             Some(e) => e,
             None => return Ok(None),
         }
     };
     let heard = match transcriber.kind {
         Kind::Ctc => ctc::greedy(&e),
-        Kind::Tdt if run_models => transcript::heard(&e, &transcribed(cache, input, transcriber, progress)?),
-        Kind::Tdt => match cached_words(cache, fingerprint(input), transcriber) {
+        Kind::Tdt if run_models => transcript::heard(&e, &transcribed(cache, sound, transcriber, progress)?),
+        Kind::Tdt => match cached_words(cache, fingerprint(&sound.samples), transcriber) {
             Some(words) => transcript::heard(&e, &words),
             None => return Ok(None),
         },
     };
     progress(Phase::Aligning, 0.0);
     let heard = vocabulary::boost(&e, &heard, &vocabulary::rare_words(doc));
-    Ok(Some(Listened { heard, levels: frame_levels(input), emissions: e }))
+    Ok(Some(Listened { heard, levels: frame_levels(sound.take()), emissions: e }))
 }
 
 /// The [`Inputs`] for analysing `recording` (already read as `audio`)
@@ -637,7 +736,7 @@ pub fn prepare(
 ) -> Result<Option<Inputs>, ReaderError> {
     let doc = ScriptDoc::parse(script);
     let cache = Cache::of_recording(recording);
-    let Some(own) = listen(&cache, &audio.model_input(None), &doc, transcriber, progress, run_models)? else {
+    let Some(own) = listen(&cache, &Sound::alone(audio.model_input(None)), &doc, transcriber, progress, run_models)? else {
         return Ok(None);
     };
     let inputs = Inputs {
@@ -658,7 +757,7 @@ pub fn prepare(
     if audio.recordings().is_empty() {
         return Ok(Some(inputs));
     }
-    inputs.with_recordings(audio, transcriber, progress, run_models)
+    inputs.with_recordings(audio, audio.recordings(), transcriber, progress, run_models)
 }
 
 /// Analyse from [`Inputs`] and save the project with `decisions`, which the
@@ -931,8 +1030,10 @@ mod tests {
         writer.append(&vec![0.25; e.frames * FRAME_SAMPLES]).unwrap();
         let (file, seconds) = writer.finish().unwrap();
         let take = Recorded { file, at, seconds, words: Some(words) };
-        let input = ChapterAudio::read(wav, std::slice::from_ref(&take)).unwrap().model_input(Some(&take));
-        write_emissions(&Cache::of_take(wav, &take.file).emissions(), fingerprint(&input), &e).unwrap();
+        let audio = ChapterAudio::read(wav, std::slice::from_ref(&take)).unwrap();
+        let company = audio.company(&frame_levels(&audio.model_input(None)));
+        let sound = Sound::in_company(audio.model_input(Some(&take)), &company);
+        write_emissions(&Cache::of_take(wav, &take.file).emissions(), fingerprint(&sound.samples), &e).unwrap();
         take
     }
 
@@ -945,7 +1046,7 @@ mod tests {
         assert!(at >= first.analysis.duration + 1.0 && at.fract() == 0.0);
         let take = cached_take(&wav, "sat on the mat", at, (5, 6));
         audio.set_recordings(&wav, std::slice::from_ref(&take)).unwrap();
-        let inputs = kept.with_recordings(&audio, &WAV2VEC2_READING, &|_, _| {}, false).unwrap().unwrap();
+        let inputs = kept.with_recordings(&audio, std::slice::from_ref(&take), &WAV2VEC2_READING, &|_, _| {}, false).unwrap().unwrap();
         assert!(inputs.are_for(&wav, script, WAV2VEC2_READING.id, std::slice::from_ref(&take)));
         let project = analyse_inputs(&inputs, Decisions::default()).unwrap();
         assert_eq!(project.recordings, std::slice::from_ref(&take));
@@ -961,9 +1062,23 @@ mod tests {
         assert_eq!(from_disk.analysis, project.analysis);
 
         // And taken away again, it is as it was.
-        audio.set_recordings(&wav, &[]).unwrap();
-        let without = inputs.with_recordings(&audio, &WAV2VEC2_READING, &|_, _| {}, false).unwrap().unwrap();
+        let without = inputs.with_recordings(&audio, &[], &WAV2VEC2_READING, &|_, _| {}, false).unwrap().unwrap();
         assert_eq!(analyse_inputs(&without, Decisions::default()).unwrap(), first);
+    }
+
+    #[test]
+    fn a_take_is_heard_in_company_as_loud_as_itself() {
+        // Ten quiet seconds, then ten of speech, as the levels have it.
+        let levels: Vec<f32> = (0..1000).map(|f| if f < 500 { -70.0 } else { -20.0 }).collect();
+        assert_eq!(most_speech(&levels), 500..900);
+        assert_eq!(most_speech(&levels[..100]), 0..100, "all of a short one");
+
+        let sound = Sound::in_company(vec![0.01; 5_000], &vec![0.1; 128_100]);
+        assert_eq!(sound.own.start % FRAME_SAMPLES, 0, "the take starts on a frame");
+        assert_eq!(sound.take(), [0.01; 5_000]);
+        assert!((sound.samples[0] - 0.01).abs() < 1e-4, "{}", sound.samples[0]);
+        assert_eq!(sound.samples.len(), 2 * (128_000 + COMPANY_GAP) + 5_000);
+        assert_eq!(Sound::in_company(vec![0.01; 5_000], &[]).own, 0..5_000);
     }
 
     #[test]

@@ -1173,6 +1173,9 @@ fn comp_parts(analysis: &Analysis, group: &RetakeGroup, owner: &[Option<usize>],
     // Whether the piece before kept the reader's pause, so this one starts
     // at its word with only room to settle.
     let mut paused = false;
+    // Where the next piece starts, when that is before its word: in the pause
+    // it was given to play.
+    let mut early: Option<(f64, f64)> = None;
     for (k, s) in segs.iter().enumerate() {
         let pass = &analysis.passes[group.passes[s.member]];
         let (Some(first), Some(last)) = (pass.read(s.from), pass.read(s.to - 1)) else { continue };
@@ -1182,9 +1185,10 @@ fn comp_parts(analysis: &Analysis, group: &RetakeGroup, owner: &[Option<usize>],
             _ => first.gap_before.min(MAX_WINDOW),
         };
         let trimmed = trim(s);
-        let (start, lead) = match trimmed.and_then(|t| t.start) {
-            Some(t) => (t, 0.0),
-            None => (first.start, lead),
+        let (start, lead) = match (trimmed.and_then(|t| t.start), early.take()) {
+            (Some(t), _) => (t, 0.0),
+            (None, Some(early)) => early,
+            (None, None) => (first.start, lead),
         };
         if let Some(end) = trimmed.and_then(|t| t.end) {
             out.push((*s, Piece { start, end, lead, tail: 0.0, fill: None }));
@@ -1194,6 +1198,27 @@ fn comp_parts(analysis: &Analysis, group: &RetakeGroup, owner: &[Option<usize>],
         if k + 1 == segs.len() {
             out.push((*s, Piece { start, end: last.end, lead, tail: 0.0, fill: None }));
             break;
+        }
+        // Back from a take to the chapter's own recording, the pause is the
+        // one the chapter has there. The take's own is how long it was until
+        // the person reached the Stop button.
+        let next = segs.get(k + 1).filter(|n| n.from == s.to && trim(n).is_none_or(|t| t.start.is_none()));
+        let pause = next
+            .map(|n| (&analysis.passes[group.passes[n.member]], n.from))
+            .filter(|(own, _)| pass.take.is_some() && own.take.is_none())
+            .filter(|(own, w)| own.read(w - 1).is_some())
+            .and_then(|(own, w)| own.read(w));
+        if let Some(after) = pause {
+            let pause = after.gap_before;
+            // The end of a word dies away after where it is timed to end, so
+            // some of the silence is the take's.
+            let taken = last.gap_after.min(pause / 2.0).min(MAX_WINDOW);
+            // Half the guard each side of the cut, which is in silence twice.
+            let guard = (taken / 2.0).min(JOIN_GUARD / 2.0);
+            early = Some((after.start - (pause - taken) + guard, guard));
+            paused = false;
+            out.push((*s, Piece { start, end: last.end + taken - guard, lead, tail: guard, fill: None }));
+            continue;
         }
         // Where the take carries on past the join, the pause after its last
         // word is the one the reader made there, before the words given up
@@ -1551,17 +1576,7 @@ pub fn punch_list(script: &ScriptDoc, analysis: &Analysis, decisions: &Decisions
         .filter(|d| decisions.resolution(&d.id) == Resolution::KeepScript && decisions.live(analysis, d, &owners))
         .map(|d| {
             // Out to the sentence around the problem.
-            let sentence_of = |w: usize| script.words.get(w).map(|s| s.sentence);
-            let anchor = d.from.min(script.words.len().saturating_sub(1));
-            let s = sentence_of(anchor);
-            let mut a = anchor;
-            while a > 0 && sentence_of(a - 1) == s {
-                a -= 1;
-            }
-            let mut b = d.to.max(anchor + 1);
-            while b < script.words.len() && sentence_of(b) == s {
-                b += 1;
-            }
+            let (a, b) = script.sentences_around(d.from, d.to);
             PunchItem {
                 id: d.id.clone(),
                 from: a,
@@ -1644,6 +1659,22 @@ mod tests {
         assert!(silences(&a).iter().all(|&(x, y)| a.take_at(x) == a.take_at(y)));
         let (from, to) = room_tone(&a, &[], 0.01).unwrap_or((0.0, 0.0));
         assert!(to <= a.duration, "{from}..{to}");
+    }
+
+    #[test]
+    fn the_pause_after_a_take_is_the_chapters() {
+        let script = "It was late. The old cat sat down by the fire. Then the rain came and we went home.";
+        let said = "it was late the cold cat sat down by the fire / then the rain came and we went home";
+        for words in [(3, 11), (10, 11)] {
+            let (_, a) = analyse_takes(script, said, &[("the old cat sat down by the fire", Some(words))]);
+            let d = Decisions::default();
+            let own = a.passes.iter().filter(|p| p.take.is_none()).find_map(|p| p.read(11)).unwrap();
+            let fire = a.passes.iter().find(|p| p.take.is_some()).and_then(|p| p.read(10)).unwrap();
+            assert!(own.gap_before > 0.5, "{}", own.gap_before);
+            let map = EditMap::new(&d.pieces(&a));
+            let pause = map.to_edit(own.start).unwrap() - map.to_edit(fire.end - 1e-6).unwrap();
+            assert!((pause - own.gap_before).abs() < 2.0 * JOIN_GUARD, "{pause} for {}", own.gap_before);
+        }
     }
 
     #[test]

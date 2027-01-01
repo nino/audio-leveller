@@ -197,9 +197,31 @@ export interface SaidView {
   heard: string;
 }
 
+/** Words being recorded again. */
+export interface TakeView {
+  /** The words, and the script either side of them. */
+  before: string;
+  text: string;
+  after: string;
+  stage: "waiting" | "recording" | "finishing";
+  /** Its name, once it is open. */
+  microphone: string | null;
+  problem: string | null;
+  /** The edit has a reading of the words. */
+  canPlay: boolean;
+}
+
+/** What the microphone hears, twenty times a second while it is open. */
+export interface Meter {
+  /** The loudest sample since the last one, 1 being full scale. */
+  peak: number;
+  /** How long the take is, while one is recorded. */
+  seconds: number | null;
+}
+
 export interface EditView {
   id: string;
-  kind: "cut" | "script" | "pickup" | "takes" | "retake" | "pause" | "heard" | "said";
+  kind: "cut" | "script" | "pickup" | "takes" | "retake" | "pause" | "heard" | "said" | "recorded";
   label: string;
   /** In seconds of the recording. */
   at: number;
@@ -214,7 +236,7 @@ export interface EditorView {
   removed: [number, number][];
   /** Of those, the ones cut by hand. */
   cuts: [number, number][];
-  /** How many peaks the shell holds; fetch them again when it changes. */
+  /** Which waveform the shell holds, 0 for none; fetch it again when it changes. */
   envelope: number;
   model: string;
   wordCount: number;
@@ -241,6 +263,7 @@ export interface EditorView {
   longPauses: number;
   /** A correction of what was said, being written. */
   said: SaidView | null;
+  take: TakeView | null;
 }
 
 export interface Chapter {
@@ -339,7 +362,13 @@ export type Input =
   | { kind: "hear"; hear: Hear }
   | { kind: "cut"; from: number; to: number }
   | { kind: "restore"; from: number; to: number }
-  | { kind: "pickup"; from: number; to: number }
+  | { kind: "askTake"; from: number; to: number }
+  | { kind: "askTakeAt"; id: string }
+  | { kind: "startTake" }
+  | { kind: "stopTake" }
+  | { kind: "cancelTake" }
+  | { kind: "listTake" }
+  | { kind: "playTakeWords" }
   | { kind: "shortenPause"; start: number; end: number; keep: number | null }
   | { kind: "shortenAllPauses" }
   | { kind: "addPause"; at: number }
@@ -381,4 +410,6 @@ export const shell = {
    */
   onPlayhead: (callback: (playhead: [number, number] | null) => void): Promise<UnlistenFn> =>
     listen<[number, number] | null>("playhead", (event) => callback(event.payload)),
+  onMicrophone: (callback: (meter: Meter) => void): Promise<UnlistenFn> =>
+    listen<Meter>("microphone", (event) => callback(event.payload)),
 };
