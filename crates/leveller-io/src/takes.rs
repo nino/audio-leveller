@@ -157,6 +157,10 @@ const PEAK_DB: f64 = -1.0;
 const WORDS_OWN_DB: f64 = 3.0;
 /// Further than this from how loud the chapter was, it is another recording.
 const SAME_DB: f64 = 0.1;
+/// How far over the quiet of the room something is when it is not the room,
+/// and how far under the loud parts a whisper can be.
+const OVER_ROOM_DB: f64 = 10.0;
+const WHISPER_RANGE_DB: f64 = 45.0;
 /// What is kept of a session before its first syllable, for the breath, and
 /// after its last, for the pause there would have been had it gone on. The
 /// rest is somebody settling down to read, and getting up again.
@@ -234,7 +238,7 @@ pub fn matched(chapter: &ChapterAudio, reading: &Reading, take: &Signal) -> Matc
     // channel of two is as loud as half of it in both.
     let mono = take.to_mono();
     let frames = loudness_frames(&vec![mono.clone(); signal.channel_count()], take.sample_rate());
-    let spoken = spoken_frames(&frames);
+    let spoken = spoken_frames(&frames, SPEECH_RANGE_DB);
     let gain_db = match (level(&reading.around), speech_level(&frames[spoken.clone()])) {
         (Some(around), Some(take_level)) => {
             let words = level(&reading.words).unwrap_or(around);
@@ -251,9 +255,17 @@ pub fn matched(chapter: &ChapterAudio, reading: &Reading, take: &Signal) -> Matc
 
 /// The seconds of a recording somebody is reading in, with room for a breath
 /// before and a pause after: what of it a session puts in the chapter.
+///
+/// Further down than [`SPEECH_RANGE_DB`], to where the room begins: what is
+/// left out here is not in the chapter at all, and a last line can be a
+/// whisper.
 pub fn spoken(recording: &Signal) -> (f64, f64) {
     let frames = loudness_frames(&[recording.to_mono()], recording.sample_rate());
-    let spoken = spoken_frames(&frames);
+    let mut sorted = frames.clone();
+    sorted.sort_by(f64::total_cmp);
+    let room = sorted.get(sorted.len() / 10).copied().unwrap_or_default() * ratio(OVER_ROOM_DB);
+    let range = loud(&frames).map_or(SPEECH_RANGE_DB, |loud| 10.0 * (loud / room.max(1e-12)).log10());
+    let spoken = spoken_frames(&frames, range.clamp(SPEECH_RANGE_DB, WHISPER_RANGE_DB));
     let frame = |seconds: f64| (seconds / LEVEL_FRAME_SEC).round() as usize;
     let from = spoken.start.saturating_sub(frame(LEAD_SEC));
     let to = (spoken.end + frame(TAIL_SEC)).min(frames.len());
@@ -289,11 +301,11 @@ fn loud(frames: &[f64]) -> Option<f64> {
 }
 
 /// From the first syllable to the last, without the wait before them and the
-/// click of the key after.
-fn spoken_frames(frames: &[f64]) -> Range<usize> {
+/// click of the key after: what is within `range_db` of the loud parts.
+fn spoken_frames(frames: &[f64], range_db: f64) -> Range<usize> {
     let all = 0..frames.len();
     let Some(loud) = loud(frames) else { return all };
-    let quiet = loud / ratio(SPEECH_RANGE_DB);
+    let quiet = loud / ratio(range_db);
     let syllable = |f: &usize| frames[*f..*f + SYLLABLE_FRAMES].iter().all(|&z| z >= quiet);
     let mut starts = (0..(frames.len() + 1).saturating_sub(SYLLABLE_FRAMES)).filter(syllable);
     let Some(first) = starts.next() else { return all };
@@ -625,25 +637,30 @@ impl TakeWriter {
     }
 
     /// Make what was recorded a take: the channel somebody spoke into, as a
-    /// mono WAV. Returns its file's name and its length in seconds.
-    pub fn finish(self) -> Result<(String, f64), ReaderError> {
+    /// mono WAV. Returns its file's name and its length in seconds. Where that
+    /// fails, for want of room on the disk, it can be done again.
+    pub fn finish(&mut self) -> Result<(String, f64), ReaderError> {
         let seconds = self.seconds();
         let Self { part, take, file, rate, energy, .. } = self;
         let failed = |source| ReaderError::Write { path: part.clone(), source };
-        drop(file.into_inner().map_err(|e| failed(e.into_error()))?);
+        file.flush().map_err(failed)?;
         let loudest = (0..energy.len()).max_by(|&a, &b| energy[a].total_cmp(&energy[b]).then(b.cmp(&a))).unwrap_or(0);
-        let mut raw = BufReader::new(File::open(&part).map_err(failed)?);
+        let mut raw = BufReader::new(File::open(&*part).map_err(failed)?);
         let mut mono = Vec::new();
         let mut frame = vec![0u8; energy.len() * 4];
         while raw.read_exact(&mut frame).is_ok() {
             let bytes = &frame[loudest * 4..loudest * 4 + 4];
             mono.push(f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
         }
-        let audio = Audio { signal: leveller_dsp::Signal::mono(rate, mono), bit_depth: TAKE_BITS, format: SampleFormat::Int };
+        let audio = Audio { signal: leveller_dsp::Signal::mono(*rate, mono), bit_depth: TAKE_BITS, format: SampleFormat::Int };
         let bytes = leveller_wav::encode(&audio).map_err(|e| ReaderError::Project(e.to_string()))?;
-        std::fs::write(&take, bytes).map_err(|source| ReaderError::Write { path: take.clone(), source })?;
+        if let Err(source) = std::fs::write(&*take, bytes) {
+            // Half of one is not a recording.
+            let _ = std::fs::remove_file(&*take);
+            return Err(ReaderError::Write { path: take.clone(), source });
+        }
         // Only once the take is there.
-        let _ = std::fs::remove_file(&part);
+        let _ = std::fs::remove_file(&*part);
         Ok((take.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), seconds))
     }
 
@@ -939,6 +956,12 @@ mod tests {
         let (from, to) = spoken(&Signal::mono(48_000, voice(48_000, 6.2, 0.1)));
         assert!(from == 0.0 && (to - 6.2).abs() < 0.03, "{from} {to}");
         assert_eq!(spoken(&Signal::mono(48_000, vec![0.0; 48_010])), (0.0, 1.0));
+        // In a room that can be heard, a last line in a whisper.
+        let still = |seconds: f64| vec![0.0; (seconds * 48_000.0) as usize];
+        let mut read = [still(4.0), voice(48_000, 6.2, 0.1), still(1.0), voice(48_000, 2.0, 0.006), still(3.0)].concat();
+        read.iter_mut().enumerate().for_each(|(i, s)| *s += ((i * 7919) % 101) as f32 * 1e-5 - 5e-4);
+        let (from, to) = spoken(&Signal::mono(48_000, read));
+        assert!((from - 3.7).abs() < 0.03 && (to - 13.7).abs() < 0.15, "{from} {to}");
     }
 
     #[test]

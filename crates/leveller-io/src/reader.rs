@@ -619,7 +619,13 @@ pub fn analyse_recording(
     let kept = kept.reopened(audio.seconds());
     audio.put(recording, &audio.beside(kept.parts), true)?;
     let inputs = prepare(recording, &audio, script, transcriber, progress, true)?.ok_or(ReaderError::NoModel)?;
-    let project = analyse_inputs(&inputs, kept.decisions)?;
+    let mut decisions = kept.decisions;
+    // A session whose file is gone has nothing read in it now, and minutes of
+    // silence are no part of the edit. Before the analysis, which saves them.
+    for (_, from, to) in audio.missing() {
+        decisions.cut(from, to);
+    }
+    let project = analyse_inputs(&inputs, decisions)?;
     Ok((project, audio, inputs))
 }
 
@@ -628,6 +634,9 @@ fn saved(recording: &Path, script: &str) -> Result<Kept, ReaderError> {
     let old = match load_project(recording) {
         Ok(Some(old)) => old,
         Ok(None) => return Ok(Kept::default()),
+        // It is all that says what its sessions are: without it they would be
+        // files nobody can open.
+        Err(e @ ReaderError::Project(_)) if !recording.is_file() => return Err(e),
         Err(ReaderError::Project(_)) => {
             set_aside(recording)?;
             return Ok(Kept::default());
@@ -1294,6 +1303,23 @@ mod tests {
         assert_eq!(analysed(None).0.analysis, both.analysis);
         let saved = std::fs::read_to_string(project_file(&wav)).unwrap();
         assert!(saved.contains("\"scripted\": true") && saved.contains("\"sessions\""));
+
+        // Without the file of one, what was read in it is to be read again,
+        // and its silence is not in the edit.
+        std::fs::remove_file(crate::takes::takes_dir(&wav).join(&two.file)).unwrap();
+        let (gone, audio, _) = analysed(None);
+        assert_eq!(audio.missing().count(), 1);
+        assert!(gone.analysis.unread.contains(&(6, 12)), "{:?}", gone.analysis.unread);
+        let (_, from, to) = audio.missing().next().unwrap();
+        assert!(gone.decisions.pieces(&gone.analysis).iter().all(|p| p.start >= to - 0.011 || p.end <= from + 0.011));
+        assert_eq!(load_project(&wav).unwrap().unwrap().decisions.cuts, gone.decisions.cuts);
+
+        // And without a project that can be read it is left as it was, since
+        // there is no recording to begin again from.
+        std::fs::write(project_file(&wav), "{").unwrap();
+        let failed = analyse_recording(&wav, script, None, &WAV2VEC2_READING, &|_, _| {});
+        assert!(matches!(failed, Err(ReaderError::Project(_))));
+        assert_eq!(std::fs::read_to_string(project_file(&wav)).unwrap(), "{");
     }
 
     #[test]

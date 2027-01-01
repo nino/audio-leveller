@@ -508,7 +508,8 @@ impl Analysis {
     /// about tomorrow, can be taken for the last line of a chapter that is
     /// half read. Nor the first that was not: a word left out on page one is
     /// not where the reading stopped. It is where the most was read before
-    /// and the least after, a word read weighing as much as several not.
+    /// and the least after, a word read weighing as much as several not; and
+    /// past any words from there on that a take has read already.
     pub fn read_until(&self, words: usize) -> Option<usize> {
         const READ: i64 = 4;
         let mut read = vec![false; words];
@@ -524,7 +525,8 @@ impl Analysis {
                 (until, most) = (w + 1, so_far);
             }
         }
-        (until < words).then_some(until)
+        let in_a_take = |w: usize| self.passes.iter().any(|p| p.take.is_some() && p.words.iter().any(|r| r.word == w));
+        (until..words).find(|&w| !in_a_take(w))
     }
 
     /// Where the timeline ends, takes and all.
@@ -1926,6 +1928,9 @@ mod tests {
         // And in a take it is not the chapter's reading at all.
         stray.passes[1].take = Some(0);
         assert_eq!(stray.read_until(90), Some(40));
+        // But what is left and is in one is not left to read.
+        stray.passes[1].words.iter_mut().zip(40..).for_each(|(r, w)| r.word = w);
+        assert_eq!((stray.read_until(90), stray.read_until(42)), (Some(42), None));
         // Nor is a word left out near the start where it stopped.
         let mut skipped = a.clone();
         skipped.passes[0].words.retain(|r| r.word != 3);

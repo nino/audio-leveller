@@ -849,7 +849,7 @@ fn write_outputs(
     // listener.
     let pieces = project.decisions.pieces(&project.analysis);
     if let Some((file, ..)) = audio.missing().find(|&(_, from, to)| pieces.iter().any(|p| p.start < to && p.end > from)) {
-        return Err(format!("{file} could not be read, and words in the edit are from it."));
+        return Err(format!("{file} could not be read. Check the reading again, and record what was in it."));
     }
     let edited = reader::write_edit(&recording, &audio.audio, project).map_err(|e| e.to_string())?;
     if !level {

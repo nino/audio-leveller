@@ -1259,6 +1259,27 @@ fn a_session_with_none_of_the_script_in_it_is_left_out() {
 }
 
 #[test]
+fn what_could_not_be_written_can_be_when_there_is_room() {
+    let first = "it was late the cold cat sat down by the fire";
+    let mut m = begun();
+    let one = sittings(&[first], &[]);
+    m.update(Msg::Microphone(Ok("Desk".into())));
+    m.update(Msg::StartTake);
+    // The disk filled up under it, and ended it.
+    m.update(Msg::Unwritten("no space left".into()));
+    assert_eq!(m.view().editor.unwrap().take.unwrap().stage, "unplaced");
+    assert_eq!(m.microphone(), Microphone::Keeping);
+    m.update(Msg::StartTake);
+    assert_eq!(m.microphone(), Microphone::Finishing);
+    m.update(Msg::Unwritten("no space left".into()));
+    m.update(Msg::StartTake);
+    let Session { file, from, to, level } = one.parts.sessions[0].clone();
+    let taken = Taken { file, seconds: to, spoken: (from, to), level, cut_short: None };
+    assert!(matches!(m.update(Msg::Taken(Ok(taken))), Some(Effect::Analyse { .. })));
+    assert_eq!(m.microphone(), Microphone::Off);
+}
+
+#[test]
 fn a_correction_to_what_both_have_stays_when_a_session_is_taken_back() {
     let first = "it was late the cold cat sat down by the fire";
     let mut m = begun();

@@ -1100,8 +1100,10 @@ function TakeSheet({ take, status, playing, send }: { take: TakeView; status: St
     if (placing || typingIn(e.target) || e.metaKey || e.ctrlKey) return;
     if (e.key === " ") {
       if (!e.repeat) record();
-    } else if (e.key === "Escape") cancel();
-    else return;
+    } else if (e.key === "Escape") {
+      // Left out it is gone, which is for the button that says so.
+      if (take.stage !== "unplaced") cancel();
+    } else return;
     e.preventDefault();
     e.stopPropagation();
   });

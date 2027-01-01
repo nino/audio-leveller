@@ -54,8 +54,15 @@ pub fn thread(app: AppHandle, commands: Receiver<Microphone>) {
             }
             Ok(Microphone::Recording(recording)) => ears.record(&recording),
             Ok(Microphone::Finishing) => {
-                ears.listen();
+                // Not when it is another try at a take that is over.
+                if ears.source.is_some() {
+                    ears.listen();
+                }
                 ears.finish(None);
+            }
+            Ok(Microphone::Keeping) => {
+                on = false;
+                ears.source = None;
             }
             Err(RecvTimeoutError::Timeout) => ears.listen(),
             Err(RecvTimeoutError::Disconnected) => return,
@@ -95,7 +102,7 @@ struct Ears {
     source: Option<Source>,
     /// When opening it was last tried.
     tried: Option<Instant>,
-    take: Option<(TakeWriter, Awake)>,
+    take: Option<(TakeWriter, Option<Awake>)>,
     heard: Vec<f32>,
     /// When something other than an exact zero was last heard.
     sound_at: Instant,
@@ -136,7 +143,7 @@ impl Ears {
         // What was heard before is not in the take.
         source.start();
         match TakeWriter::create(recording, source.channels(), source.sample_rate()) {
-            Ok(take) => self.take = Some((take, Awake::new())),
+            Ok(take) => self.take = Some((take, Some(Awake::new()))),
             Err(e) => publish(&self.app, Msg::Taken(Err(e.to_string()))),
         }
     }
@@ -186,16 +193,17 @@ impl Ears {
 
     /// End the take, if one is being recorded, and hand it over.
     fn finish(&mut self, cut_short: Option<String>) {
-        let Some((take, _)) = self.take.take() else { return };
-        let taken = take
-            .finish()
-            .map(|(file, seconds)| {
+        let Some((take, awake)) = &mut self.take else { return };
+        *awake = None;
+        match take.finish() {
+            Ok((file, seconds)) => {
+                self.take = None;
                 // Where that cannot be told, all of it as it is.
                 let (spoken, level) = crate::heard_in(&self.app, &file).unwrap_or(((0.0, seconds), Matched::default()));
-                Taken { file, seconds, spoken, level, cut_short }
-            })
-            .map_err(|e| e.to_string());
-        publish(&self.app, Msg::Taken(taken));
+                publish(&self.app, Msg::Taken(Ok(Taken { file, seconds, spoken, level, cut_short })));
+            }
+            Err(e) => publish(&self.app, Msg::Unwritten(e.to_string())),
+        }
     }
 }
 

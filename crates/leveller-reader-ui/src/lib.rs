@@ -212,8 +212,9 @@ pub enum TakeStage {
     Recording,
     /// Stopped, and being written.
     Finishing,
-    /// Written, but it could not be put in the chapter: that can be tried
-    /// again, and minutes of reading are not to be done again for want of it.
+    /// It could not be written, or not be put in the chapter once it was.
+    /// That can be tried again, and minutes of reading are not to be done
+    /// again for want of it.
     Unplaced,
 }
 
@@ -227,8 +228,11 @@ pub enum Microphone {
     Listening,
     /// Write a take for this chapter.
     Recording(PathBuf),
-    /// Finish the take and answer with [`Msg::Taken`].
+    /// Finish the take and answer with [`Msg::Taken`], or with
+    /// [`Msg::Unwritten`].
     Finishing,
+    /// Off, with a take it could not finish, which it may be asked to again.
+    Keeping,
 }
 
 /// A recording as the shell wrote it.
@@ -403,6 +407,9 @@ pub enum Msg {
     MicrophoneSilent(bool),
     /// The take is written, or could not be.
     Taken(Result<Taken, String>),
+    /// What was recorded could not be made a take, and the microphone has it
+    /// still.
+    Unwritten(String),
     Analysed(Result<Box<Project>, String>),
     Exported(Result<(PathBuf, Option<PathBuf>), String>),
     /// A save failed. Said out loud, because what failed to save is the
@@ -558,7 +565,8 @@ pub struct Model {
     /// what the transcript heard there, to start from.
     said: Option<SaidDraft>,
     take: Option<TakeDraft>,
-    /// The session last recorded, until it is in the chapter.
+    /// The session last recorded, once it is written and until it is in the
+    /// chapter.
     unplaced: Option<Taken>,
     hidden: BTreeSet<Class>,
     undo: Vec<Kept>,
@@ -636,6 +644,7 @@ impl Model {
                 TakeStage::Waiting => Microphone::Listening,
                 TakeStage::Recording => Microphone::Recording(recording.clone()),
                 TakeStage::Finishing => Microphone::Finishing,
+                TakeStage::Unplaced if self.unplaced.is_none() => Microphone::Keeping,
                 TakeStage::Unplaced => Microphone::Off,
             },
             _ => Microphone::Off,
@@ -862,6 +871,11 @@ impl Model {
                 None
             }
             Msg::Taken(result) => self.taken(result),
+            Msg::Unwritten(message) => {
+                let take = self.take.as_mut().filter(|t| matches!(t.stage, TakeStage::Recording | TakeStage::Finishing))?;
+                (take.stage, take.problem) = (TakeStage::Unplaced, Some(format!("The recording could not be written: {message}")));
+                None
+            }
             Msg::Analysed(result) => {
                 if !self.analysing() {
                     return None;
@@ -1306,8 +1320,12 @@ impl Model {
             }
             Msg::StartTake => {
                 if self.take.as_ref().is_some_and(|t| t.stage == TakeStage::Unplaced) {
-                    let taken = self.unplaced.take()?;
-                    return self.taken(Ok(taken));
+                    if let Some(taken) = self.unplaced.take() {
+                        return self.taken(Ok(taken));
+                    }
+                    let take = self.take.as_mut()?;
+                    (take.stage, take.problem) = (TakeStage::Finishing, None);
+                    return None;
                 }
                 // An export still writing holds the analysis the take will need.
                 if self.is_working() {

@@ -1399,6 +1399,8 @@ pub fn pause_point(analysis: &Analysis, source: f64) -> f64 {
 /// part of any silence long enough to hold one, judged by its loudest peak
 /// so a click or a breath rules a stretch out. `envelope` holds the peak of
 /// every `envelope_sec` of the recording; without it, the longest silence.
+/// Nothing at all is not the quiet of a room, and is taken only when there is
+/// no other.
 ///
 /// Only the chapter's own: a take has its own room and microphone, and can be
 /// taken away again.
@@ -1416,7 +1418,8 @@ pub fn room_tone(analysis: &Analysis, envelope: &[f32], envelope_sec: f64) -> Op
         let (i, j) = ((a / envelope_sec) as usize, ((b / envelope_sec).ceil() as usize).min(envelope.len()));
         envelope.get(i..j).map_or(0.0, |peaks| peaks.iter().copied().fold(0.0f32, f32::max))
     };
-    candidates.min_by(|&x, &y| loudest(x).total_cmp(&loudest(y)).then((y.1 - y.0).total_cmp(&(x.1 - x.0))))
+    let tone = |s: (f64, f64)| Some(loudest(s)).filter(|&peak| peak > 0.0).unwrap_or(f32::INFINITY);
+    candidates.min_by(|&x, &y| tone(x).total_cmp(&tone(y)).then((y.1 - y.0).total_cmp(&(x.1 - x.0))))
 }
 
 /// The pieces with each added pause put in: the piece it falls in is split
@@ -1929,6 +1932,11 @@ mod tests {
         if let Some((_, to)) = room_tone(&a, &envelope, 0.01) {
             assert!(to <= a.duration);
         }
+        // Nor what is not a room at all, while there is one.
+        let (_, a2) = analyse_takes(STORY, TOLD, &[]);
+        let picked = room_tone(&a2, &[], 0.01).expect("a silence long enough for tone");
+        let gone: Vec<f32> = (0..(a2.end() * 100.0) as usize).map(|k| if (picked.0..picked.1).contains(&(k as f64 * 0.01)) { 0.0 } else { 0.1 }).collect();
+        assert_ne!(room_tone(&a2, &gone, 0.01), Some(picked));
         // A pause near the end, and then the end cut off with it.
         let mut d = Decisions::default();
         let tone = (0.0, 0.3);
