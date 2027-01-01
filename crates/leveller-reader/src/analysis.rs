@@ -349,6 +349,20 @@ impl Overrides {
         }
     }
 
+    /// These up to `at`, and from there on those `then` were.
+    #[must_use]
+    pub fn up_to(&self, at: f64, then: &Self) -> Self {
+        let before = |t: f64| t < at;
+        let mut out = self.clone();
+        out.retakes.retain(|&t| before(t));
+        out.not_retakes.retain(|s| before(s.0));
+        out.said.retain(|s| before(s.start));
+        out.retakes.extend(then.retakes.iter().filter(|&&t| !before(t)));
+        out.not_retakes.extend(then.not_retakes.iter().filter(|s| !before(s.0)));
+        out.said.extend(then.said.iter().filter(|s| !before(s.start)).cloned());
+        out
+    }
+
     /// Mark a retake at `at`, undoing any "not a retake" that covered it.
     pub fn mark_retake(&mut self, at: f64) {
         self.not_retakes.retain(|&(a, b)| !(a - OVERRIDE_SLACK..=b + OVERRIDE_SLACK).contains(&at));
@@ -486,6 +500,28 @@ pub struct Analysis {
 }
 
 impl Analysis {
+    /// The first of a script's `words` that the chapter's own recording has
+    /// not come to, or none when it is read to the end.
+    ///
+    /// Not the one after the last word read: a stray "the end", or a remark
+    /// about tomorrow, can be taken for the last line of a chapter that is
+    /// half read. What is left is where hardly anything was.
+    pub fn read_until(&self, words: usize) -> Option<usize> {
+        let mut read = vec![false; words];
+        for r in self.passes.iter().filter(|p| p.take.is_none()).flat_map(|p| &p.words) {
+            read[r.word] = true;
+        }
+        let (mut until, mut strays) = (None, 0);
+        for w in (0..words).rev() {
+            strays += usize::from(read[w]);
+            let begins = !read[w] && (w == 0 || read[w - 1]);
+            if begins && strays * 20 <= words - w {
+                until = Some(w);
+            }
+        }
+        until
+    }
+
     /// Where the timeline ends, takes and all.
     pub fn end(&self) -> f64 {
         self.takes.last().map_or(self.duration, |t| t.end.max(self.duration))
@@ -1869,6 +1905,30 @@ mod tests {
     use crate::synthetic::{analyse_said, analyse_takes};
 
     const SENTENCE: &str = "Nobody has ever found a reliable way to notice it from the inside, which is why the second pass exists at all.";
+
+    #[test]
+    fn the_script_is_read_until_where_hardly_any_of_it_is() {
+        let words: Vec<String> = (0..90).map(|i| format!("{}{}", ["ba", "do", "ki", "lu", "me"][i % 5], ["n", "st", "r"][i / 5 % 3])).collect();
+        let (_, a) = analyse_said(&words.join(" "), &words[..40].join(" "));
+        assert_eq!((a.read_until(90), a.read_until(40)), (Some(40), None));
+        // A remark taken for the last line but one.
+        let mut stray = a.clone();
+        let mut pass = stray.passes[0].clone();
+        pass.words.truncate(2);
+        pass.words.iter_mut().zip(85..).for_each(|(r, w)| r.word = w);
+        stray.passes.push(pass.clone());
+        assert_eq!(stray.read_until(90), Some(40));
+        // And in a take it is not the chapter's reading at all.
+        stray.passes[1].take = Some(0);
+        assert_eq!(stray.read_until(90), Some(40));
+        // A page missed in the middle is not where the reading stopped.
+        let mut missed = a.clone();
+        pass.words = a.passes[0].words.clone();
+        pass.words.iter_mut().zip(50..).for_each(|(r, w)| r.word = w);
+        missed.passes.push(pass);
+        assert_eq!(missed.read_until(90), None);
+        assert_eq!(Analysis { passes: Vec::new(), ..a }.read_until(90), Some(0));
+    }
 
     #[test]
     fn a_clean_read_is_one_pass_with_nothing_to_review() {

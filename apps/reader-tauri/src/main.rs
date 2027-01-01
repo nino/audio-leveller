@@ -20,12 +20,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use leveller_audio::{Clip, Player};
 use leveller_io::reader::{self, Kept, Phase};
-use leveller_io::takes::{self, ChapterAudio, Matched, Recorded};
+use leveller_io::takes::{self, ChapterAudio, Matched, Parts};
 use leveller_io::models;
 use leveller_model::transcriber::{self, TRANSCRIBERS, TranscriberSpec, WAV2VEC2_READING};
 use leveller_reader::edit::PunchItem;
 use leveller_reader::render;
-use leveller_reader_ui::{Chapter, ENVELOPE_SEC, Effect, Input, Microphone, Model, Msg, Playback, View};
+use leveller_reader_ui::{Chapter, ENVELOPE_SEC, Effect, Input, Microphone, Model, Msg, Playback, View, Wanted};
 use leveller_stages::{ChainOptions, build_chain};
 use leveller_wav::Audio;
 use serde::Serialize;
@@ -40,9 +40,9 @@ mod microphone;
 /// far faster than anyone can see, and a view is kilobytes of JSON.
 const REPAINT_INTERVAL: Duration = Duration::from_millis(50);
 
-/// The chapter's audio, read once: its recording and its takes. An hour of stereo at 48 kHz is
-/// about 1.4 GB as `f32`, which is why it is shared rather than copied for
-/// every excerpt that is played.
+/// The chapter's audio, read once: its recording and what was recorded for it
+/// here. An hour of stereo at 48 kHz is about 1.4 GB as `f32`, which is why it
+/// is shared rather than copied for every excerpt that is played.
 struct Open {
     path: PathBuf,
     audio: Arc<ChapterAudio>,
@@ -353,9 +353,11 @@ fn list_chapters(app: AppHandle) {
         let chapters = reader::load_recents(&reader::recents_file())
             .iter()
             .map(|recent| {
-                let exists = recent.recording.is_file();
-                let project = if exists { reader::load_project(&recent.recording).ok().flatten() } else { None };
-                Chapter::new(recent, project.as_ref(), exists)
+                let project = reader::load_project(&recent.recording).ok().flatten();
+                // One that began as a script is its project, and is there when
+                // that is.
+                let exists = recent.recording.is_file() || project.as_ref().is_some_and(|p| p.parts.scripted);
+                Chapter::new(recent, project.as_ref().filter(|_| exists), exists)
             })
             .collect();
         publish(&app, Msg::Chapters(chapters));
@@ -401,12 +403,9 @@ fn open(app: &AppHandle, path: PathBuf) {
         Some(p) if !p.is_current() => (None, Some(p.script)),
         other => (other, None),
     };
-    let recordings = project.as_ref().map(|p| p.recordings.clone()).unwrap_or_default();
+    let parts = project.as_ref().map(|p| p.parts.clone()).unwrap_or_default();
     publish(app, Msg::Opened { recording: path.clone(), project });
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    if let Err(e) = reader::remember(&reader::recents_file(), &path, now) {
-        eprintln!("reader: {e}");
-    }
+    remember(&path);
     if let Some(script) = stale_script {
         publish(app, Msg::SetScript(script));
     }
@@ -417,7 +416,7 @@ fn open(app: &AppHandle, path: PathBuf) {
 
     // The audio is read off the main thread: an hour takes a few seconds.
     let app = app.clone();
-    std::thread::spawn(move || match ChapterAudio::read(&path, &recordings) {
+    std::thread::spawn(move || match ChapterAudio::read(&path, &parts) {
         Ok(audio) => {
             hold(&app, path.clone(), audio);
             get_ready(&app, &path);
@@ -426,6 +425,14 @@ fn open(app: &AppHandle, path: PathBuf) {
         // quiet until it is put back, or taken off the list of edits.
         Err(e) => publish(&app, Msg::Notice(format!("This chapter cannot be played: {e}"))),
     });
+}
+
+/// Put a chapter at the top of the list.
+fn remember(path: &Path) {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    if let Err(e) = reader::remember(&reader::recents_file(), path, now) {
+        eprintln!("reader: {e}");
+    }
 }
 
 /// Work out the open project's analysis inputs from what is cached beside
@@ -549,21 +556,22 @@ fn decibel_bytes(peaks: &[f32]) -> Vec<u8> {
         .collect()
 }
 
-/// Add the takes an analysis needs to the chapter's audio, if it is held.
+/// Put what was recorded in the app, and an analysis needs, in the chapter's
+/// audio, if that is held.
 ///
 /// Takes that are no longer in the chapter are left where they are: until the
 /// analysis is done the window still plays the edit they are in. Their place
 /// on the timeline may be given to a later take, which then replaces them.
-fn hold_takes(app: &AppHandle, recording: &Path, recordings: &[Recorded]) -> Result<Option<Arc<ChapterAudio>>, String> {
+fn hold_parts(app: &AppHandle, recording: &Path, parts: &Parts) -> Result<Option<Arc<ChapterAudio>>, String> {
     let (audio, wave, envelope) = {
         let shell = app.state::<Shell>();
         let mut held = shell.audio.lock().expect("the audio lock");
         let Some(open) = held.as_mut().filter(|o| o.path == recording) else { return Ok(None) };
-        if open.audio.holds(recordings) {
+        if open.audio.holds(parts) {
             return Ok(Some(open.audio.clone()));
         }
         // In place, unless a play is being rendered from it this moment.
-        Arc::make_mut(&mut open.audio).set_recordings(recording, recordings).map_err(|e| e.to_string())?;
+        Arc::make_mut(&mut open.audio).set_parts(recording, parts).map_err(|e| e.to_string())?;
         (open.audio.clone(), wave(&open.audio.audio), envelope(&open.audio.audio))
     };
     if let Some(open) = app.state::<Shell>().audio.lock().expect("the audio lock").as_mut().filter(|o| o.path == recording) {
@@ -573,22 +581,41 @@ fn hold_takes(app: &AppHandle, recording: &Path, recordings: &[Recorded]) -> Res
     Ok(Some(audio))
 }
 
-/// What makes the take just recorded as loud as the chapter around the words
-/// it is for, or nothing when that cannot be told.
-fn level_for(app: &AppHandle, file: &str) -> Matched {
-    let shell = app.state::<Shell>();
-    let found = {
+/// Make the audio that of the project there now is. An analysis that failed,
+/// or whose session had nothing of the script in it, left the project as it
+/// was, and its audio with the session in it and every take moved.
+fn settle(app: &AppHandle, recording: &Path) {
+    let parts = {
+        let shell = app.state::<Shell>();
         let model = shell.model.lock().expect("the model lock");
-        let reading = model.project().zip(model.take_words()).map(|(p, words)| takes::Reading::of(&p.analysis, words));
-        reading.zip(model.recording().cloned())
+        model.project().filter(|_| model.recording().map(PathBuf::as_path) == Some(recording)).map(|p| p.parts.clone())
     };
-    let Some((reading, recording)) = found else { return Matched::default() };
+    if let Some(Err(e)) = parts.map(|parts| hold_parts(app, recording, &parts)) {
+        eprintln!("reader: {e}");
+    }
+}
+
+/// What was just recorded, as the model is to have it: where in it somebody is
+/// reading, and what makes it as loud as the chapter, which is nothing when
+/// that cannot be told.
+fn heard_in(app: &AppHandle, file: &str) -> Option<((f64, f64), Matched)> {
+    let shell = app.state::<Shell>();
+    let (reading, recording, own) = {
+        let model = shell.model.lock().expect("the model lock");
+        let project = model.project()?;
+        let reading = match model.wanted()? {
+            Wanted::Again { from, to, .. } => takes::Reading::of(&project.analysis, (*from, *to)),
+            Wanted::On { .. } => takes::Reading::before(&project.analysis),
+        };
+        (reading, model.recording().cloned()?, Parts { recordings: Vec::new(), ..project.parts.clone() })
+    };
+    let recorded = reader::read_recording(&takes::takes_dir(&recording).join(file)).ok()?.signal;
     let held = shell.audio.lock().expect("the audio lock").as_ref().filter(|o| o.path == recording).map(|o| o.audio.clone());
     // A chapter only just opened is still being read, and what is chosen here
     // is kept: better a moment later than without it.
-    let chapter = held.or_else(|| ChapterAudio::read(&recording, &[]).ok().map(Arc::new));
-    let take = reader::read_recording(&takes::takes_dir(&recording).join(file));
-    chapter.zip(take.ok()).map_or_else(Matched::default, |(chapter, take)| takes::matched(&chapter, &reading, &take.signal))
+    let chapter = held.or_else(|| ChapterAudio::read(&recording, &own).ok().map(Arc::new));
+    let level = chapter.map_or_else(Matched::default, |chapter| takes::matched(&chapter, &reading, &recorded));
+    Some((takes::spoken(&recorded), level))
 }
 
 fn audio(app: &AppHandle) -> Option<Arc<ChapterAudio>> {
@@ -623,13 +650,14 @@ fn analyse(
         let inputs = if correction { inputs_for(&app, &recording, &script, transcriber.id) } else { None };
         let run = || -> Result<(reader::Project, Option<ChapterAudio>), String> {
             if let (Some(inputs), Some(kept)) = (&inputs, &kept) {
-                if inputs.recordings == kept.recordings {
+                if inputs.parts == kept.parts {
                     return Ok((reader::analyse_inputs(inputs, kept.decisions.clone()).map_err(|e| e.to_string())?, None));
                 }
-                // Only the takes changed: only a new one is listened to.
-                if let Some(audio) = hold_takes(&app, &recording, &kept.recordings)?
+                // Only what was recorded in the app changed: only what is new
+                // is listened to.
+                if let Some(audio) = hold_parts(&app, &recording, &kept.parts)?
                     && let Some(inputs) = inputs
-                        .with_recordings(&audio, &kept.recordings, transcriber, &progress, true)
+                        .with_parts(&audio, &kept.parts, transcriber, &progress, true)
                         .map_err(|e| e.to_string())?
                 {
                     let project = reader::analyse_inputs(&inputs, kept.decisions.clone()).map_err(|e| e.to_string())?;
@@ -650,12 +678,18 @@ fn analyse(
                 // Always what was analysed: the file may have been replaced
                 // since the chapter was opened.
                 if let Some(audio) = audio {
-                    hold(&app, recording, audio);
+                    hold(&app, recording.clone(), audio);
+                }
+                // One that began as a script was not opened, and is a chapter
+                // from now on.
+                if !correction {
+                    remember(&recording);
                 }
                 publish(&app, Msg::Analysed(Ok(Box::new(project))));
             }
             Err(message) => publish(&app, Msg::Analysed(Err(message))),
         }
+        settle(&app, &recording);
     });
 }
 
@@ -784,9 +818,9 @@ fn write_outputs(
         .recording()
         .cloned()
         .ok_or("no recording is open")?;
-    let audio = match audio(app).filter(|a| a.holds(&project.recordings)) {
+    let audio = match audio(app).filter(|a| a.holds(&project.parts)) {
         Some(audio) => audio,
-        None => Arc::new(ChapterAudio::read(&recording, &project.recordings).map_err(|e| e.to_string())?),
+        None => Arc::new(ChapterAudio::read(&recording, &project.parts).map_err(|e| e.to_string())?),
     };
     let edited = reader::write_edit(&recording, &audio.audio, project).map_err(|e| e.to_string())?;
     if !level {
@@ -833,6 +867,53 @@ async fn choose_file(app: AppHandle, script: bool) -> View {
         open(&app, path);
     }
     view(app)
+}
+
+/// The save panel, for where a chapter that begins as a script is to be, and
+/// the chapter begun there. What is saved is its `.reader` folder; the name
+/// without it is what its edit will be called.
+#[tauri::command]
+async fn begin_chapter(app: AppHandle) -> View {
+    let name = {
+        let shell = app.state::<Shell>();
+        let model = shell.model.lock().expect("the model lock");
+        chapter_name(model.script())
+    };
+    let dialog = app.dialog().file().set_title("Record a new chapter").set_file_name(format!("{name}.reader")).add_filter("Chapter", &["reader"]);
+    if let Some(path) = dialog.blocking_save_file().and_then(|file| file.into_path().ok()) {
+        begin(&app, &path);
+    }
+    view(app)
+}
+
+/// Begin a chapter from the script in the window.
+fn begin(app: &AppHandle, path: &Path) {
+    if is_working(app) {
+        return;
+    }
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = name.strip_suffix(".reader").unwrap_or(&name);
+    let recording = path.with_file_name(format!("{name}.wav"));
+    // The panel asks about the folder, but what it would replace is a chapter
+    // somebody recorded, and one opened from a recording has that beside it.
+    if recording.exists() || reader::project_dir(&recording).exists() {
+        publish(app, Msg::Notice(format!("There is a chapter called “{name}” there already. Choose another name.")));
+        return;
+    }
+    let shell = app.state::<Shell>();
+    shell.stop();
+    *shell.audio.lock().expect("the audio lock") = None;
+    *shell.inputs.lock().expect("the inputs lock") = None;
+    publish(app, Msg::Begin(recording));
+}
+
+/// A name for a chapter with this script: its heading, when it has one.
+fn chapter_name(script: &str) -> String {
+    let heading = script.lines().map(|line| line.trim().trim_start_matches('#').trim()).find(|line| !line.is_empty());
+    let name: String = heading.unwrap_or_default().chars().filter(|c| !matches!(c, '/' | ':' | '\\') && !c.is_control()).collect();
+    let name = name.trim_matches(|c: char| c == '.' || c.is_whitespace());
+    // Longer, it is the first line of the chapter and not its name.
+    if name.is_empty() || name.chars().count() > 50 { "Chapter".into() } else { name.into() }
 }
 
 /// What is not drawn on every repaint: the script as it was read, and what
@@ -896,7 +977,7 @@ fn main() {
             downloads: Mutex::new(Vec::new()),
             asked: Mutex::new(0),
         })
-        .invoke_handler(tauri::generate_handler![view, send, choose_file, notes, reveal, envelope_bytes, preview])
+        .invoke_handler(tauri::generate_handler![view, send, choose_file, begin_chapter, notes, reveal, envelope_bytes, preview])
         .setup(move |app| {
             #[cfg(target_os = "macos")]
             if let Some(window) = app.get_webview_window("main") {
@@ -947,6 +1028,13 @@ fn main() {
                     open_all(app, paths.clone());
                 }
                 WindowEvent::DragDrop(DragDropEvent::Leave) => publish(app, Msg::DragOver(false)),
+                WindowEvent::CloseRequested { api, .. } => {
+                    let holds = app.state::<Shell>().model.lock().expect("the model lock").holds_a_recording();
+                    if holds {
+                        api.prevent_close();
+                        publish(app, Msg::Notice("What was recorded is not in the chapter yet.".into()));
+                    }
+                }
                 WindowEvent::Focused(active) => {
                     publish(app, Msg::WindowActive(*active));
                     // Cheap, and weights may have been fetched from a
@@ -987,6 +1075,14 @@ mod tests {
         assert!(is_script(Path::new("/tmp/chapter.md")));
         assert!(!is_wav(Path::new("/tmp/chapter.txt")));
         assert!(!is_script(Path::new("/tmp/chapter")));
+    }
+
+    #[test]
+    fn a_chapter_is_called_what_its_script_is() {
+        assert_eq!(chapter_name("\n# Chapter 3: The Lodger\n\nIt was late."), "Chapter 3 The Lodger");
+        assert_eq!(chapter_name("I.\n\nIt was late."), "I");
+        assert_eq!(chapter_name("It was late, and the old cat sat down by the fire, as it did every night."), "Chapter");
+        assert_eq!(chapter_name("  \n"), "Chapter");
     }
 
     #[test]

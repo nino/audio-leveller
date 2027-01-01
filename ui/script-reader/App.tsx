@@ -19,7 +19,7 @@ import { reuse } from "./live";
 export type Send = (input: Input) => void;
 
 /** The latest view, and a way to send an input and draw its reply. */
-export function useShell(): [View | null, Send, (script: boolean) => void] {
+export function useShell(): [View | null, Send, (script: boolean) => void, () => void] {
   const [view, setView] = useState<View | null>(null);
   // Replies and events can arrive in either order. Each carries the whole
   // view and the model's revision, so the newest is drawn and an older one
@@ -44,11 +44,12 @@ export function useShell(): [View | null, Send, (script: boolean) => void] {
 
   const send = useCallback((input: Input) => apply(shell.send(input)), [apply]);
   const choose = useCallback((script: boolean) => apply(shell.chooseFile(script)), [apply]);
-  return [view, send, choose];
+  const begin = useCallback(() => apply(shell.beginChapter()), [apply]);
+  return [view, send, choose, begin];
 }
 
 export function App() {
-  const [view, send, choose] = useShell();
+  const [view, send, choose, begin] = useShell();
 
   useEffect(() => {
     document.body.classList.toggle("inactive", view ? !view.windowActive : false);
@@ -70,7 +71,7 @@ export function App() {
       {view && (
         <>
           {view.screen === "chapters" && <Chapters view={view} send={send} choose={choose} />}
-          {view.screen === "setup" && <Setup view={view} send={send} choose={choose} />}
+          {view.screen === "setup" && <Setup view={view} send={send} choose={choose} begin={begin} />}
           {view.screen === "editor" && view.editor && <Editor view={view} editor={view.editor} send={send} />}
           <Notice text={view.notice} send={send} />
         </>

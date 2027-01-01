@@ -1,12 +1,16 @@
-//! What is recorded in the Script Reader for a chapter, after its own
-//! recording.
+//! What is recorded in the Script Reader for a chapter.
 //!
-//! A take is written to disk as it is spoken, so that a crash or a flat
-//! battery costs nothing that was read, and kept as its own file in
-//! `<name>.reader/takes/`. The chapter's recording is never written to. In
-//! memory the two are one timeline ([`ChapterAudio`]): playback, the edit and
-//! the export cut pieces out of one signal and need not know how many files
-//! it came from.
+//! Each recording is written to disk as it is spoken, so that a crash or a
+//! flat battery costs nothing that was read, and kept as its own file in
+//! `<name>.reader/takes/`. The recording a chapter was opened from is never
+//! written to, and a chapter that began as a script has none. In memory they
+//! are all one timeline ([`ChapterAudio`]): playback, the edit and the export
+//! cut pieces out of one signal and need not know how many files it came from.
+//!
+//! What was recorded is one of two things. A *session* carries the reading of
+//! the chapter on from where it stopped, so the sessions follow the opened
+//! recording without a gap and are one recording with it: the chapter's own.
+//! A *take* reads some words again, and stands apart after all of that.
 
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
@@ -16,14 +20,65 @@ use std::path::{Path, PathBuf};
 use leveller_dsp::Signal;
 use leveller_dsp::loudness::{Weighted, loudness_from_mean_square};
 use leveller_dsp::signal::to_db;
-use leveller_model::wav2vec2;
+use leveller_model::wav2vec2::{self, FRAME_SAMPLES, FRAME_SEC};
 use leveller_reader::analysis::{Analysis, Take};
 use leveller_wav::{Audio, SampleFormat};
 use serde::{Deserialize, Serialize};
 
 use crate::reader::{ReaderError, project_dir, read_recording};
 
-/// A recording made in the app for a chapter.
+/// What of a chapter was recorded in the app.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Parts {
+    /// The chapter began as a script, and there is no recording beside its
+    /// project: its sessions are all there is of it. Kept rather than asked of
+    /// the disk, where a recording that has been moved looks the same.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scripted: bool,
+    /// In the order they were read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sessions: Vec<Session>,
+    /// The takes, in the order of the timeline.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recordings: Vec<Recorded>,
+}
+
+/// A sitting in which the reading of a chapter was carried on.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Session {
+    /// Its file's name in [`takes_dir`].
+    pub file: String,
+    /// The seconds of the file that are in the chapter: see [`spoken`].
+    pub from: f64,
+    pub to: f64,
+    #[serde(default)]
+    pub level: Matched,
+}
+
+impl Session {
+    fn frames(&self) -> usize {
+        ((self.to - self.from) / FRAME_SEC).round().max(0.0) as usize
+    }
+}
+
+/// The frames of the model each session fills, after an opened recording of
+/// so many seconds. On whole frames, so that what the model heard in each can
+/// be joined up as the audio is.
+pub(crate) fn laid(opened: f64, sessions: &[Session]) -> Vec<Range<usize>> {
+    let mut at = (opened / FRAME_SEC - 1e-6).ceil().max(0.0) as usize;
+    sessions
+        .iter()
+        .map(|s| {
+            let from = at;
+            at += s.frames();
+            from..at
+        })
+        .collect()
+}
+
+/// A recording made in the app of some of a chapter's words, read again.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Recorded {
@@ -48,9 +103,20 @@ pub struct Recorded {
 pub struct Matched {
     /// What the take is played louder by.
     pub gain_db: f64,
-    /// How loud the chapter's own recording was then. Another file in its
-    /// place may be louder, and the take goes with it.
+    /// How loud the recording the chapter was opened from was then. Another
+    /// file in its place may be louder, and the take goes with it.
     pub beside_db: Option<f64>,
+}
+
+impl Matched {
+    /// This beside an opened recording that is `beside_db` loud: as much
+    /// louder or quieter as that is than the one it was matched to.
+    fn beside(self, beside_db: Option<f64>) -> Self {
+        match (self.beside_db, beside_db) {
+            (Some(then), Some(now)) if (now - then).abs() > SAME_DB => Self { gain_db: self.gain_db + now - then, beside_db },
+            _ => self,
+        }
+    }
 }
 
 impl Recorded {
@@ -91,6 +157,15 @@ const PEAK_DB: f64 = -1.0;
 const WORDS_OWN_DB: f64 = 3.0;
 /// Further than this from how loud the chapter was, it is another recording.
 const SAME_DB: f64 = 0.1;
+/// What is kept of a session before its first syllable, for the breath, and
+/// after its last, for the pause there would have been had it gone on. The
+/// rest is somebody settling down to read, and getting up again.
+const LEAD_SEC: f64 = 0.3;
+const TAIL_SEC: f64 = 0.5;
+/// How many of the last words read are what a session goes on from.
+const LAST_WORDS: usize = 300;
+/// How long a session takes to come up out of silence and go back into it.
+const SEAM_SEC: f64 = 0.01;
 
 /// Where the chapter's own recording reads what a take is to sound like.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -105,18 +180,8 @@ pub struct Reading {
 
 impl Reading {
     pub fn of(analysis: &Analysis, (from, to): (usize, usize)) -> Self {
-        // Every pass that reads any of them, from its first to its last.
-        let read = |from: usize, to: usize| {
-            let own = analysis.passes.iter().filter(|p| p.take.is_none());
-            own.filter_map(move |p| {
-                let mut words = p.words.iter().filter(|r| (from..to).contains(&r.word));
-                let first = words.next()?;
-                let last = words.next_back().unwrap_or(first);
-                Some(((first.start, last.end), (first.word, last.word + 1) == (from, to)))
-            })
-        };
-        let spans = |from, to| read(from, to).map(|(span, _)| span);
-        let words = read(from, to).filter(|(_, whole)| *whole).map(|(span, _)| span).collect();
+        let spans = |from, to| own_reads(analysis, from, to).map(|(span, _)| span);
+        let words = own_reads(analysis, from, to).filter(|(_, read)| *read == (from, to)).map(|(span, _)| span).collect();
         let enough = |spans: &Vec<(f64, f64)>| spans.iter().map(|(a, b)| b - a).sum::<f64>() >= AROUND_SEC;
         let near = spans(from.saturating_sub(AROUND_WORDS), from).chain(spans(to, to + AROUND_WORDS)).collect();
         let others = || spans(0, from).chain(spans(to, usize::MAX)).collect();
@@ -124,6 +189,26 @@ impl Reading {
         // A chapter that is these words and no more is all there is to go by.
         Self { words, around: around.unwrap_or_else(|| spans(0, usize::MAX).collect()) }
     }
+
+    /// What a session is to sound like: the end of what has been read, which
+    /// it goes on from. Nothing, of a chapter with nothing read.
+    pub fn before(analysis: &Analysis) -> Self {
+        let last = own_reads(analysis, 0, usize::MAX).map(|(_, words)| words.1).max().unwrap_or(0);
+        let around = own_reads(analysis, last.saturating_sub(LAST_WORDS), last).map(|(span, _)| span).collect();
+        Self { words: Vec::new(), around }
+    }
+}
+
+/// Every pass of the chapter's own recording that reads any of words
+/// `from..to`: from the first of them it reads to the last, in seconds and in
+/// words.
+fn own_reads(analysis: &Analysis, from: usize, to: usize) -> impl Iterator<Item = ((f64, f64), (usize, usize))> {
+    analysis.passes.iter().filter(|p| p.take.is_none()).filter_map(move |p| {
+        let mut words = p.words.iter().filter(|r| (from..to).contains(&r.word));
+        let first = words.next()?;
+        let last = words.next_back().unwrap_or(first);
+        Some(((first.start, last.end), (first.word, last.word + 1)))
+    })
 }
 
 /// What makes `take` as loud as the chapter's reading.
@@ -163,17 +248,15 @@ pub fn matched(chapter: &ChapterAudio, reading: &Reading, take: &Signal) -> Matc
     Matched { gain_db, beside_db: chapter.loudness() }
 }
 
-impl Recorded {
-    /// This beside a chapter's own recording that is `beside_db` loud: as
-    /// much louder or quieter as that is than the one it was matched to.
-    fn beside(mut self, beside_db: Option<f64>) -> Self {
-        if let (Some(then), Some(now)) = (self.level.beside_db, beside_db)
-            && (now - then).abs() > SAME_DB
-        {
-            self.level = Matched { gain_db: self.level.gain_db + now - then, beside_db };
-        }
-        self
-    }
+/// The seconds of a recording somebody is reading in, with room for a breath
+/// before and a pause after: what of it a session puts in the chapter.
+pub fn spoken(recording: &Signal) -> (f64, f64) {
+    let frames = loudness_frames(&[recording.to_mono()], recording.sample_rate());
+    let spoken = spoken_frames(&frames);
+    let frame = |seconds: f64| (seconds / LEVEL_FRAME_SEC).round() as usize;
+    let from = spoken.start.saturating_sub(frame(LEAD_SEC));
+    let to = (spoken.end + frame(TAIL_SEC)).min(frames.len());
+    (from as f64 * LEVEL_FRAME_SEC, to as f64 * LEVEL_FRAME_SEC)
 }
 
 fn frame_samples(rate: u32) -> usize {
@@ -248,24 +331,48 @@ pub fn next_take(recording: &Path) -> String {
     format!("take-{:03}.wav", last + 1)
 }
 
-/// A chapter's audio: its recording, and after it what was recorded in the
-/// app, each where its [`Recorded::at`] says, with silence between. The whole
-/// is in the recording's own rate, channels and format, which is what the
-/// edit is written in.
+/// A chapter's audio: the recording it was opened from, the sessions that
+/// carried it on, and after those its takes, each where its [`Recorded::at`]
+/// says, with silence between. The whole is in the opened recording's own rate,
+/// channels and format, which is what the edit is written in; a chapter without
+/// one is in its first session's.
 #[derive(Clone, Debug)]
 pub struct ChapterAudio {
     pub audio: Audio,
-    /// How many samples of it are the recording.
-    pub(crate) own: usize,
-    recordings: Vec<Recorded>,
+    /// How many samples of it are the recording the chapter was opened from.
+    opened: usize,
+    /// And how many are the chapter's own: that and the sessions.
+    own: usize,
+    parts: Parts,
 }
 
+/// A stretch of a file of its own, where the chapter's audio has it.
+#[derive(Clone, Debug, PartialEq)]
+struct Clip {
+    file: String,
+    /// Seconds of the chapter.
+    at: f64,
+    end: f64,
+    /// Seconds into the file.
+    from: f64,
+    gain_db: f64,
+    /// It runs on from other reading, where a take stands in silence.
+    joined: bool,
+}
+
+/// A rate for a chapter with nothing in it yet.
+const EMPTY_RATE: u32 = 48_000;
+
 impl ChapterAudio {
-    pub fn read(recording: &Path, recordings: &[Recorded]) -> Result<Self, ReaderError> {
-        let audio = read_recording(recording)?;
-        let own = audio.signal.len();
-        let mut chapter = Self { audio, own, recordings: Vec::new() };
-        chapter.set_recordings(recording, recordings)?;
+    pub fn read(recording: &Path, parts: &Parts) -> Result<Self, ReaderError> {
+        let audio = if parts.scripted {
+            Audio { signal: Signal::mono(EMPTY_RATE, Vec::new()), bit_depth: TAKE_BITS, format: SampleFormat::Int }
+        } else {
+            read_recording(recording)?
+        };
+        let opened = audio.signal.len();
+        let mut chapter = Self { audio, opened, own: opened, parts: Parts { scripted: parts.scripted, ..Parts::default() } };
+        chapter.set_parts(recording, parts)?;
         Ok(chapter)
     }
 
@@ -277,17 +384,26 @@ impl ChapterAudio {
 
     /// The length of the chapter's own recording.
     pub(crate) fn seconds(&self) -> f64 {
-        self.own as f64 / f64::from(self.audio.signal.sample_rate())
+        self.own as f64 / self.rate()
     }
 
-    /// How loud the speech in the chapter's own recording is, to know it from
-    /// another. Not weighted: it is compared only with itself, and filtering
-    /// an hour takes seconds.
+    fn rate(&self) -> f64 {
+        f64::from(self.audio.signal.sample_rate())
+    }
+
+    /// The length of the recording the chapter was opened from.
+    pub(crate) fn opened_seconds(&self) -> f64 {
+        self.opened as f64 / self.rate()
+    }
+
+    /// How loud the speech in the recording the chapter was opened from is, to
+    /// know it from another. Not weighted: it is compared only with itself,
+    /// and filtering an hour takes seconds.
     pub(crate) fn loudness(&self) -> Option<f64> {
         let signal = &self.audio.signal;
         let frame = frame_samples(signal.sample_rate());
         let energy = |samples: &[f32]| samples.iter().map(|s| f64::from(*s).powi(2)).sum::<f64>() / frame as f64;
-        let frames: Vec<f64> = (0..self.own / frame)
+        let frames: Vec<f64> = (0..self.opened / frame)
             .map(|k| signal.channels().iter().map(|c| energy(&c[k * frame..(k + 1) * frame])).sum())
             .collect();
         speech_level(&frames)
@@ -295,68 +411,123 @@ impl ChapterAudio {
 
     /// These as loud as they are to be beside this recording, which may not be
     /// the one they were matched to.
-    pub(crate) fn beside(&self, recordings: Vec<Recorded>) -> Vec<Recorded> {
-        if recordings.is_empty() {
-            return recordings;
+    pub(crate) fn beside(&self, mut parts: Parts) -> Parts {
+        let sessions = parts.sessions.iter_mut().map(|s| &mut s.level);
+        let mut levels: Vec<_> = sessions.chain(parts.recordings.iter_mut().map(|r| &mut r.level)).collect();
+        if !levels.is_empty() {
+            let loudness = self.loudness();
+            levels.iter_mut().for_each(|level| **level = level.beside(loudness));
         }
-        let loudness = self.loudness();
-        recordings.into_iter().map(|r| r.beside(loudness)).collect()
+        parts
     }
 
-    pub fn recordings(&self) -> &[Recorded] {
-        &self.recordings
+    pub fn parts(&self) -> &Parts {
+        &self.parts
     }
 
-    /// Whether all of these are in it, each where it says.
-    pub fn holds(&self, recordings: &[Recorded]) -> bool {
-        recordings.iter().all(|r| self.recordings.iter().any(|h| (&h.file, h.at, h.level) == (&r.file, r.at, r.level)))
+    /// Whether all of these are in it, each where it says. It may hold takes
+    /// besides, which are in nothing's way.
+    pub fn holds(&self, parts: &Parts) -> bool {
+        let held = |r: &Recorded| self.parts.recordings.iter().any(|h| (&h.file, h.at, h.level) == (&r.file, r.at, r.level));
+        self.parts.sessions == parts.sessions && parts.recordings.iter().all(held)
     }
 
-    /// Hold these recordings after the chapter's own, reading only the ones
-    /// not held already. When one cannot be read nothing changes.
-    pub fn set_recordings(&mut self, recording: &Path, recordings: &[Recorded]) -> Result<(), ReaderError> {
-        if recordings.iter().any(|r| r.at < self.seconds()) {
+    /// Where each of these goes, and how.
+    fn clips(&self, parts: &Parts) -> Vec<Clip> {
+        let spans = laid(self.opened_seconds(), &parts.sessions);
+        let sessions = parts.sessions.iter().zip(spans).map(|(s, span)| Clip {
+            file: s.file.clone(),
+            at: span.start as f64 * FRAME_SEC,
+            end: span.end as f64 * FRAME_SEC,
+            from: s.from,
+            gain_db: s.level.gain_db,
+            joined: true,
+        });
+        let takes = parts.recordings.iter().map(|r| Clip {
+            file: r.file.clone(),
+            at: r.at,
+            end: r.end(),
+            from: 0.0,
+            gain_db: r.level.gain_db,
+            joined: false,
+        });
+        sessions.chain(takes).collect()
+    }
+
+    /// Hold these after the opened recording, reading only what is not held
+    /// already. When one cannot be read nothing changes.
+    pub fn set_parts(&mut self, recording: &Path, parts: &Parts) -> Result<(), ReaderError> {
+        let (held, clips) = (self.clips(&self.parts), self.clips(parts));
+        let sessions = parts.sessions.len();
+        let own_seconds = clips[..sessions].last().map_or(self.opened_seconds(), |c| c.end);
+        if clips[sessions..].iter().any(|c| c.at < own_seconds) {
             return Err(ReaderError::Longer);
         }
-        // The words a take was for say nothing about its audio.
-        let same = |a: &Recorded, b: &Recorded| (&a.file, a.at, a.level) == (&b.file, b.at, b.level);
-        let kept = self.recordings.iter().zip(recordings).take_while(|(a, b)| same(a, b)).count();
-        let added = recordings[kept..]
+        let kept = held.iter().zip(&clips).take_while(|(a, b)| a == b).count();
+        let added = clips[kept..]
             .iter()
-            .map(|r| read_recording(&takes_dir(recording).join(&r.file)))
+            .map(|c| read_recording(&takes_dir(recording).join(&c.file)).map(|audio| audio.signal))
             .collect::<Result<Vec<_>, _>>()?;
-        let rate = self.audio.signal.sample_rate();
+        let signal = std::mem::replace(&mut self.audio.signal, Signal::new(EMPTY_RATE, Vec::new()));
+        // Nothing is in the chapter to say what it is in but the first of
+        // these.
+        let rate = match added.first() {
+            Some(first) if self.opened == 0 && kept == 0 => first.sample_rate(),
+            _ => signal.sample_rate(),
+        };
         let sample = |seconds: f64| (seconds * f64::from(rate)).round() as usize;
-        let length = self.recordings[..kept].last().map_or(self.own, |r| sample(r.end()).max(self.own));
-        let mut channels = std::mem::replace(&mut self.audio.signal, leveller_dsp::Signal::new(rate, Vec::new())).into_channels();
+        let mut channels = signal.into_channels();
         for channel in &mut channels {
-            channel.truncate(length);
+            channel.truncate(clips[..kept].last().map_or(self.opened, |c| sample(c.end)));
         }
-        for (r, take) in recordings[kept..].iter().zip(added) {
+        for (clip, file) in clips[kept..].iter().zip(added) {
             // Recorded with whatever microphone was to hand: one voice, which
             // every channel of the chapter gets.
-            let mono = leveller_dsp::resample::resample(&[take.signal.to_mono()], take.signal.sample_rate(), rate);
-            let gain = leveller_dsp::signal::from_db(r.level.gain_db) as f32;
-            let (from, to) = (sample(r.at), sample(r.end()));
+            let mut mono = file.to_mono();
+            let from = ((clip.from * f64::from(file.sample_rate())).round() as usize).min(mono.len());
+            mono.drain(..from);
+            let mut mono = leveller_dsp::resample::resample(&[mono], file.sample_rate(), rate).remove(0);
+            let gain = leveller_dsp::signal::from_db(clip.gain_db) as f32;
+            let (from, to) = (sample(clip.at), sample(clip.end));
+            // To the sample, whatever the conversion rounded to.
+            mono.resize(to - from, 0.0);
+            // What was not spoken may be past full scale now.
+            mono.iter_mut().for_each(|s| *s = (*s * gain).clamp(-1.0, 1.0));
+            if clip.joined {
+                // One room ends and another begins, and where they meet would
+                // be a click.
+                let seam = sample(SEAM_SEC).min(mono.len() / 2);
+                let end = mono.len();
+                for i in 0..seam {
+                    let up = (i as f32 + 0.5) / seam as f32;
+                    mono[i] *= up;
+                    mono[end - 1 - i] *= up;
+                }
+            }
             for channel in &mut channels {
                 channel.resize(from.max(channel.len()), 0.0);
-                // What was not spoken may be past full scale now.
-                channel.extend(mono[0].iter().map(|s| (s * gain).clamp(-1.0, 1.0)));
-                // To the sample, whatever the conversion rounded to.
-                channel.resize(to, 0.0);
+                channel.extend(&mono);
             }
         }
-        self.audio.signal = leveller_dsp::Signal::new(rate, channels);
-        self.recordings = recordings.to_vec();
+        self.own = if sessions == 0 { self.opened } else { sample(own_seconds) };
+        self.audio.signal = Signal::new(rate, channels);
+        self.parts = parts.clone();
         Ok(())
     }
 
-    /// What the models are given to listen to, mono at 16 kHz: the chapter's
-    /// recording, or one of its takes.
+    /// What the models are given to listen to, mono at 16 kHz: the recording
+    /// the chapter was opened from, or one of its takes.
     pub(crate) fn model_input(&self, take: Option<&Recorded>) -> Vec<f32> {
-        let rate = self.audio.signal.sample_rate();
-        let sample = |seconds: f64| (seconds * f64::from(rate)).round() as usize;
-        self.model_input_between(take.map_or(0..self.own, |r| sample(r.at)..sample(r.end())))
+        let sample = |seconds: f64| (seconds * self.rate()).round() as usize;
+        self.model_input_between(take.map_or(0..self.opened, |r| sample(r.at)..sample(r.end())))
+    }
+
+    /// The same of some frames of the model, and exactly that many.
+    pub(crate) fn model_input_of(&self, frames: &Range<usize>) -> Vec<f32> {
+        let sample = |frame: usize| ((frame as f64 * FRAME_SEC * self.rate()).round() as usize).min(self.own);
+        let mut input = self.model_input_between(sample(frames.start)..sample(frames.end));
+        input.resize(frames.len() * FRAME_SAMPLES, 0.0);
+        input
     }
 
     pub(crate) fn model_input_between(&self, samples: Range<usize>) -> Vec<f32> {
@@ -495,7 +666,12 @@ mod tests {
 
     fn chapter(channels: Vec<Vec<f32>>) -> ChapterAudio {
         let signal = Signal::new(44_100, channels);
-        ChapterAudio { own: signal.len(), audio: Audio { signal, bit_depth: 24, format: SampleFormat::Int }, recordings: Vec::new() }
+        let own = signal.len();
+        ChapterAudio { opened: own, own, audio: Audio { signal, bit_depth: 24, format: SampleFormat::Int }, parts: Parts::default() }
+    }
+
+    fn taken(recordings: &[Recorded]) -> Parts {
+        Parts { recordings: recordings.to_vec(), ..Parts::default() }
     }
 
     /// One syllable in ten seconds of room, at another rate than the chapter.
@@ -565,11 +741,14 @@ mod tests {
         let quiet = chapter(vec![read.clone()]);
         let level = matched(&quiet, &Reading { around: vec![(0.0, 5.0)], words: Vec::new() }, &Signal::mono(48_000, one_word()));
         let take = Recorded { file: "take-001.wav".into(), at: 7.0, seconds: 10.0, words: None, level };
-        assert_eq!(quiet.beside(vec![take.clone()]), std::slice::from_ref(&take), "the same recording");
+        let parts = taken(std::slice::from_ref(&take));
+        assert_eq!(quiet.beside(parts.clone()), parts, "the same recording");
         let loud = chapter(vec![read.iter().map(|s| s * 3.0).collect()]);
-        let moved = loud.beside(vec![take.clone()]).remove(0);
-        assert!((moved.level.gain_db - take.level.gain_db - to_db(3.0)).abs() < 0.01);
-        assert_eq!(loud.beside(vec![moved.clone()]), [moved]);
+        let session = Session { file: "take-002.wav".into(), from: 0.0, to: 1.0, level };
+        let moved = loud.beside(Parts { sessions: vec![session], ..parts });
+        assert!((moved.recordings[0].level.gain_db - level.gain_db - to_db(3.0)).abs() < 0.01);
+        assert_eq!(moved.sessions[0].level, moved.recordings[0].level);
+        assert_eq!(loud.beside(moved.clone()), moved);
     }
 
     #[test]
@@ -599,7 +778,7 @@ mod tests {
         let one = Recorded { file: "take-001.wav".into(), at: 3.0, seconds: 0.5, words: Some((0, 1)), level: Matched::default() };
         let two = Recorded { file: "take-002.wav".into(), at: 5.0, seconds: 0.1, words: Some((0, 1)), level: Matched::default() };
 
-        let mut chapter = ChapterAudio::read(&wav, &[one.clone(), two.clone()]).unwrap();
+        let mut chapter = ChapterAudio::read(&wav, &taken(&[one.clone(), two.clone()])).unwrap();
         let level = |c: &ChapterAudio, channel: usize, seconds: f64| c.audio.signal.channel(channel)[(seconds * 44_100.0) as usize];
         assert_eq!(chapter.audio.signal.len(), 5 * 44_100 + 4_410);
         assert!((level(&chapter, 1, 0.5) - 0.2).abs() < 1e-3, "the recording as it was");
@@ -610,23 +789,94 @@ mod tests {
 
         // Louder, where it was recorded too quietly.
         let louder = Recorded { level: Matched { gain_db: to_db(1.5), beside_db: None }, ..one.clone() };
-        let matched = ChapterAudio::read(&wav, &[louder]).unwrap();
+        let matched = ChapterAudio::read(&wav, &taken(&[louder])).unwrap();
         assert!((level(&matched, 0, 3.25) - 0.75).abs() < 1e-2);
 
         // Without the first, the second stays where it was.
-        chapter.set_recordings(&wav, std::slice::from_ref(&two)).unwrap();
+        chapter.set_parts(&wav, &taken(std::slice::from_ref(&two))).unwrap();
         assert_eq!(level(&chapter, 0, 3.25), 0.0);
         assert!((level(&chapter, 1, 5.05) - 0.3).abs() < 1e-3);
         // One whose file is gone changes nothing.
         let gone = Recorded { file: "take-009.wav".into(), at: 7.0, ..two.clone() };
-        assert!(chapter.set_recordings(&wav, &[two.clone(), gone]).is_err());
-        assert_eq!(chapter.recordings(), std::slice::from_ref(&two));
-        chapter.set_recordings(&wav, &[]).unwrap();
+        assert!(chapter.set_parts(&wav, &taken(&[two.clone(), gone])).is_err());
+        assert_eq!(chapter.parts(), &taken(std::slice::from_ref(&two)));
+        chapter.set_parts(&wav, &Parts::default()).unwrap();
         assert_eq!(chapter.audio.signal.len(), 44_100);
 
         // Nor are they held where a longer recording now is.
         write(&wav, 44_100, vec![vec![0.1; 4 * 44_100]]);
-        assert!(matches!(ChapterAudio::read(&wav, &[one, two]), Err(ReaderError::Longer)));
+        assert!(matches!(ChapterAudio::read(&wav, &taken(&[one, two])), Err(ReaderError::Longer)));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn sessions_follow_each_other_and_the_takes_follow_them() {
+        let dir = scratch("sessions");
+        let wav = dir.join("chapter.wav");
+        std::fs::create_dir_all(takes_dir(&wav)).unwrap();
+        write(&takes_dir(&wav).join("take-001.wav"), 44_100, vec![vec![0.5; 88_200]]);
+        write(&takes_dir(&wav).join("take-002.wav"), 48_000, vec![vec![0.1; 96_000]]);
+        write(&takes_dir(&wav).join("take-003.wav"), 44_100, vec![vec![0.3; 44_100]]);
+        let one = Session { file: "take-001.wav".into(), from: 0.5, to: 1.5, level: Matched::default() };
+        let two = Session { file: "take-002.wav".into(), level: Matched { gain_db: to_db(2.0), beside_db: None }, ..one.clone() };
+        let take = Recorded { file: "take-003.wav".into(), at: 4.0, seconds: 1.0, words: None, level: Matched::default() };
+        let parts = Parts { scripted: true, sessions: vec![one.clone(), two.clone()], recordings: vec![take.clone()] };
+        let level = |c: &ChapterAudio, seconds: f64| c.audio.signal.channel(0)[(seconds * 44_100.0) as usize];
+
+        // There is nothing until the first, and then the rate is its.
+        let none = Parts { scripted: true, ..Parts::default() };
+        let mut chapter = ChapterAudio::read(&wav, &none).unwrap();
+        assert_eq!((chapter.own(), chapter.seconds(), chapter.loudness()), (0, 0.0, None));
+        chapter.set_parts(&wav, &parts).unwrap();
+        assert_eq!((chapter.audio.signal.sample_rate(), chapter.own(), chapter.audio.signal.len()), (44_100, 88_200, 5 * 44_100));
+        assert!((level(&chapter, 0.5) - 0.5).abs() < 1e-3 && (level(&chapter, 1.5) - 0.2).abs() < 1e-2);
+        assert!((level(&chapter, 4.5) - 0.3).abs() < 1e-3 && level(&chapter, 3.0) == 0.0);
+        assert!(level(&chapter, 0.0) < 0.01 && level(&chapter, 0.9999) < 0.01 && level(&chapter, 1.00001).abs() < 0.01, "no click between them");
+        assert!(chapter.holds(&parts) && !chapter.holds(&Parts { sessions: vec![one.clone()], ..parts.clone() }));
+        assert_eq!(ChapterAudio::read(&wav, &parts).unwrap().audio.signal, chapter.audio.signal);
+
+        // Without the second the take is where that puts it, and without
+        // either the chapter is empty again, whatever is read into it next.
+        let fewer = Parts { sessions: vec![one], recordings: vec![Recorded { at: 3.0, ..take }], ..parts.clone() };
+        chapter.set_parts(&wav, &fewer).unwrap();
+        assert_eq!((chapter.own(), chapter.audio.signal.len()), (44_100, 4 * 44_100));
+        assert!((level(&chapter, 3.5) - 0.3).abs() < 1e-3);
+        chapter.set_parts(&wav, &none).unwrap();
+        assert!(chapter.audio.signal.is_empty());
+        chapter.set_parts(&wav, &Parts { sessions: vec![two], ..none }).unwrap();
+        assert_eq!((chapter.audio.signal.sample_rate(), chapter.own()), (48_000, 48_000));
+
+        // After an opened recording that ends within a frame of the model,
+        // the next one begins on a frame.
+        write(&wav, 44_100, vec![vec![0.1; 44_200]; 2]);
+        let on = Parts { scripted: false, recordings: Vec::new(), ..parts };
+        let chapter = ChapterAudio::read(&wav, &on).unwrap();
+        assert_eq!(chapter.own(), 51 * 882 + 2 * 44_100);
+        assert_eq!(laid(chapter.opened_seconds(), &on.sessions), [51..101, 101..151]);
+        assert_eq!(chapter.model_input_of(&(51..101)).len(), 50 * FRAME_SAMPLES);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_session_is_what_was_read_and_not_the_settling_down() {
+        let room = |seconds: f64| vec![0.0002; (seconds * 48_000.0) as usize];
+        let (from, to) = spoken(&Signal::mono(48_000, [room(4.0), voice(48_000, 6.2, 0.1), room(3.0)].concat()));
+        assert!((from - 3.7).abs() < 0.03 && (to - 10.7).abs() < 0.03, "{from} {to}");
+        assert!((to / LEVEL_FRAME_SEC).fract().min(1.0 - (to / LEVEL_FRAME_SEC).fract()) < 1e-6);
+        // Begun and ended on a word, there is no more to keep.
+        let (from, to) = spoken(&Signal::mono(48_000, voice(48_000, 6.2, 0.1)));
+        assert!(from == 0.0 && (to - 6.2).abs() < 0.03, "{from} {to}");
+        assert_eq!(spoken(&Signal::mono(48_000, vec![0.0; 48_010])), (0.0, 1.0));
+    }
+
+    #[test]
+    fn a_session_is_matched_to_the_end_of_what_was_read() {
+        let words: Vec<String> = (0..400).map(|i| format!("{}{}{}", ["ba", "do", "ki", "lu", "me"][i % 5], ["n", "st", "r"][i / 5 % 3], ["", "a", "o"][i / 15 % 3])).collect();
+        let script = words.join(" ");
+        let (_, analysis) = analyse_said(&script, &words[..350].join(" "));
+        let reading = Reading::before(&analysis);
+        let reads = |word: usize| analysis.passes.iter().flat_map(|p| &p.words).find(|r| r.word == word).unwrap();
+        assert_eq!((reading.around[0].0, reading.around.last().unwrap().1), (reads(50).start, reads(349).end));
+        let (_, unread) = analyse_said(&script, "");
+        assert_eq!(Reading::before(&unread), Reading::default());
     }
 }

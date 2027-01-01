@@ -10,14 +10,16 @@
 //! written beside it as `<name>_edited.wav`.
 //!
 //! What is recorded in the app for a chapter goes in `<name>.reader/takes/`, a
-//! file to a take, with its own caches beside it. The chapter's audio is then
-//! its recording and its takes on one timeline ([`ChapterAudio`]), which is put
-//! together in memory when the chapter is opened.
+//! file to a recording, with its own caches beside it. The chapter's audio is
+//! then all of them on one timeline ([`ChapterAudio`]), which is put together in
+//! memory when the chapter is opened. A chapter that began as a script goes by
+//! the name of the recording it would have been, `<name>.wav`, though there is
+//! no such file.
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use crate::takes::{ChapterAudio, Recorded, TAKE_GAP, takes_dir};
+use crate::takes::{ChapterAudio, Parts, Recorded, Session, TAKE_GAP, laid, takes_dir};
 use leveller_model::tdt::Tdt;
 use leveller_model::transcriber::{self, Kind, TranscriberSpec};
 use leveller_model::wav2vec2::{self, FRAME_SAMPLES, FRAME_SEC, SYMBOLS, WAV2VEC2, Wav2Vec2};
@@ -93,11 +95,11 @@ pub struct Project {
     pub heard: Vec<Heard>,
     pub analysis: Analysis,
     pub decisions: Decisions,
-    /// What was recorded in the app since, in the order of the timeline.
-    /// Apart from the decisions, because those are set aside when the script
-    /// changes and a recording is not something to lose that way.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub recordings: Vec<Recorded>,
+    /// What was recorded in the app. Apart from the decisions, because those
+    /// are set aside when the script changes and a recording is not something
+    /// to lose that way.
+    #[serde(flatten)]
+    pub parts: Parts,
 }
 
 impl Project {
@@ -125,9 +127,20 @@ impl Project {
             .chain(d.overrides.retakes.iter().copied())
             .chain(d.overrides.not_retakes.iter().map(|r| r.1))
             .chain(d.overrides.said.iter().map(|s| s.end));
-        let end = self.recordings.iter().map(Recorded::end).chain(named).fold(self.analysis.duration, f64::max);
-        (end + TAKE_GAP).ceil()
+        let end = self.parts.recordings.iter().map(Recorded::end).chain(named).fold(self.analysis.duration, f64::max);
+        first_take(end)
     }
+}
+
+/// Where a take can go at the earliest, after something that ends at `end`.
+fn first_take(end: f64) -> f64 {
+    (end + TAKE_GAP).ceil()
+}
+
+/// How much later the takes are, and all that is decided in them, when the
+/// chapter's own recording goes from `before` seconds to `now`.
+pub fn takes_moved(before: f64, now: f64) -> f64 {
+    (first_take(now) - first_take(before)).max(0.0)
 }
 
 /// `<dir>/<name>.reader/` for `<dir>/<name>.wav`.
@@ -511,7 +524,7 @@ fn cached_words(cache: &Cache, fingerprint: u64, spec: &TranscriberSpec) -> Opti
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Kept {
     pub decisions: Decisions,
-    pub recordings: Vec<Recorded>,
+    pub parts: Parts,
     /// How long the chapter's own recording was when it was done.
     pub duration: f64,
 }
@@ -520,28 +533,33 @@ impl Kept {
     pub fn of(project: &Project) -> Self {
         Self {
             decisions: project.decisions.clone(),
-            recordings: project.recordings.clone(),
+            parts: project.parts.clone(),
             duration: project.analysis.duration,
         }
     }
 
-    /// This for a recording that is `seconds` long now.
+    /// This with the reading carried on in `session`.
+    #[must_use]
+    pub fn carried_on(self, session: Session) -> Self {
+        let end = laid(self.duration, std::slice::from_ref(&session))[0].end as f64 * FRAME_SEC;
+        let mut on = self.clear_of(end);
+        on.parts.sessions.push(session);
+        on
+    }
+
+    /// This for a recording of the chapter's own that is `seconds` long now.
     ///
-    /// Replaced by a longer one it may reach over its takes, and over where
-    /// takes were that have since been taken out. All of that is moved past
-    /// its end, by as much, so that takes stay in order and as far apart, and
-    /// a cut made in one stays in it and out of the chapter's new audio.
-    fn clear_of(self, seconds: f64) -> Self {
-        let first = (self.duration + TAKE_GAP).ceil();
-        if first >= seconds {
-            return self;
+    /// A longer one may reach over its takes, and over where takes were that
+    /// have since been taken out. All of that is moved past its end, by as
+    /// much, so that takes stay in order and as far apart, and a cut made in
+    /// one stays in it and out of the chapter's new audio.
+    fn clear_of(mut self, seconds: f64) -> Self {
+        let by = takes_moved(self.duration, seconds);
+        if by > 0.0 {
+            self.decisions = self.decisions.moved(first_take(self.duration), by);
+            self.parts.recordings.iter_mut().for_each(|r| r.at += by);
         }
-        let by = (seconds + TAKE_GAP).ceil() - first;
-        Self {
-            decisions: self.decisions.moved(first, by),
-            recordings: self.recordings.into_iter().map(|r| Recorded { at: r.at + by, ..r }).collect(),
-            duration: seconds,
-        }
+        Self { duration: seconds, ..self }
     }
 }
 
@@ -567,8 +585,9 @@ pub fn analyse_recording(
     // rather than after minutes of listening. Not when its transcript is
     // cached, which is all a correction to the retakes needs; whether the
     // cache is this recording's is known once the recording is read, and
-    // [`transcribed`] asks again then.
-    let cached = || Cache::of_recording(recording).words(transcriber).is_file();
+    // [`transcribed`] asks again then. It asks, too, for a chapter with no
+    // recording but its sessions, which is as soon as it takes to read those.
+    let cached = || Cache::of_recording(recording).words(transcriber).is_file() || !recording.is_file();
     if transcriber.kind == Kind::Tdt && !transcriber::installed(transcriber) && !cached() {
         return Err(ReaderError::NoTranscriber { name: transcriber.name, id: transcriber.id });
     }
@@ -577,9 +596,9 @@ pub fn analyse_recording(
         None => saved(recording, script)?,
     };
     progress(Phase::Reading, 0.0);
-    let mut audio = ChapterAudio::read(recording, &[])?;
+    let mut audio = ChapterAudio::read(recording, &Parts { recordings: Vec::new(), ..kept.parts.clone() })?;
     let kept = kept.clear_of(audio.seconds());
-    audio.set_recordings(recording, &audio.beside(kept.recordings))?;
+    audio.set_parts(recording, &audio.beside(kept.parts))?;
     let inputs = prepare(recording, &audio, script, transcriber, progress, true)?.ok_or(ReaderError::NoModel)?;
     let project = analyse_inputs(&inputs, kept.decisions)?;
     Ok((project, audio, inputs))
@@ -603,12 +622,12 @@ fn saved(recording: &Path, script: &str) -> Result<Kept, ReaderError> {
         // the same script and the same kind of analysis. Otherwise they start
         // again.
         let decisions = if old.version == PROJECT_VERSION { old.decisions } else { Decisions::default() };
-        return Ok(Kept { decisions, recordings: old.recordings, duration: old.analysis.duration });
+        return Ok(Kept { decisions, parts: old.parts, duration: old.analysis.duration });
     }
     let (before, now) = (old.script_doc(), ScriptDoc::parse(script));
     let found = |r: Recorded| Recorded { words: r.words.and_then(|(from, to)| before.locate(&now, from, to)), ..r };
-    let recordings = old.recordings.into_iter().map(found).collect();
-    Ok(Kept { decisions: Decisions::default(), recordings, duration: old.analysis.duration })
+    let recordings = old.parts.recordings.into_iter().map(found).collect();
+    Ok(Kept { decisions: Decisions::default(), parts: Parts { recordings, ..old.parts }, duration: old.analysis.duration })
 }
 
 /// Everything an analysis is worked out from except the person's
@@ -623,16 +642,17 @@ pub struct Inputs {
     pub script: String,
     /// The transcriber's id.
     pub model: String,
-    /// What was recorded after the chapter's own recording.
-    pub recordings: Vec<Recorded>,
+    /// What was recorded in the app.
+    pub parts: Parts,
     /// Over the whole timeline, as are the heard words and the levels.
     emissions: Emissions,
     /// What was heard, with the script's rare words already listened for.
     heard: Vec<Heard>,
     levels: Vec<f32>,
-    /// Where each recording's frames end, the chapter's own first.
+    /// Where the frames end of the recording the chapter was opened from, then
+    /// of each session, then of each take.
     ends: Vec<usize>,
-    /// That recording's length to the sample.
+    /// The length of the chapter's own recording, to the sample.
     duration: f64,
     /// The alignments worked out so far, so a correction aligns only the
     /// words it moved.
@@ -644,76 +664,114 @@ const SILENT_DB: f32 = -120.0;
 
 impl Inputs {
     /// Whether these are what an analysis of `script` in `recording` and
-    /// what was recorded after it with `model` would start from.
-    pub fn are_for(&self, recording: &Path, script: &str, model: &str, recordings: &[Recorded]) -> bool {
-        self.reads(recording, script, model) && self.recordings == recordings
+    /// what was recorded in the app with `model` would start from.
+    pub fn are_for(&self, recording: &Path, script: &str, model: &str, parts: &Parts) -> bool {
+        self.reads(recording, script, model) && &self.parts == parts
     }
 
     /// Whether these start an analysis of `script` in `recording` with
-    /// `model`, whatever was recorded after it: then
-    /// [`Self::with_recordings`] makes the right ones of them.
+    /// `model`, whatever was recorded in the app: then [`Self::with_parts`]
+    /// makes the right ones of them.
     pub fn reads(&self, recording: &Path, script: &str, model: &str) -> bool {
         self.recording == recording && self.script == script && self.model == model
     }
 
-    /// These with `recordings`, which `audio` holds, after the chapter's own, so
-    /// that the models listen only to what was not heard before. None when
-    /// that needs a model and `run_models` is false.
-    pub fn with_recordings(
+    /// These with `parts`, which `audio` holds, in place of what was recorded
+    /// before, so that the models listen only to what they have not heard.
+    /// None when that needs a model and `run_models` is false.
+    pub fn with_parts(
         &self,
         audio: &ChapterAudio,
-        recordings: &[Recorded],
+        parts: &Parts,
         transcriber: &TranscriberSpec,
         progress: &(dyn Fn(Phase, f64) + Sync),
         run_models: bool,
     ) -> Result<Option<Self>, ReaderError> {
-        let same = |a: &Recorded, b: &Recorded| (&a.file, a.at, a.seconds) == (&b.file, b.at, b.seconds);
-        let kept = self.recordings.iter().zip(recordings).take_while(|(a, b)| same(a, b)).count();
-        let frame = |seconds: f64| (seconds / FRAME_SEC).round() as usize;
+        let sessions = common(&self.parts.sessions, &parts.sessions, |a, b| a == b);
+        // Another session moves every take, and each is heard again, from its
+        // cache.
+        let takes = if sessions == self.parts.sessions.len().max(parts.sessions.len()) {
+            common(&self.parts.recordings, &parts.recordings, |a, b| (&a.file, a.at, a.seconds) == (&b.file, b.at, b.seconds))
+        } else {
+            0
+        };
+        let kept = sessions + takes;
         let frames = self.ends[kept];
-        let mut logp = Vec::with_capacity(self.emissions.logp.len());
-        logp.extend_from_slice(&self.emissions.logp[..frames * SYMBOLS]);
         let mut out = Self {
             recording: self.recording.clone(),
             script: self.script.clone(),
             model: self.model.clone(),
-            recordings: recordings.to_vec(),
-            emissions: Emissions::new(FRAME_SEC, SYMBOLS, logp),
+            parts: parts.clone(),
+            emissions: Emissions::new(FRAME_SEC, SYMBOLS, self.emissions.logp[..frames * SYMBOLS].to_vec()),
             heard: self.heard.iter().filter(|h| h.start < frames).cloned().collect(),
             levels: self.levels[..frames].to_vec(),
             ends: self.ends[..=kept].to_vec(),
-            duration: self.duration,
+            duration: audio.seconds(),
             memo: self.memo.up_to(frames),
         };
         let doc = ScriptDoc::parse(&self.script);
-        let company = audio.company(&self.levels[..self.ends[0]]);
-        for r in &recordings[kept..] {
-            let cache = Cache::of_take(&self.recording, &r.file);
-            let sound = Sound::in_company(audio.model_input(Some(r)), &company);
-            let Some(mut taken) = listen(&cache, &sound, &doc, transcriber, progress, run_models)? else { return Ok(None) };
+        let listen = |file: &str, sound: &Sound| {
+            let heard = listen(&Cache::of_take(&self.recording, file), sound, &doc, transcriber, progress, run_models)?;
             // A transcriber writes sentences, and can make nothing of a word
             // said on its own. The aligner spells whatever it hears.
-            if taken.heard.is_empty() {
-                taken.heard = ctc::greedy(&taken.emissions);
-            }
-            let at = frame(r.at);
-            out.emissions.extend_at(at, &taken.emissions);
-            out.heard.extend(taken.heard.into_iter().map(|h| Heard { start: h.start + at, end: h.end + at, ..h }));
-            out.levels.resize(at, SILENT_DB);
-            out.levels.extend(taken.levels);
-            out.ends.push(out.emissions.frames);
+            Ok::<_, ReaderError>(heard.map(|mut h| {
+                if h.heard.is_empty() {
+                    h.heard = ctc::greedy(&h.emissions);
+                }
+                h
+            }))
+        };
+        for (session, span) in parts.sessions.iter().zip(laid(audio.opened_seconds(), &parts.sessions)).skip(out.ends.len() - 1) {
+            let input = audio.model_input_of(&span);
+            // A short one is as lost on the models as a take is.
+            let sound = if span.len() < COMPANY_FRAMES { Sound::in_company(input, &out.company(audio)) } else { Sound::alone(input) };
+            let Some(heard) = listen(&session.file, &sound)? else { return Ok(None) };
+            out.put_at(span.start, heard);
+        }
+        let company = out.company(audio);
+        for r in &parts.recordings[takes..] {
+            let sound = Sound::in_company(audio.model_input(Some(r)), &company);
+            let Some(heard) = listen(&r.file, &sound)? else { return Ok(None) };
+            out.put_at((r.at / FRAME_SEC).round() as usize, heard);
         }
         Ok(Some(out))
     }
+
+    /// Put what was heard in another recording at `frame`.
+    fn put_at(&mut self, frame: usize, heard: Listened) {
+        self.emissions.extend_at(frame, &heard.emissions);
+        self.heard.extend(heard.heard.into_iter().map(|h| Heard { start: h.start + frame, end: h.end + frame, ..h }));
+        self.levels.resize(frame, SILENT_DB);
+        self.levels.extend(heard.levels);
+        self.ends.push(self.emissions.frames);
+    }
+
+    /// Where the chapter's own recording ends.
+    fn own_end(&self) -> usize {
+        self.ends[self.parts.sessions.len().min(self.ends.len() - 1)]
+    }
+
+    /// Some of the chapter's own recording, for a take to be heard in the
+    /// company of. From no more of its beginning than it takes: what a take was
+    /// heard with would otherwise change with every session, and it would have
+    /// to be listened to again.
+    fn company(&self, audio: &ChapterAudio) -> Vec<f32> {
+        let end = self.ends.iter().copied().find(|&end| end >= COMPANY_FRAMES).unwrap_or(usize::MAX).min(self.own_end());
+        audio.company(&self.levels[..end])
+    }
+}
+
+/// How many of the first of two lists are the same.
+fn common<T>(a: &[T], b: &[T], same: impl Fn(&T, &T) -> bool) -> usize {
+    a.iter().zip(b).take_while(|(a, b)| same(a, b)).count()
 }
 
 impl ChapterAudio {
-    /// Some of the chapter's own recording, at these levels, for a take to be
-    /// heard in the company of.
+    /// Some of the chapter's own recording, which starts at these levels.
     fn company(&self, levels: &[f32]) -> Vec<f32> {
         let rate = f64::from(self.audio.signal.sample_rate());
         let frames = most_speech(levels);
-        let sample = |frame: usize| ((frame as f64 * FRAME_SEC * rate).round() as usize).min(self.own);
+        let sample = |frame: usize| ((frame as f64 * FRAME_SEC * rate).round() as usize).min(self.own());
         self.model_input_between(sample(frames.start)..sample(frames.end))
     }
 }
@@ -770,16 +828,22 @@ pub fn prepare(
     progress: &(dyn Fn(Phase, f64) + Sync),
     run_models: bool,
 ) -> Result<Option<Inputs>, ReaderError> {
-    let doc = ScriptDoc::parse(script);
-    let cache = Cache::of_recording(recording);
-    let Some(own) = listen(&cache, &Sound::alone(audio.model_input(None)), &doc, transcriber, progress, run_models)? else {
-        return Ok(None);
+    let parts = audio.parts();
+    let own = if parts.scripted {
+        Listened { emissions: Emissions::new(FRAME_SEC, SYMBOLS, Vec::new()), heard: Vec::new(), levels: Vec::new() }
+    } else {
+        let sound = Sound::alone(audio.model_input(None));
+        let cache = Cache::of_recording(recording);
+        match listen(&cache, &sound, &ScriptDoc::parse(script), transcriber, progress, run_models)? {
+            Some(own) => own,
+            None => return Ok(None),
+        }
     };
     let inputs = Inputs {
         recording: recording.to_path_buf(),
         script: script.to_string(),
         model: transcriber.id.to_string(),
-        recordings: Vec::new(),
+        parts: Parts { scripted: parts.scripted, ..Parts::default() },
         ends: vec![own.emissions.frames],
         emissions: own.emissions,
         heard: own.heard,
@@ -790,10 +854,10 @@ pub fn prepare(
         duration: audio.seconds(),
         memo: Memo::default(),
     };
-    if audio.recordings().is_empty() {
+    if &inputs.parts == parts {
         return Ok(Some(inputs));
     }
-    inputs.with_recordings(audio, audio.recordings(), transcriber, progress, run_models)
+    inputs.with_parts(audio, parts, transcriber, progress, run_models)
 }
 
 /// Analyse from [`Inputs`] and save the project with `decisions`, which the
@@ -809,13 +873,13 @@ pub fn analyse_inputs(inputs: &Inputs, decisions: Decisions) -> Result<Project, 
         set_aside(recording)?;
     }
     let doc = ScriptDoc::parse(&inputs.script);
-    let takes: Vec<Take> = inputs.recordings.iter().map(Recorded::take).collect();
+    let takes: Vec<Take> = inputs.parts.recordings.iter().map(Recorded::take).collect();
     let mut analysis = analyse_remembering(
         &doc,
         &inputs.emissions,
         &inputs.heard,
         &Levels { frame_db: &inputs.levels },
-        Timeline { recording: inputs.emissions.seconds(inputs.ends[0]), takes: &takes },
+        Timeline { recording: inputs.emissions.seconds(inputs.own_end()), takes: &takes },
         &decisions.overrides,
         &inputs.memo,
     );
@@ -828,7 +892,7 @@ pub fn analyse_inputs(inputs: &Inputs, decisions: Decisions) -> Result<Project, 
         heard: inputs.heard.clone(),
         analysis,
         decisions,
-        recordings: inputs.recordings.clone(),
+        parts: inputs.parts.clone(),
     };
     save_project(recording, &project)?;
     Ok(project)
@@ -1028,10 +1092,14 @@ mod tests {
             format: leveller_wav::SampleFormat::Int,
         };
         std::fs::write(&wav, leveller_wav::encode(&audio).unwrap()).unwrap();
-        let input = ChapterAudio::read(&wav, &[]).unwrap().model_input(None);
+        let input = ChapterAudio::read(&wav, &Parts::default()).unwrap().model_input(None);
         assert_eq!(input.len().div_ceil(FRAME_SAMPLES), e.frames);
         write_emissions(&Cache::of_recording(&wav).emissions(), fingerprint(&input), &e).unwrap();
         wav
+    }
+
+    fn taken(recordings: &[Recorded]) -> Parts {
+        Parts { recordings: recordings.to_vec(), ..Parts::default() }
     }
 
     #[test]
@@ -1041,11 +1109,11 @@ mod tests {
         decisions.cut(5.0, 5.5);
         // In a take at 12 s that is no longer there.
         decisions.cut(13.0, 13.5);
-        let kept = Kept { decisions, recordings: vec![take], duration: 10.5 };
-        assert_eq!(kept.clone().clear_of(9.0), kept);
+        let kept = Kept { decisions, parts: taken(&[take]), duration: 10.5 };
+        assert_eq!(kept.clone().clear_of(9.0), Kept { duration: 9.0, ..kept.clone() });
         assert_eq!(kept.clone().clear_of(10.5), kept);
         let moved = kept.clear_of(20.0);
-        assert_eq!(moved.recordings[0].at, 24.0);
+        assert_eq!(moved.parts.recordings[0].at, 24.0);
         assert_eq!(moved.decisions.cuts, [(5.0, 5.5), (22.0, 22.5)]);
     }
 
@@ -1054,8 +1122,8 @@ mod tests {
         let script = "The cat sat on the mat. The dog lay on the rug.";
         let wav = cached_recording("kept", "the cat sat on the mat the dog lay the dog lay on the rug");
         let (first, audio, kept) = analyse_recording(&wav, script, None, &WAV2VEC2_READING, &|_, _| {}).unwrap();
-        assert!(kept.are_for(&wav, script, WAV2VEC2_READING.id, &[]));
-        assert!(!kept.are_for(&wav, "Another script.", WAV2VEC2_READING.id, &[]));
+        assert!(kept.are_for(&wav, script, WAV2VEC2_READING.id, &Parts::default()));
+        assert!(!kept.are_for(&wav, "Another script.", WAV2VEC2_READING.id, &Parts::default()));
 
         // Ready from the caches alone, as after opening the chapter.
         let ready = prepare(&wav, &audio, script, &WAV2VEC2_READING, &|_, _| {}, false).unwrap().unwrap();
@@ -1078,14 +1146,24 @@ mod tests {
 
     /// A take for a chapter, its emissions cached as saying `said`.
     fn cached_take(wav: &Path, said: &str, at: f64, words: (usize, usize)) -> Recorded {
+        let audio = ChapterAudio::read(wav, &Parts::default()).unwrap();
+        let company = audio.company(&frame_levels(&audio.model_input(None)));
+        cached_in(wav, &audio, &company, said, at, words)
+    }
+
+    fn cached_take_of(inputs: &Inputs, audio: &ChapterAudio, said: &str, at: f64, words: (usize, usize)) -> Recorded {
+        cached_in(&inputs.recording, audio, &inputs.company(audio), said, at, words)
+    }
+
+    fn cached_in(wav: &Path, audio: &ChapterAudio, company: &[f32], said: &str, at: f64, words: (usize, usize)) -> Recorded {
         let e = leveller_reader::synthetic::emissions_for(&format!("..{said}.."), 2);
         let mut writer = TakeWriter::create(wav, 1, 16_000).unwrap();
         writer.append(&vec![0.25; e.frames * FRAME_SAMPLES]).unwrap();
         let (file, seconds) = writer.finish().unwrap();
         let take = Recorded { file, at, seconds, words: Some(words), level: Default::default() };
-        let audio = ChapterAudio::read(wav, std::slice::from_ref(&take)).unwrap();
-        let company = audio.company(&frame_levels(&audio.model_input(None)));
-        let sound = Sound::in_company(audio.model_input(Some(&take)), &company);
+        let mut audio = audio.clone();
+        audio.set_parts(wav, &Parts { recordings: vec![take.clone()], ..audio.parts().clone() }).unwrap();
+        let sound = Sound::in_company(audio.model_input(Some(&take)), company);
         write_emissions(&Cache::of_take(wav, &take.file).emissions(), fingerprint(&sound.samples), &e).unwrap();
         take
     }
@@ -1098,11 +1176,12 @@ mod tests {
         let at = first.next_position();
         assert!(at >= first.analysis.duration + 1.0 && at.fract() == 0.0);
         let take = cached_take(&wav, "sat on the mat", at, (5, 6));
-        audio.set_recordings(&wav, std::slice::from_ref(&take)).unwrap();
-        let inputs = kept.with_recordings(&audio, std::slice::from_ref(&take), &WAV2VEC2_READING, &|_, _| {}, false).unwrap().unwrap();
-        assert!(inputs.are_for(&wav, script, WAV2VEC2_READING.id, std::slice::from_ref(&take)));
+        let parts = taken(std::slice::from_ref(&take));
+        audio.set_parts(&wav, &parts).unwrap();
+        let inputs = kept.with_parts(&audio, &parts, &WAV2VEC2_READING, &|_, _| {}, false).unwrap().unwrap();
+        assert!(inputs.are_for(&wav, script, WAV2VEC2_READING.id, &parts));
         let project = analyse_inputs(&inputs, Decisions::default()).unwrap();
-        assert_eq!(project.recordings, std::slice::from_ref(&take));
+        assert_eq!(project.parts, parts);
         assert_eq!(project.analysis.duration, first.analysis.duration);
         assert_eq!(project.analysis.passes[0], first.analysis.passes[0]);
         let edit = project.decisions.pieces(&project.analysis);
@@ -1115,8 +1194,97 @@ mod tests {
         assert_eq!(from_disk.analysis, project.analysis);
 
         // And taken away again, it is as it was.
-        let without = inputs.with_recordings(&audio, &[], &WAV2VEC2_READING, &|_, _| {}, false).unwrap().unwrap();
+        let without = inputs.with_parts(&audio, &Parts::default(), &WAV2VEC2_READING, &|_, _| {}, false).unwrap().unwrap();
         assert_eq!(analyse_inputs(&without, Decisions::default()).unwrap(), first);
+    }
+
+    /// A session for a chapter, its emissions cached as saying `said` in the
+    /// company the chapter has for it.
+    fn cached_session(inputs: &Inputs, audio: &ChapterAudio, said: &str) -> Session {
+        let wav = &inputs.recording;
+        let e = leveller_reader::synthetic::emissions_for(&format!("..{said}.."), 2);
+        let mut writer = TakeWriter::create(wav, 1, 44_100).unwrap();
+        writer.append(&vec![0.25; e.frames * 882 + 4_410]).unwrap();
+        let (file, _) = writer.finish().unwrap();
+        let session = Session { file, from: 0.1, to: 0.1 + e.frames as f64 * FRAME_SEC, level: Default::default() };
+        let kept = Kept { parts: audio.parts().clone(), duration: audio.seconds(), ..Kept::default() }.carried_on(session.clone());
+        let mut with = audio.clone();
+        with.set_parts(wav, &kept.parts).unwrap();
+        assert!((with.seconds() - kept.duration).abs() < 1e-4, "{} {}", with.seconds(), kept.duration);
+        let span = laid(with.opened_seconds(), &kept.parts.sessions).pop().unwrap();
+        let input = with.model_input_of(&span);
+        let sound = if span.len() < COMPANY_FRAMES { Sound::in_company(input, &inputs.company(audio)) } else { Sound::alone(input) };
+        write_emissions(&Cache::of_take(wav, &session.file).emissions(), fingerprint(&sound.samples), &e).unwrap();
+        session
+    }
+
+    #[test]
+    fn a_chapter_is_read_from_its_script_a_session_at_a_time() {
+        let script = "The cat sat on the mat. The dog lay on the rug.";
+        let wav = scratch("sessions").join("chapter.wav");
+        let scripted = Kept { parts: Parts { scripted: true, ..Parts::default() }, ..Kept::default() };
+        let analysed = |kept: Option<Kept>| analyse_recording(&wav, script, kept, &WAV2VEC2_READING, &|_, _| {}).unwrap();
+        let (empty, audio, inputs) = analysed(Some(scripted));
+        assert!(!wav.exists() && recording_for(&project_dir(&wav)) == Some(wav.clone()));
+        assert_eq!((empty.analysis.duration, empty.analysis.unread.as_slice()), (0.0, &[(0, 12)][..]));
+        assert!(empty.decisions.pieces(&empty.analysis).iter().all(|p| p.end <= p.start), "nothing to play");
+
+        // Long enough to be all the company a take is given.
+        let one = cached_session(&inputs, &audio, &format!("the cat sat on the mat{}", ".".repeat(COMPANY_FRAMES / 2)));
+        let (first, audio, inputs) = analysed(Some(Kept::of(&empty).carried_on(one.clone())));
+        assert_eq!(audio.audio.signal.sample_rate(), 44_100);
+        assert_eq!(first.analysis.unread, [(6, 12)]);
+        assert!(first.analysis.divergences.is_empty(), "what is not read yet was not skipped: {:?}", first.analysis.divergences);
+
+        // A take of the first half, and then the second: the take, and what
+        // was cut in it, are still what they were.
+        let at = first.next_position();
+        let take = cached_take_of(&inputs, &audio, "sat on the mat", at, (2, 6));
+        let mut decisions = Decisions::default();
+        decisions.cut(at + 0.1, at + 0.2);
+        let kept = Kept { decisions, parts: Parts { recordings: vec![take], ..first.parts.clone() }, ..Kept::of(&first) };
+        let (with, audio, inputs) = analysed(Some(kept));
+        let two = cached_session(&inputs, &audio, "sat on the mat the dog lay on the rug");
+        let kept = Kept::of(&with).carried_on(two.clone());
+        let (both, whole, _) = analysed(Some(kept.clone()));
+        assert!(both.analysis.unread.is_empty());
+        assert_eq!(both.parts.sessions, [one.clone(), two.clone()]);
+        assert!((both.analysis.duration - one.to - two.to + 0.2).abs() < 1e-6);
+        let moved = both.parts.recordings[0].at - at;
+        assert!(moved > 0.0 && both.parts.recordings[0].at >= both.analysis.duration + 1.0);
+        assert!((both.decisions.cuts[0].0 - at - moved - 0.1).abs() < 1e-6, "{:?}", both.decisions.cuts);
+        assert!(both.analysis.passes.iter().any(|p| p.take.is_some()), "the take is heard where it is now");
+        assert!(both.analysis.groups.iter().any(|g| g.passes.len() == 3), "begun from a few words back: {:?}", both.analysis.groups);
+
+        // The same from what was kept of the chapter without it, and that
+        // again from the one with it.
+        let on = inputs.with_parts(&whole, &kept.parts, &WAV2VEC2_READING, &|_, _| {}, false).unwrap().unwrap();
+        assert_eq!(analyse_inputs(&on, kept.decisions.clone()).unwrap(), both);
+        let mut back = whole.clone();
+        back.set_parts(&wav, &with.parts).unwrap();
+        let without = on.with_parts(&back, &with.parts, &WAV2VEC2_READING, &|_, _| {}, false).unwrap().unwrap();
+        assert_eq!(analyse_inputs(&without, with.decisions.clone()).unwrap(), with);
+
+        // And from the disk.
+        save_project(&wav, &both).unwrap();
+        assert_eq!(analysed(None).0.analysis, both.analysis);
+        let saved = std::fs::read_to_string(project_file(&wav)).unwrap();
+        assert!(saved.contains("\"scripted\": true") && saved.contains("\"sessions\""));
+    }
+
+    #[test]
+    fn a_recording_is_carried_on_where_it_stopped() {
+        let script = "The cat sat on the mat. The dog lay on the rug.";
+        let wav = cached_recording("carried-on", "the cat sat on the mat");
+        let analysed = |kept: Option<Kept>| analyse_recording(&wav, script, kept, &WAV2VEC2_READING, &|_, _| {}).unwrap();
+        let (first, audio, inputs) = analysed(None);
+        let before = std::fs::read(&wav).unwrap();
+        let on = cached_session(&inputs, &audio, "the dog lay on the rug");
+        let (both, whole, _) = analysed(Some(Kept::of(&first).carried_on(on)));
+        assert!(both.analysis.unread.is_empty() && both.analysis.divergences.is_empty());
+        assert_eq!(both.analysis.passes.len(), 1, "read on, without going back");
+        assert_eq!(whole.own(), whole.audio.signal.len());
+        assert_eq!(std::fs::read(&wav).unwrap(), before);
     }
 
     #[test]
@@ -1140,9 +1308,9 @@ mod tests {
         let (first, _, _) =
             analyse_recording(&wav, "The cat sat on the mat. The dog lay on the rug.", None, &WAV2VEC2_READING, &|_, _| {}).unwrap();
         let take = cached_take(&wav, "sat on the mat", first.next_position(), (2, 6));
-        let with = Project { recordings: vec![take], ..first };
+        let with = Project { parts: taken(&[take]), ..first };
         save_project(&wav, &with).unwrap();
-        let recordings = |script: &str| analyse_recording(&wav, script, None, &WAV2VEC2_READING, &|_, _| {}).unwrap().0.recordings;
+        let recordings = |script: &str| analyse_recording(&wav, script, None, &WAV2VEC2_READING, &|_, _| {}).unwrap().0.parts.recordings;
         assert_eq!(recordings("Then the cat sat on the mat. The dog lay on the rug.")[0].words, Some((3, 7)));
         assert_eq!(recordings("The cat sat on a mat. The dog lay on the rug.")[0].words, None);
     }
@@ -1151,7 +1319,7 @@ mod tests {
     fn inputs_are_not_made_ready_by_running_a_model_unasked() {
         let wav = cached_recording("uncached", "hello there");
         std::fs::remove_file(Cache::of_recording(&wav).emissions()).unwrap();
-        let audio = ChapterAudio::read(&wav, &[]).unwrap();
+        let audio = ChapterAudio::read(&wav, &Parts::default()).unwrap();
         assert!(prepare(&wav, &audio, "Hello there.", &WAV2VEC2_READING, &|_, _| {}, false).unwrap().is_none());
     }
 
@@ -1175,7 +1343,7 @@ mod tests {
 
         // With this recording's words cached, the transducer is not needed;
         // what is missing now, if anything, is the aligner.
-        let input = ChapterAudio::read(&wav, &[]).unwrap().model_input(None);
+        let input = ChapterAudio::read(&wav, &Parts::default()).unwrap().model_input(None);
         let cache = WordsCache { fingerprint: fingerprint(&input), words: vec![("Hello".into(), 0.1, 0.4)] };
         std::fs::create_dir_all(project_dir(&wav)).unwrap();
         std::fs::write(Cache::of_recording(&wav).words(&PARAKEET_V3), serde_json::to_string(&cache).unwrap()).unwrap();

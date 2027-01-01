@@ -98,6 +98,18 @@ export function Editor({ view, editor, send }: Props) {
   const takeStarts = editor.takeStarts.join();
   useEffect(() => setSelection(null), [takeStarts]);
 
+  // Reading on, the cursor waits where the reading stopped: what is read next
+  // begins there, and is in view when the editor is back.
+  const reading = editor.take?.on ? editor.take : null;
+  const isReading = reading !== null;
+  useEffect(() => {
+    if (!isReading) return;
+    setSelection(null);
+    setCursorSource(editor.duration);
+    revealAt(axis.duration);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isReading]);
+
   const selected = editor.issues.find((i) => i.id === editor.selected) ?? null;
   // Choosing a suggestion moves the cursor to it, so space plays it.
   useEffect(() => {
@@ -174,7 +186,7 @@ export function Editor({ view, editor, send }: Props) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       // The keys are the recording sheet's while it is open.
-      if (typingIn(e.target) || (editor.take && editor.take.stage !== "placing")) return;
+      if (typingIn(e.target) || (editor.take && (editor.take.on || editor.take.stage !== "placing"))) return;
       if (e.metaKey || e.ctrlKey) {
         if (e.key.toLowerCase() === "z") {
           send({ kind: e.shiftKey ? "redo" : "undo" });
@@ -268,115 +280,131 @@ export function Editor({ view, editor, send }: Props) {
   return (
     <>
       <div className="toolbar">
-        <ChaptersButton send={send} />
+        <ChaptersButton send={send} disabled={reading !== null && reading.stage !== "waiting"} />
         <b className="chapter-name">{view.recordingName?.replace(/\.wav$/i, "")}</b>
-        <div className="transport-buttons">
-          <button
-            className="aqua-button small"
-            aria-label="Back to the start"
-            title="Back to the start (Home)"
-            onClick={() => {
-              setSelection(null);
-              setCursor(0);
-              revealAt(0);
-            }}
-          >
-            ⏮
-          </button>
-          <button className="aqua-button play" aria-label={view.playing ? "Stop" : "Play"} title="Play from the cursor (space)" onClick={play}>
-            {view.playing ? "■" : "▶"}
-          </button>
-        </div>
-        <Timecode axis={axis} cursor={cursor} />
-        <div className="segmented" title="Hear the edit, or the recording as it was (o)">
-          <button className={`seg ${axis.edit ? "on" : ""}`} onClick={() => send({ kind: "hear", hear: "edit" })}>
-            Edit
-          </button>
-          <button className={`seg ${axis.edit ? "" : "on"}`} onClick={() => send({ kind: "hear", hear: "original" })}>
-            Original
-          </button>
-        </div>
-        <span className="spacer" />
-        <button className="aqua-button small" disabled={!editor.canUndo} title="Undo (⌘Z)" onClick={() => send({ kind: "undo" })}>
-          ↶ Undo
-        </button>
-        <button className="aqua-button small" disabled={!editor.canRedo} title="Redo (⇧⌘Z)" onClick={() => send({ kind: "redo" })}>
-          ↷ Redo
-        </button>
-        <button className="aqua-button small" onClick={() => send({ kind: "editScript" })}>
-          Script…
-        </button>
-        <button className={`aqua-button small ${showExport ? "pressed" : ""}`} onClick={() => setShowExport((s) => !s)}>
-          Export…
-        </button>
-        {showExport && <Export view={view} editor={editor} send={send} onClose={() => setShowExport(false)} />}
+        {!reading && (
+          <>
+            {editor.unfinished && (
+              <button className="aqua-button small" disabled={editor.take !== null || view.status.kind === "working"} title="Read on from where the script was left" onClick={() => send({ kind: "askOn" })}>
+                ● Record
+              </button>
+            )}
+            <div className="transport-buttons">
+              <button
+                className="aqua-button small"
+                aria-label="Back to the start"
+                title="Back to the start (Home)"
+                onClick={() => {
+                  setSelection(null);
+                  setCursor(0);
+                  revealAt(0);
+                }}
+              >
+                ⏮
+              </button>
+              <button className="aqua-button play" aria-label={view.playing ? "Stop" : "Play"} title="Play from the cursor (space)" onClick={play}>
+                {view.playing ? "■" : "▶"}
+              </button>
+            </div>
+            <Timecode axis={axis} cursor={cursor} />
+            <div className="segmented" title="Hear the edit, or the recording as it was (o)">
+              <button className={`seg ${axis.edit ? "on" : ""}`} onClick={() => send({ kind: "hear", hear: "edit" })}>
+                Edit
+              </button>
+              <button className={`seg ${axis.edit ? "" : "on"}`} onClick={() => send({ kind: "hear", hear: "original" })}>
+                Original
+              </button>
+            </div>
+            <span className="spacer" />
+            <button className="aqua-button small" disabled={!editor.canUndo} title="Undo (⌘Z)" onClick={() => send({ kind: "undo" })}>
+              ↶ Undo
+            </button>
+            <button className="aqua-button small" disabled={!editor.canRedo} title="Redo (⇧⌘Z)" onClick={() => send({ kind: "redo" })}>
+              ↷ Redo
+            </button>
+            <button className="aqua-button small" onClick={() => send({ kind: "editScript" })}>
+              Script…
+            </button>
+            <button className={`aqua-button small ${showExport ? "pressed" : ""}`} onClick={() => setShowExport((s) => !s)}>
+              Export…
+            </button>
+            {showExport && <Export view={view} editor={editor} send={send} onClose={() => setShowExport(false)} />}
+          </>
+        )}
       </div>
-      <div className="editor-body">
-        <div className="text-col">
-          {editor.said && (
-            <SaidSheet
-              key={`${editor.said.start}:${editor.said.end}`}
-              said={editor.said}
-              playing={view.playing}
-              onPlay={() => send({ kind: view.playing ? "stop" : "playSaid" })}
-              onSay={(text) => send({ kind: "said", text })}
-              onCancel={() => send({ kind: "cancelSaid" })}
-            />
-          )}
-          {editor.take && <TakeSheet take={editor.take} status={view.status} playing={view.playing} send={send} />}
-          <SelectionBar
-            selection={selection}
-            restorable={restorable}
-            playing={view.playing}
-            onPlay={play}
-            onCut={cut}
-            onRerecord={rerecord}
-            onSaid={() => selection && send({ kind: "askSaid", from: selection.from, to: selection.to })}
-            saidKey={!selected}
-            onRestore={() => {
-              if (selection) send({ kind: "restore", from: selection.from, to: selection.to });
-            }}
-            onClear={() => setSelection(null)}
-          >
-            <PauseBar
-              settings={editor.pauseSettings}
-              long={editor.longPauses}
-              onShortenAll={() => send({ kind: "shortenAllPauses" })}
-              onAdd={() => send({ kind: "addPause", at: cursor })}
-              onSettings={(settings) => send({ kind: "setPauseSettings", settings })}
-            />
-          </SelectionBar>
-          <Script
+      {reading ? (
+        <TakeSheet take={reading} status={view.status} playing={view.playing} send={send} />
+      ) : (
+        <>
+          <div className="editor-body">
+            <div className="text-col">
+              {editor.said && (
+                <SaidSheet
+                  key={`${editor.said.start}:${editor.said.end}`}
+                  said={editor.said}
+                  playing={view.playing}
+                  onPlay={() => send({ kind: view.playing ? "stop" : "playSaid" })}
+                  onSay={(text) => send({ kind: "said", text })}
+                  onCancel={() => send({ kind: "cancelSaid" })}
+                />
+              )}
+              {editor.take && <TakeSheet take={editor.take} status={view.status} playing={view.playing} send={send} />}
+              <SelectionBar
+                selection={selection}
+                restorable={restorable}
+                playing={view.playing}
+                onPlay={play}
+                onCut={cut}
+                onRerecord={rerecord}
+                onSaid={() => selection && send({ kind: "askSaid", from: selection.from, to: selection.to })}
+                saidKey={!selected}
+                onRestore={() => {
+                  if (selection) send({ kind: "restore", from: selection.from, to: selection.to });
+                }}
+                onClear={() => setSelection(null)}
+              >
+                <PauseBar
+                  settings={editor.pauseSettings}
+                  long={editor.longPauses}
+              empty={editor.duration === 0}
+                  onShortenAll={() => send({ kind: "shortenAllPauses" })}
+                  onAdd={() => send({ kind: "addPause", at: cursor })}
+                  onSettings={(settings) => send({ kind: "setPauseSettings", settings })}
+                />
+              </SelectionBar>
+              <Script
+                editor={editor}
+                axis={axis}
+                positions={positions}
+                cursor={cursor}
+                playing={view.playing}
+                selection={selection}
+                onCursor={scriptCursor}
+                onSelect={scriptSelect}
+                onMark={setFocusEdit}
+                send={send}
+              />
+            </div>
+            <div className="side">
+              <Suggestions editor={editor} selected={selected} playing={view.playing} send={send} />
+              <Edits edits={editor.edits} focus={focusEdit} onGo={goToEdit} send={send} />
+            </div>
+          </div>
+          <Timeline
             editor={editor}
             axis={axis}
+            envelope={envelope}
+            waveform={view.waveform}
             positions={positions}
             cursor={cursor}
-            playing={view.playing}
             selection={selection}
-            onCursor={scriptCursor}
-            onSelect={scriptSelect}
-            onMark={setFocusEdit}
+            reveal={reveal}
+            onCursor={setCursor}
+            onSelect={setSelection}
             send={send}
           />
-        </div>
-        <div className="side">
-          <Suggestions editor={editor} selected={selected} playing={view.playing} send={send} />
-          <Edits edits={editor.edits} focus={focusEdit} onGo={goToEdit} send={send} />
-        </div>
-      </div>
-      <Timeline
-        editor={editor}
-        axis={axis}
-        envelope={envelope}
-        waveform={view.waveform}
-        positions={positions}
-        cursor={cursor}
-        selection={selection}
-        reveal={reveal}
-        onCursor={setCursor}
-        onSelect={setSelection}
-        send={send}
-      />
+        </>
+      )}
     </>
   );
 }
@@ -439,6 +467,8 @@ function SelectionBar(props: {
 function PauseBar(props: {
   settings: PauseSettings;
   long: number;
+  /** Nothing is recorded yet, to pause in. */
+  empty: boolean;
   onShortenAll: () => void;
   onAdd: () => void;
   onSettings: (settings: PauseSettings) => void;
@@ -455,7 +485,7 @@ function PauseBar(props: {
         Shorten all {props.long}
       </button>
       <span className="pause-gap" />
-      <button className="aqua-button small" onClick={props.onAdd} title="Add room tone at the cursor">
+      <button className="aqua-button small" disabled={props.empty} onClick={props.onAdd} title="Add room tone at the cursor">
         + Pause
       </button>
       <Seconds value={settings.add} onCommit={(add) => set({ add })} label="Length of a pause to add" />
@@ -720,6 +750,11 @@ function Script(props: {
   useLayoutEffect(() => {
     spans.current = Array.from(box.current?.querySelectorAll<HTMLElement>(".w") ?? []);
   }, [editor.words]);
+  // Back from the recording sheet, which was in its place.
+  useLayoutEffect(() => {
+    if (cursorWord) spans.current[cursorWord]?.scrollIntoView({ block: "center" });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // The selection, as classes on the spans, and the cursor, as one caret
   // placed before its word.
@@ -1027,9 +1062,13 @@ function SaidSheet(props: {
 const METER_FLOOR_DB = -60;
 
 /**
- * Recording words again: what to read, in the script around it, and the
- * microphone. The take goes into the chapter as soon as it is stopped, where
- * it can be comped with the others, or undone.
+ * Recording: what to read, in the script around it, and the microphone. What
+ * was recorded goes into the chapter as soon as it is stopped, where a take
+ * can be comped with the others, or either undone.
+ *
+ * Words again are a sheet over the script. The script from where it was left
+ * is in place of the whole editor, to be read from for minutes: as large as
+ * there is room for, and scrolled with the keys a page is.
  */
 function TakeSheet({ take, status, playing, send }: { take: TakeView; status: StatusView; playing: boolean; send: Send }) {
   const [meter, setMeter] = useState<Meter | null>(null);
@@ -1043,8 +1082,8 @@ function TakeSheet({ take, status, playing, send }: { take: TakeView; status: St
   }, []);
   const words = useRef<HTMLParagraphElement>(null);
   useEffect(() => {
-    words.current?.querySelector("b")?.scrollIntoView({ block: "nearest" });
-  }, [take.text]);
+    words.current?.querySelector("b")?.scrollIntoView({ block: take.on ? "start" : "nearest" });
+  }, [take.on, take.text]);
 
   const waiting = take.stage === "waiting";
   // Nothing is left to press: the sheet stays so that the words do not seem to
@@ -1068,26 +1107,35 @@ function TakeSheet({ take, status, playing, send }: { take: TakeView; status: St
   });
   useEffect(() => {
     (document.activeElement as HTMLElement | null)?.blur?.();
+    if (take.on) words.current?.focus({ preventScroll: true });
     window.addEventListener("keydown", key, true);
     return () => window.removeEventListener("keydown", key, true);
-  }, [key]);
+  }, [key, take.on]);
 
   const level = meter && meter.peak > 0 ? Math.max(0, 1 - (20 * Math.log10(meter.peak)) / METER_FLOOR_DB) : 0;
   return (
-    <div className={`said-sheet take-sheet ${take.stage}`} role="dialog" aria-label="Re-record">
-      <p className="take-words" ref={words}>
-        <span className="dim">{take.before}</span> <b>{take.text}</b> <span className="dim">{take.after}</span>
-      </p>
+    <div className={`take-sheet ${take.on ? "reading" : "said-sheet"} ${take.stage}`} role="dialog" aria-label={take.on ? "Record" : "Re-record"}>
+      {take.on ? (
+        <p className="take-words" ref={words} tabIndex={-1}>
+          <span className="dim">{take.before}</span>
+          <b>{take.text}</b>
+        </p>
+      ) : (
+        <p className="take-words" ref={words}>
+          <span className="dim">{take.before}</span> <b>{take.text}</b> <span className="dim">{take.after}</span>
+        </p>
+      )}
       {placing ? (
         <div className="said-row" role="status">
           <span className="spinner" /> {status.kind === "working" ? status.label : ""}
+          {status.kind === "working" && status.fraction > 0 && <span className="dim figures">{Math.round(status.fraction * 100)}%</span>}
         </div>
       ) : (
         <div className="said-row" onMouseDown={(e) => e.preventDefault()}>
           <button
             className="aqua-button small"
             aria-label={playing ? "Stop" : "Play"}
-            title="Play how it is read now"
+            title={take.on ? "Play the sentence before" : "Play how it is read now"}
             disabled={!take.canPlay || !waiting}
             onClick={() => send({ kind: playing ? "stop" : "playTakeWords" })}
           >
@@ -1098,12 +1146,14 @@ function TakeSheet({ take, status, playing, send }: { take: TakeView; status: St
             <div className={meter && meter.peak >= 0.99 ? "over" : ""} style={{ width: `${Math.min(1, level) * 100}%` }} />
           </div>
           <span className="figures">{formatTime(waiting ? 0 : (meter?.seconds ?? 0))}</span>
-          <button className="aqua-button small" onClick={cancel} disabled={take.stage === "finishing"}>
+          <button className="aqua-button small" onClick={cancel} disabled={take.on ? !waiting : take.stage === "finishing"}>
             Cancel
           </button>
-          <button className="aqua-button small" disabled={!waiting} title="Put it on the list to record again" onClick={() => send({ kind: "listTake" })}>
-            Later
-          </button>
+          {!take.on && (
+            <button className="aqua-button small" disabled={!waiting} title="Put it on the list to record again" onClick={() => send({ kind: "listTake" })}>
+              Later
+            </button>
+          )}
           <button className="aqua-button small primary" disabled={take.stage === "finishing" || (waiting && !take.microphone)} onClick={record}>
             {waiting ? "● Record" : "■ Stop"} <kbd>space</kbd>
           </button>
@@ -1247,7 +1297,7 @@ const Suggestions = memo(function Suggestions({ editor, selected, playing, send 
           ))}
       </div>
       {editor.issues.length === 0 ? (
-        <p className="hint">The recording reads the script as written.</p>
+        <p className="hint">{editor.duration === 0 ? "Nothing recorded yet." : "The recording reads the script as written."}</p>
       ) : (
         <ul className="issues" ref={list}>
           {editor.issues.map((issue) => (
@@ -1443,10 +1493,10 @@ function Export({ view, editor, send, onClose }: { view: View; editor: EditorVie
         <span className="figures">{editor.punchList.length}</span>
       </div>
       <div className="acts">
-        <button className="aqua-button small" disabled={ex.kind === "working"} onClick={() => send({ kind: "export", level: false })}>
+        <button className="aqua-button small" disabled={ex.kind === "working" || editor.duration === 0} onClick={() => send({ kind: "export", level: false })}>
           Write the edit
         </button>
-        <button className="aqua-button small" disabled={ex.kind === "working"} onClick={() => send({ kind: "export", level: true })}>
+        <button className="aqua-button small" disabled={ex.kind === "working" || editor.duration === 0} onClick={() => send({ kind: "export", level: true })}>
           Write and level it
         </button>
       </div>

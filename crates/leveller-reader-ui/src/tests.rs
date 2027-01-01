@@ -25,7 +25,7 @@ fn project() -> Project {
         heard: Vec::new(),
         analysis,
         decisions: Decisions::default(),
-        recordings: Vec::new(),
+        parts: Parts::default(),
     }
 }
 
@@ -831,7 +831,7 @@ fn story(takes: &[(&str, (usize, usize))]) -> Project {
         heard: Vec::new(),
         analysis,
         decisions: Decisions::default(),
-        recordings,
+        parts: Parts { recordings, ..Parts::default() },
     }
 }
 
@@ -849,7 +849,7 @@ fn record(m: &mut Model, from: usize, to: usize) -> Kept {
     m.update(Msg::Microphone(Ok("Desk".into())));
     m.update(Msg::StartTake);
     m.update(Msg::StopTake);
-    let taken = Taken { file: "take-001.wav".into(), seconds: 2.0, level: LEVEL, cut_short: None };
+    let taken = Taken { file: "take-001.wav".into(), seconds: 2.0, spoken: (0.2, 1.8), level: LEVEL, cut_short: None };
     match m.update(Msg::Taken(Ok(taken))) {
         Some(Effect::Analyse { kept: Some(kept), correction: true, .. }) => *kept,
         other => panic!("the take is analysed: {other:?}"),
@@ -913,9 +913,9 @@ fn a_take_joins_the_comp_and_can_be_undone_and_redone() {
     m.update(Msg::Pickup { from: 4, to: 5 });
     let kept = record(&mut m, 4, 5);
     assert_eq!(m.microphone(), Microphone::Off);
-    assert_eq!(kept.recordings.len(), 1);
-    assert_eq!((kept.recordings[0].words, kept.recordings[0].level), (Some((4, 5)), LEVEL));
-    assert!(kept.recordings[0].at > m.project().unwrap().analysis.duration);
+    assert_eq!(kept.parts.recordings.len(), 1);
+    assert_eq!((kept.parts.recordings[0].words, kept.parts.recordings[0].level), (Some((4, 5)), LEVEL));
+    assert!(kept.parts.recordings[0].at > m.project().unwrap().analysis.duration);
     // Its words stay up until it is in the chapter.
     let sheet = |m: &Model| m.view().editor.unwrap().take.map(|t| (t.text, t.stage));
     assert_eq!(sheet(&m), Some(("old".into(), "placing")));
@@ -924,7 +924,7 @@ fn a_take_joins_the_comp_and_can_be_undone_and_redone() {
 
     let with = story(&[("the old cat sat", (4, 5))]);
     let Some(Effect::Save(saved)) = m.update(back(&kept, with.clone())) else { panic!("saved") };
-    assert_eq!(saved.recordings, with.recordings);
+    assert_eq!(saved.parts.recordings, with.parts.recordings);
     assert!(saved.decisions.pickups.is_empty(), "recorded, so no longer to be");
     assert_eq!(sheet(&m), None);
     let editor = m.view().editor.unwrap();
@@ -935,14 +935,14 @@ fn a_take_joins_the_comp_and_can_be_undone_and_redone() {
     assert_eq!(edit.label, "Recorded “old”");
 
     let Some(Effect::Analyse { kept: Some(kept), .. }) = m.update(Msg::Undo) else { panic!("analysed without it") };
-    assert!(kept.recordings.is_empty());
+    assert!(kept.parts.recordings.is_empty());
     assert_eq!(kept.decisions.pickups, [(4, 5)], "to be recorded again, as before");
     m.update(back(&kept, story(&[])));
     let editor = m.view().editor.unwrap();
     assert!(editor.can_redo && editor.takes.is_empty());
 
     let Some(Effect::Analyse { kept: Some(kept), .. }) = m.update(Msg::Redo) else { panic!("analysed with it") };
-    assert_eq!(kept.recordings, with.recordings);
+    assert_eq!(kept.parts.recordings, with.parts.recordings);
     m.update(Msg::Analysed(Err("stopped".into())));
     assert!(m.view().editor.unwrap().can_redo, "a redo that failed can be tried again");
     m.update(Msg::Redo);
@@ -950,7 +950,7 @@ fn a_take_joins_the_comp_and_can_be_undone_and_redone() {
 
     // Or taken off the list of edits, which is undone like any other.
     let Some(Effect::Analyse { kept: Some(kept), .. }) = m.update(Msg::RemoveEdit("take:0".into())) else { panic!("analysed") };
-    assert!(kept.recordings.is_empty());
+    assert!(kept.parts.recordings.is_empty());
     m.update(back(&kept, story(&[])));
     assert!(m.view().editor.unwrap().can_undo);
 }
@@ -961,7 +961,7 @@ fn a_take_that_says_something_else_is_not_put_in() {
     let before = m.project().unwrap().clone();
     let kept = record(&mut m, 4, 5);
     let Some(Effect::Save(saved)) = m.update(back(&kept, story(&[("then the rain came", (4, 5))]))) else { panic!("saved") };
-    assert!(saved.recordings.is_empty());
+    assert!(saved.parts.recordings.is_empty());
     assert_eq!(saved.analysis, before.analysis);
     assert_eq!(saved.decisions.pickups, [(4, 5)], "still to be recorded");
     assert!(m.view().notice.is_some());
@@ -1022,7 +1022,7 @@ fn a_take_read_after_a_wait_is_shown_as_what_it_did() {
     let kept = record(&mut m, 4, 5);
     let late = story(&[("......................................................... the old cat sat", (4, 5))]);
     let take = late.analysis.passes.iter().find(|p| p.take.is_some()).unwrap();
-    assert!(take.start - late.recordings[0].at > 1.5, "{} {}", take.start, late.recordings[0].at);
+    assert!(take.start - late.parts.recordings[0].at > 1.5, "{} {}", take.start, late.parts.recordings[0].at);
     m.update(back(&kept, late.clone()));
     assert_eq!(m.view().editor.unwrap().selected, Some(late.analysis.groups[0].id.clone()));
 }
@@ -1065,4 +1065,205 @@ fn a_pause_at_the_end_is_not_drawn_at_a_take() {
     m.update(Msg::Analysed(Ok(Box::new(project))));
     let words = m.view().editor.unwrap().words;
     assert!(words.iter().all(|w| w.pauses.iter().all(|p| p.kind != "added")), "no word comes after it");
+}
+
+/// A chapter of the story recorded here, when what was read of it so far is
+/// these sessions.
+fn sittings(sessions: &[&str], takes: &[(&str, (usize, usize))]) -> Project {
+    let said: Vec<_> = takes.iter().map(|&(text, words)| (text, Some(words))).collect();
+    let analysis = |sessions: &[&str]| analyse_takes(STORY, &sessions.join(" / "), &said).1;
+    let of = story(takes);
+    let recordings = of.parts.recordings.iter().zip(&analysis(sessions).takes).map(|(r, t)| Recorded { at: t.start, ..r.clone() }).collect();
+    let mut all = Vec::new();
+    for k in 0..sessions.len() {
+        let before: f64 = all.iter().map(|s: &Session| s.to - s.from).sum();
+        let length = analysis(&sessions[..=k]).duration - before;
+        all.push(Session { file: format!("take-{:03}.wav", k + 1), from: 0.0, to: length, level: LEVEL });
+    }
+    let mut analysis = analysis(sessions);
+    if sessions.is_empty() {
+        (analysis.duration, analysis.passes) = (0.0, Vec::new());
+    }
+    Project { analysis, parts: Parts { scripted: true, sessions: all, recordings }, ..of }
+}
+
+/// What the shell would bring back of `project` for `kept`: with its one take
+/// where that has it.
+fn placed(kept: &Kept, mut project: Project) -> Project {
+    let a = &mut project.analysis;
+    let by = kept.parts.recordings[0].at - a.takes[0].start;
+    (a.takes[0].start, a.takes[0].end) = (a.takes[0].start + by, a.takes[0].end + by);
+    for pass in a.passes.iter_mut().filter(|p| p.take.is_some()) {
+        (pass.start, pass.end) = (pass.start + by, pass.end + by);
+        for r in &mut pass.words {
+            (r.start, r.end, r.heard_span) = (r.start + by, r.end + by, (r.heard_span.0 + by, r.heard_span.1 + by));
+        }
+    }
+    Project { parts: kept.parts.clone(), ..project }
+}
+
+/// Begin the story from its script, up to the sheet.
+fn begun() -> Model {
+    let mut m = ready();
+    m.update(Msg::SetScript(STORY.into()));
+    let Some(Effect::Analyse { recording, kept: Some(kept), correction: false, .. }) = m.update(Msg::Begin("/tmp/story.wav".into())) else {
+        panic!("the empty chapter is made")
+    };
+    assert_eq!((recording, kept.parts.scripted), ("/tmp/story.wav".into(), true));
+    m.update(back(&kept, sittings(&[], &[])));
+    m
+}
+
+/// Read on into an open sheet, until the analysis of `session`.
+fn read_on(m: &mut Model, session: &Session) -> Kept {
+    m.update(Msg::Microphone(Ok("Desk".into())));
+    m.update(Msg::StartTake);
+    assert!(matches!(m.microphone(), Microphone::Recording(_)));
+    // Which stops a session as well as Stop does.
+    m.update(Msg::CancelTake);
+    assert!(m.wanted().is_some() && m.holds_a_recording());
+    let taken = Taken { file: session.file.clone(), seconds: 99.0, spoken: (session.from, session.to), level: session.level, cut_short: None };
+    match m.update(Msg::Taken(Ok(taken))) {
+        Some(Effect::Analyse { kept: Some(kept), correction: true, .. }) => *kept,
+        other => panic!("the session is analysed: {other:?}"),
+    }
+}
+
+#[test]
+fn a_chapter_begins_from_its_script_with_the_microphone_open() {
+    let mut m = ready();
+    assert_eq!(m.update(Msg::Begin("/tmp/story.wav".into())), None, "no script yet");
+    assert!(m.view().notice.is_some());
+
+    let mut m = begun();
+    assert_eq!(m.microphone(), Microphone::Listening);
+    let v = m.view();
+    assert_eq!((v.screen, v.recording_name.as_deref(), v.script.as_str()), ("editor", Some("story"), STORY));
+    let editor = v.editor.unwrap();
+    assert!(editor.unfinished && editor.words.iter().all(|w| w.state == "unread") && editor.issues.is_empty());
+    let take = editor.take.unwrap();
+    assert!(take.on && !take.can_play && take.before.is_empty());
+    assert_eq!(take.text, STORY);
+    assert_eq!(m.update(Msg::ListTake), None);
+    assert!(m.wanted().is_some(), "there is no later for it");
+    m.update(Msg::CancelTake);
+    assert_eq!(m.update(Msg::Export { level: false }), None, "nothing to write");
+    assert_eq!(m.update(Msg::PlayFrom(0.0)), None, "nor to play");
+    // Some of its words, marked to be recorded, are the first to be.
+    m.update(Msg::AskTake { from: 3, to: 5 });
+    assert_eq!(m.wanted(), Some(&Wanted::On { from: 0 }));
+
+    // Where it could not be begun, the script is still there to begin from.
+    let mut m = ready();
+    m.update(Msg::SetScript(STORY.into()));
+    m.update(Msg::Begin("/tmp/story.wav".into()));
+    m.update(Msg::Analysed(Err("the disk is full".into())));
+    let v = m.view();
+    assert_eq!((v.screen, v.recording_name, v.script.as_str()), ("setup", None, STORY));
+    assert!(matches!(v.status, view::StatusView::Failed { .. }));
+}
+
+#[test]
+fn a_chapter_is_read_on_from_where_it_stopped() {
+    let (first, second) = ("it was late the cold cat sat down by the fire", "then the rain came");
+    let mut m = begun();
+    let one = sittings(&[first], &[]);
+    let kept = read_on(&mut m, &one.parts.sessions[0]);
+    assert_eq!(kept.parts, one.parts);
+    assert!((kept.duration - one.analysis.duration).abs() < 1e-6);
+    let sheet = m.view().editor.unwrap().take.unwrap();
+    assert!(sheet.on && sheet.stage == "placing");
+    assert!(matches!(m.update(back(&kept, one.clone())), Some(Effect::Save(_))));
+    assert_eq!(m.microphone(), Microphone::Off);
+    let editor = m.view().editor.unwrap();
+    assert!(editor.take.is_none() && editor.unfinished && m.view().notice.is_none());
+
+    // A word of it again, which is then after what is read next, and so is
+    // what is cut in it. A line not read yet is on the list to be.
+    m.update(Msg::Pickup { from: 11, to: 13 });
+    let kept = record(&mut m, 4, 5);
+    let with = sittings(&[first], &[("the old cat sat", (4, 5))]);
+    let with = placed(&kept, with);
+    m.update(back(&kept, with.clone()));
+    let at = with.parts.recordings[0].at;
+    m.update(Msg::Hear(Hear::Original));
+    m.update(Msg::Cut { from: at + 0.1, to: at + 0.2 });
+    m.update(Msg::Hear(Hear::Edit));
+
+    m.update(Msg::AskOn);
+    let sheet = m.view().editor.unwrap().take.unwrap();
+    assert_eq!((sheet.before.as_str(), sheet.text.as_str()), ("It was late. The old cat sat down by the fire. ", "Then the rain came."));
+    let whole = m.view().editor.unwrap().edit_duration;
+    let Some(Effect::Play(Playback::Pieces(pieces))) = m.update(Msg::PlayTakeWords) else { panic!("the sentence before") };
+    let length: f64 = pieces.iter().map(|p| p.end - p.start).sum();
+    assert!(length > 0.5 && length < whole - 0.5, "{length} of {whole}");
+
+    let both = sittings(&[first, second], &[("the old cat sat", (4, 5))]);
+    let before = m.project().unwrap().clone();
+    let kept = read_on(&mut m, &both.parts.sessions[1]);
+    assert_eq!(kept.parts.sessions, both.parts.sessions);
+    let by = kept.parts.recordings[0].at - at;
+    assert!(by > 0.0 && kept.parts.recordings[0].at >= kept.duration + 1.0);
+    assert!((kept.decisions.cuts[0].0 - at - by - 0.1).abs() < 1e-6);
+    m.update(back(&kept, placed(&kept, both)));
+    let editor = m.view().editor.unwrap();
+    assert!(!editor.unfinished && editor.unread_words == 0);
+    assert!(editor.edits.iter().all(|e| e.kind != "pickup"), "read, so no longer to be");
+    assert_eq!(editor.selected, None);
+    assert_eq!(m.update(Msg::AskOn), None, "read to the end");
+
+    // Taken back, it is the chapter it was; and put back.
+    let Some(Effect::Analyse { kept: Some(back_to), .. }) = m.update(Msg::Undo) else { panic!("analysed without it") };
+    assert_eq!(*back_to, Kept::of(&before));
+    m.update(back(&back_to, with));
+    assert!(m.view().editor.unwrap().unfinished);
+    let Some(Effect::Analyse { kept: Some(again), .. }) = m.update(Msg::Redo) else { panic!("analysed with it") };
+    assert_eq!(again.parts, kept.parts);
+    assert_eq!(again.decisions.cuts, kept.decisions.cuts);
+}
+
+#[test]
+fn a_session_with_none_of_the_script_in_it_is_left_out() {
+    let first = "it was late the cold cat sat down by the fire";
+    let mut m = begun();
+    let one = sittings(&[first], &[]);
+    let kept = read_on(&mut m, &one.parts.sessions[0]);
+    m.update(back(&kept, one));
+    let before = m.project().unwrap().clone();
+    m.update(Msg::AskOn);
+    let noise = sittings(&[first, "um"], &[]);
+    let kept = read_on(&mut m, &noise.parts.sessions[1]);
+    assert_eq!(m.update(back(&kept, noise)), Some(Effect::Save(Box::new(before.clone()))));
+    assert!(m.view().notice.is_some());
+
+    // Nor is there anything in one that could not be listened to.
+    m.update(Msg::AskOn);
+    let more = sittings(&[first, "then the rain came"], &[]);
+    read_on(&mut m, &more.parts.sessions[1]);
+    assert_eq!(m.update(Msg::Analysed(Err("stopped".into()))), None);
+    assert_eq!(m.view().notice.as_deref(), Some("The recording could not be put in: stopped"));
+    assert_eq!(m.project(), Some(&before));
+}
+
+#[test]
+fn a_correction_to_what_both_have_stays_when_a_session_is_taken_back() {
+    let first = "it was late the cold cat sat down by the fire";
+    let mut m = begun();
+    let one = sittings(&[first], &[]);
+    let kept = read_on(&mut m, &one.parts.sessions[0]);
+    m.update(back(&kept, one.clone()));
+    m.update(Msg::AskOn);
+    let both = sittings(&[first, "then the train came"], &[]);
+    let kept = read_on(&mut m, &both.parts.sessions[1]);
+    m.update(back(&kept, both.clone()));
+    for word in [4, 13] {
+        let id = m.project().unwrap().analysis.divergences.iter().find(|d| d.from == word).expect("misread").id.clone();
+        m.update(Msg::AskSaidAt(id));
+        let Some(Effect::Analyse { kept: Some(kept), .. }) = m.update(Msg::Said("rain".into())) else { panic!("analysed") };
+        m.update(back(&kept, both.clone()));
+    }
+    assert_eq!(m.project().unwrap().decisions.overrides.said.len(), 2);
+    let Some(Effect::Analyse { kept: Some(kept), .. }) = m.update(Msg::Undo) else { panic!("analysed without it") };
+    let said = &kept.decisions.overrides.said;
+    assert!(said.len() == 1 && said[0].start < one.analysis.duration, "{said:?}");
 }
