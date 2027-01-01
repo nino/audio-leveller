@@ -747,6 +747,13 @@ impl Inputs {
             }))
         };
         for (session, span) in parts.sessions.iter().zip(laid(audio.opened_seconds(), &parts.sessions)).skip(out.ends.len() - 1) {
+            // There is nothing to hear in one whose file is gone, and what was
+            // heard in it is kept for when it is back.
+            if audio.missing().any(|(file, ..)| file == session.file) {
+                let nothing = Emissions::new(FRAME_SEC, SYMBOLS, Vec::new());
+                out.put_at(span.end, Listened { emissions: nothing, heard: Vec::new(), levels: Vec::new() });
+                continue;
+            }
             let input = audio.model_input_of(&span);
             // A short one is as lost on the models as a take is.
             let sound = if span.len() < COMPANY_FRAMES { Sound::in_company(input, &out.company(audio)) } else { Sound::alone(input) };
@@ -1309,7 +1316,6 @@ mod tests {
         let moved = file.with_extension("away");
         std::fs::rename(&file, &moved).unwrap();
         let all = ChapterAudio::read(&wav, &both.parts).unwrap();
-        let listened = std::fs::read(Cache::of_take(&wav, &two.file).emissions()).unwrap();
         assert_eq!(all.missing_from(&both.decisions.pieces(&both.analysis)), Some(two.file.as_str()));
         let (gone, audio, _) = analysed(None);
         assert_eq!(audio.missing().count(), 1);
@@ -1320,7 +1326,6 @@ mod tests {
         }
         // With the file there again, so is everything.
         std::fs::rename(&moved, &file).unwrap();
-        std::fs::write(Cache::of_take(&wav, &two.file).emissions(), listened).unwrap();
         let (again, audio, _) = analysed(None);
         assert_eq!(audio.missing().count(), 0);
         assert_eq!((&again.analysis, &again.decisions), (&both.analysis, &saved.decisions));
