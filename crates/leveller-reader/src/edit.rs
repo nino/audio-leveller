@@ -7,6 +7,7 @@
 //! and [`crate::render`] is what cuts them.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
@@ -357,6 +358,10 @@ impl Piece {
 /// The longest a cut point may wander from the word into the gap beside it.
 const MAX_WINDOW: f64 = 0.4;
 
+/// How far a word may be from where it was when what follows it is heard as
+/// well, and still be the same word.
+const PLACED_ANEW: f64 = 0.1;
+
 /// The shortest a trimmed segment may be. Trimmed shorter, it is left out:
 /// its words are played from no take.
 const MIN_SEGMENT: f64 = 0.05;
@@ -675,6 +680,24 @@ impl Decisions {
         out
     }
 
+    /// The first word of the script that is still to be read: where the
+    /// reading stopped ([`Analysis::read_until`]), past any sentences from
+    /// there on that the edit has from takes. Whole ones only: a take can run
+    /// a word or two into the next, and that is not where to begin reading.
+    pub fn read_until(&self, analysis: &Analysis, doc: &ScriptDoc) -> Option<usize> {
+        let words = doc.words.len();
+        let mut from = analysis.read_until(words)?;
+        let owners = self.owners(analysis, words);
+        while from < words {
+            let (_, end) = doc.sentences_around(from, from + 1);
+            if !owners[from..end].iter().all(|k| k.is_some_and(|k| analysis.passes[k].take.is_some())) {
+                return Some(from);
+            }
+            from = end;
+        }
+        None
+    }
+
     /// Whether a divergence is in audio the comps keep. One in a pass the
     /// comp does not take is in audio that will be cut, so it is not worth
     /// anyone's attention. A group whose takes are all kept has no comp, so
@@ -845,7 +868,8 @@ impl Decisions {
         for (span, window) in in_takes {
             out = subtract(out, &[span], window);
         }
-        merge(subtract(out, &self.cuts, CUT_WINDOW))
+        // What is silent goes at its very edges, where sessions are faded.
+        merge(subtract(subtract(out, &self.cuts, CUT_WINDOW), &analysis.silent, 0.0))
     }
 
     /// The silences the text offers to tighten: each one the edit plays
@@ -973,7 +997,9 @@ impl Decisions {
     }
 
     /// These decisions for `new`, an analysis of the same script and the
-    /// same recording as `old` with takes added or taken away.
+    /// same recording as `old` with takes added or taken away, or with the
+    /// reading carried on, which puts the takes `by` seconds later. That has
+    /// been done to the decisions already: see [`Self::moved`].
     ///
     /// A take joins the group of the words it reads, or makes one, or runs
     /// two together, and a group that changed is not the one a comp was made
@@ -981,17 +1007,24 @@ impl Decisions {
     /// with the pass it was given to, except those a new take was recorded
     /// for, which are left to the suggestion, and that takes them from it.
     #[must_use]
-    pub fn carried(&self, old: &Analysis, new: &Analysis) -> Self {
+    pub fn carried(&self, old: &Analysis, new: &Analysis, by: f64) -> Self {
         // Not to the last bit: a time read back from a saved project can be
         // one bit from the one that was written.
         let same_time = |x: f64, y: f64| (x - y).abs() < 1e-6;
+        // The pass that was being read when the recording ended, when it goes
+        // on now: it has more words, and its last ones may have been placed
+        // anew with the ones after them.
+        let read_on = old.passes.iter().rposition(|p| p.take.is_none()).filter(|_| new.duration > old.duration + 1e-6);
         let now = |k: usize| {
             let p = &old.passes[k];
+            let by = if p.take.is_some() { by } else { 0.0 };
             new.passes.iter().position(|q| {
-                (q.from, q.to) == (p.from, p.to) && same_time(q.start, p.start) && same_time(q.end, p.end)
+                let same = (q.from, q.to) == (p.from, p.to) && same_time(q.start, p.start + by) && same_time(q.end, p.end + by);
+                let longer = read_on == Some(k) && q.take.is_none() && q.from == p.from && q.to >= p.to;
+                same || (longer && (q.start - p.start).abs() < PLACED_ANEW)
             })
         };
-        let is_new = |t: usize| !old.takes.iter().any(|o| same_time(o.start, new.takes[t].start));
+        let is_new = |t: usize| !old.takes.iter().any(|o| same_time(o.start + by, new.takes[t].start));
         let mut groups = self.groups.clone();
         groups.retain(|id, _| !old.groups.iter().any(|g| &g.id == id));
         for g in &new.groups {
@@ -1042,14 +1075,28 @@ impl Decisions {
                 groups.insert(g.id.clone(), GroupDecision { owner, trims, status: GroupStatus::Open });
             }
         }
-        Self { groups, ..self.clone() }
+        // A divergence is named by where it is, so those are named anew too.
+        let mut resolutions = self.resolutions.clone();
+        let there = |id: &String| new.divergences.iter().any(|d| &d.id == id);
+        for d in old.divergences.iter().filter(|d| read_on == Some(d.pass) && !there(&d.id)) {
+            let Some(&resolution) = self.resolutions.get(&d.id) else { continue };
+            let same = new.divergences.iter().find(|n| {
+                (n.kind, n.from, n.to) == (d.kind, d.from, d.to) && now(d.pass) == Some(n.pass) && (n.start - d.start).abs() < PLACED_ANEW
+            });
+            if let Some(n) = same {
+                resolutions.remove(&d.id);
+                resolutions.insert(n.id.clone(), resolution);
+            }
+        }
+        Self { groups, resolutions, ..self.clone() }
     }
 
-    /// These with every moment from `from` on put `by` seconds later, for
-    /// takes that were moved on the timeline: a cut made in one goes with it.
+    /// These with every moment in `when` put `by` seconds later, for what was
+    /// recorded there and is somewhere else on the timeline now: a cut made in
+    /// a take goes with it.
     #[must_use]
-    pub fn moved(&self, from: f64, by: f64) -> Self {
-        let later = |t: f64| if t >= from { t + by } else { t };
+    pub fn moved(&self, when: &Range<f64>, by: f64) -> Self {
+        let later = |t: f64| if when.contains(&t) { t + by } else { t };
         let both = |(a, b): (f64, f64)| (later(a), later(b));
         // A divergence is named by where it is, in hundredths of a second.
         let named = |id: &String| {
@@ -1063,7 +1110,7 @@ impl Decisions {
         Self {
             resolutions: self.resolutions.iter().map(|(id, r)| (named(id).unwrap_or_else(|| id.clone()), *r)).collect(),
             groups: self.groups.iter().map(|(id, d)| (id.clone(), GroupDecision { trims: trims(d), ..d.clone() })).collect(),
-            overrides: self.overrides.moved(from, by),
+            overrides: self.overrides.moved(when, by),
             cuts: self.cuts.iter().copied().map(both).collect(),
             pickups: self.pickups.clone(),
             shortened: self
@@ -1367,15 +1414,20 @@ pub fn pause_point(analysis: &Analysis, source: f64) -> f64 {
         .map_or(source, |(a, b)| (a + b) / 2.0)
 }
 
+/// What of a stretch is in none of `silent`.
+fn outside(stretch: (f64, f64), silent: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    subtract(vec![Piece::span(stretch.0, stretch.1)], silent, 0.0).into_iter().map(|p| (p.start, p.end)).collect()
+}
+
 /// A stretch of the recording to fill an added pause with: the quietest
 /// part of any silence long enough to hold one, judged by its loudest peak
 /// so a click or a breath rules a stretch out. `envelope` holds the peak of
 /// every `envelope_sec` of the recording; without it, the longest silence.
 ///
 /// Only the chapter's own: a take has its own room and microphone, and can be
-/// taken away again.
+/// taken away again. Nor where there is silence for want of a file.
 pub fn room_tone(analysis: &Analysis, envelope: &[f32], envelope_sec: f64) -> Option<(f64, f64)> {
-    let own = silences(analysis).into_iter().filter(|s| s.1 <= analysis.duration);
+    let own = silences(analysis).into_iter().flat_map(|s| outside(s, &analysis.silent)).filter(|s| s.1 <= analysis.duration);
     let candidates = own.filter_map(|(a, b)| {
         let (a, b) = (a + TONE_MARGIN, b - TONE_MARGIN);
         let length = (b - a).min(TONE_MAX);
@@ -1396,7 +1448,9 @@ pub fn room_tone(analysis: &Analysis, envelope: &[f32], envelope_sec: f64) -> Op
 fn add_pauses(analysis: &Analysis, pieces: Vec<Piece>, added: &[AddedPause]) -> Vec<Piece> {
     let mut out = pieces;
     for pause in added.iter().filter(|p| analysis.holds(p.at)) {
-        let (t0, t1) = pause.tone;
+        // Tone that was in a file that is gone is another room now.
+        let gone = analysis.silent.iter().any(|&(a, b)| a < pause.tone.1 && b > pause.tone.0);
+        let (t0, t1) = gone.then(|| room_tone(analysis, &[], 1.0)).flatten().unwrap_or(pause.tone);
         let length = t1 - t0;
         if length <= 1e-3 {
             continue;
@@ -1783,23 +1837,48 @@ mod tests {
         assert!(g.suggested[14..18].iter().all(|m| *m != Some(0)));
         d.take(&old.passes, g, 0, 13, g.to - 1);
         let (_, new) = analyse_takes(SENTENCE, SAID, &[("found a reliable way to", Some((3, 8)))]);
-        let carried = d.carried(&old, &new);
+        let carried = d.carried(&old, &new, 0.0);
         let owner = carried.owner(&new.groups[0]);
         let take = new.groups[0].passes.len() - 1;
         assert!((3..8).all(|w| owner[w] == Some(take)), "{owner:?}");
         assert!((13..g.to).all(|w| owner[w] == Some(0)), "{owner:?}");
         // All of it asked for, but not all of it read: the rest is as it was.
         let (_, short) = analyse_takes(SENTENCE, SAID, &[("found a reliable way to", Some((3, g.to)))]);
-        let owner = d.carried(&old, &short).owner(&short.groups[0]);
+        let owner = d.carried(&old, &short, 0.0).owner(&short.groups[0]);
         assert!((13..g.to).all(|w| owner[w] == Some(0)), "{owner:?}");
         // And back, without the take, to what the person had made.
-        assert_eq!(carried.carried(&new, &old), d);
+        assert_eq!(carried.carried(&new, &old, 0.0), d);
         // Where nothing changed, nothing does.
-        assert_eq!(d.carried(&old, &old), d);
+        assert_eq!(d.carried(&old, &old, 0.0), d);
     }
 
     const STORY: &str = "It was late. The old cat sat down by the fire. Then the rain came and we went home.";
     const TOLD: &str = "it was late / the cold cat sat down by the fire / then the rain came and we went home";
+
+    #[test]
+    fn what_was_decided_stays_when_the_reading_is_carried_on() {
+        // The comp takes the first reading, and the second is the pass that is
+        // read on from.
+        let (_, old) = analyse_takes(STORY, "it was late the cold cat sat the cold cat sat down by the fire", &[("the old cat sat", Some((3, 7)))]);
+        let (_, new) = analyse_takes(STORY, "it was late the cold cat sat the cold cat sat down by the fire / then the rain came", &[("the old cat sat", Some((3, 7)))]);
+        let by = new.takes[0].start - old.takes[0].start;
+        assert!(by > 1.0);
+        let g = &old.groups[0];
+        let mut d = Decisions::default();
+        d.take(&old.passes, g, 1, g.from + 1, g.to - 1);
+        d.take(&old.passes, g, 2, g.to - 1, g.to - 1);
+        let misread = old.divergences.iter().find(|x| x.pass == 1 && x.kind == Kind::Substitution).expect("cold for old");
+        d.resolutions.insert(misread.id.clone(), Resolution::Ignore);
+        // As it would be, had the words after it put it elsewhere.
+        let mut placed = new.clone();
+        let at = placed.divergences.iter().position(|x| x.id == misread.id).unwrap();
+        placed.divergences[at].id = "sub-4-placed-anew".into();
+        placed.passes[1].start += 0.02;
+        let carried = d.moved(&(old.takes[0].start..f64::INFINITY), by).carried(&old, &placed, by);
+        assert_eq!(carried.owner(&placed.groups[0]), d.owner(g));
+        assert_eq!(carried.resolution("sub-4-placed-anew"), Resolution::Ignore);
+        assert_eq!(carried.resolutions.len(), 1);
+    }
 
     #[test]
     fn a_comp_is_carried_over_times_a_saved_project_rounded() {
@@ -1810,7 +1889,7 @@ mod tests {
         for p in &mut old.passes {
             (p.start, p.end) = (p.start.next_up(), p.end.next_down());
         }
-        let owner = d.carried(&old, &new).owner(&new.groups[0]);
+        let owner = d.carried(&old, &new, 0.0).owner(&new.groups[0]);
         assert!((13..new.groups[0].to).all(|w| owner[w] == Some(0)), "{owner:?}");
     }
 
@@ -1820,10 +1899,10 @@ mod tests {
         let (_, with) = analyse_takes(SENTENCE, SAID, &[("found a reliable way to", Some((3, 8)))]);
         let mut d = Decisions::default();
         d.set_status(&with.groups[0], GroupStatus::Rejected);
-        let carried = d.carried(&with, &without);
+        let carried = d.carried(&with, &without, 0.0);
         assert_eq!(carried.status(&without.groups[0]), GroupStatus::Rejected);
         // Its words recorded again, it is asked about again.
-        assert_eq!(carried.carried(&without, &with).status(&with.groups[0]), GroupStatus::Open);
+        assert_eq!(carried.carried(&without, &with, 0.0).status(&with.groups[0]), GroupStatus::Open);
     }
 
     #[test]
@@ -1890,6 +1969,46 @@ mod tests {
     }
 
     #[test]
+    fn what_is_silent_for_want_of_a_file_is_not_in_the_edit_or_its_pauses() {
+        let (_, a) = analyse_takes(STORY, TOLD, &[]);
+        let tone = room_tone(&a, &[], 0.01).expect("a silence long enough for tone");
+        let mut d = Decisions::default();
+        assert!(d.add_pause(a.duration - 0.05, 1.0, tone));
+        let gone = Analysis { silent: vec![(tone.0 - 0.1, tone.1 + 0.1)], ..a.clone() };
+        assert_ne!(room_tone(&gone, &[], 0.01), Some(tone));
+        let (from, to) = gone.silent[0];
+        let pieces = d.pieces(&gone);
+        assert!(pieces.iter().filter(|p| p.fill.is_none()).all(|p| p.end <= from || p.start >= to), "{pieces:?}");
+        assert!(room_tone(&gone, &[], 0.01).is_some());
+        assert!(pieces.iter().all(|p| p.end <= from || p.start >= to), "{pieces:?}");
+        // With the file there again nothing was decided about it.
+        assert!(d.pieces(&a).iter().any(|p| p.start < from && p.end > to));
+    }
+
+    #[test]
+    fn sentences_the_edit_has_from_a_take_are_not_left_to_read() {
+        const TWO: &str = "The old cat sat by the fire. It was late. The dog was out.";
+        let doc = ScriptDoc::parse(TWO);
+        let left = |takes: &[(&str, Option<(usize, usize)>)]| {
+            let (_, a) = analyse_takes(TWO, "the old cat sat by the fire", takes);
+            (Decisions::default().read_until(&a, &doc), a)
+        };
+        assert_eq!(left(&[]).0, Some(7));
+        let (from, a) = left(&[("it was late", Some((7, 10)))]);
+        assert_eq!(from, Some(10));
+        assert_eq!(left(&[("it was late the dog was out", Some((7, 14)))]).0, None);
+        // Not one it was only begun in.
+        assert_eq!(left(&[("sat by the fire it was", Some((3, 7)))]).0, Some(7));
+        // Nor one it was taken out of again.
+        let mut d = Decisions::default();
+        for g in &a.groups {
+            d.set_status(g, GroupStatus::Rejected);
+        }
+        assert!(!a.groups.is_empty());
+        assert_eq!(d.read_until(&a, &doc), Some(7));
+    }
+
+    #[test]
     fn added_words_in_a_take_can_be_cut() {
         let (_, a) = analyse_takes(STORY, TOLD, &[("the old cat um sat down by the fire", Some((3, 11)))]);
         let um = a.divergences.iter().find(|d| d.kind == Kind::Insertion && d.start > a.duration).expect("um");
@@ -1933,7 +2052,7 @@ mod tests {
         d.cut(1.0, 1.2);
         d.resolutions.insert(format!("ins-4-{:.0}", at * 100.0), Resolution::Cut);
         d.resolutions.insert("sub-4-80".into(), Resolution::Ignore);
-        let moved = d.moved(with.takes[0].start, 30.0);
+        let moved = d.moved(&(with.takes[0].start..f64::INFINITY), 30.0);
         assert_eq!(moved.cuts, [(1.0, 1.2), (at + 30.0, at + 0.2 + 30.0)]);
         assert_eq!((moved.added[0].at, moved.added[0].tone), (at + 30.0, (0.0, 0.3)));
         assert!(moved.resolutions.contains_key("sub-4-80"));

@@ -1,6 +1,6 @@
 /**
  * The first screen: a recording, a script, and the button that listens to one
- * against the other. Also where the analysis shows its progress, and where a
+ * against the other, or a script alone and the one that records it. Also where the analysis shows its progress, and where a
  * script is edited and re-aligned.
  */
 
@@ -10,7 +10,7 @@ import type { Send } from "./App";
 import { ChaptersButton } from "./Back";
 import { pluralize } from "./format";
 
-export function Setup({ view, send, choose }: { view: View; send: Send; choose: (script: boolean) => void }) {
+export function Setup({ view, send, choose, begin }: { view: View; send: Send; choose: (script: boolean) => void; begin: () => void }) {
   // The draft is local while typing, so the caret never waits on a round
   // trip, and is sent when typing pauses and before every analysis.
   const [draft, setDraft] = useState(view.script);
@@ -33,11 +33,13 @@ export function Setup({ view, send, choose }: { view: View; send: Send; choose: 
 
   const working = view.status.kind === "working";
   const words = draft.trim() ? draft.trim().split(/\s+/).length : 0;
+  const sendDraft = () => {
+    if (draft === sent.current) return;
+    sent.current = draft;
+    send({ kind: "setScript", text: draft });
+  };
   const analyse = () => {
-    if (draft !== sent.current) {
-      sent.current = draft;
-      send({ kind: "setScript", text: draft });
-    }
+    sendDraft();
     send({ kind: "analyse" });
   };
 
@@ -76,6 +78,20 @@ export function Setup({ view, send, choose }: { view: View; send: Send; choose: 
               </>
             )}
           </div>
+          {!view.recordingName && (
+            <div className="acts">
+              <button
+                className="aqua-button"
+                disabled={working || !draft.trim() || !view.modelInstalled}
+                onClick={() => {
+                  sendDraft();
+                  begin();
+                }}
+              >
+                ● Record it here…
+              </button>
+            </div>
+          )}
         </section>
 
         <section className="panel metal-inset script-entry">

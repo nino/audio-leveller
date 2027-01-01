@@ -17,7 +17,7 @@ use leveller_reader::edit::{self, EditMap, GroupStatus, Placed, PunchItem, Resol
 use leveller_reader::script::ScriptDoc;
 use serde::{Deserialize, Serialize};
 
-use crate::{Chapter, TakeStage, ExportStatus, Fetch, Hear, Model, Msg, Screen, Status};
+use crate::{Chapter, TakeStage, ExportStatus, Fetch, Hear, Model, Msg, Screen, Status, Wanted};
 use leveller_model::transcriber::{TRANSCRIBERS, WAV2VEC2_READING, transcriber};
 
 /// Script words in a label before it is cut short.
@@ -138,24 +138,31 @@ pub struct EditorView {
     pub long_pauses: usize,
     /// A correction of what was said, being written.
     pub said: Option<SaidView>,
-    /// Words being recorded again.
+    /// What is being recorded.
     pub take: Option<TakeView>,
+    /// There is more of the script to read.
+    pub unfinished: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TakeView {
+    /// The script from here on is being read for the first time, not some
+    /// words of it again: `text` is all of it, and `before` all that was read.
+    pub on: bool,
     /// The words, and the script either side of them to read into and out
     /// of.
     pub before: String,
     pub text: String,
     pub after: String,
     /// "waiting", "recording", "finishing" while it is written to the disk,
-    /// or "placing" while it is listened to and put in the chapter.
+    /// "placing" while it is listened to and put in the chapter, or
+    /// "unplaced" when that could not be done.
     pub stage: &'static str,
     pub microphone: Option<String>,
     pub problem: Option<String>,
-    /// The edit has a reading of the words, which can be played.
+    /// The edit has a reading of the words, or of the ones before the rest,
+    /// which can be played.
     pub can_play: bool,
 }
 
@@ -410,6 +417,7 @@ pub enum Input {
     Restore { from: f64, to: f64 },
     AskTake { from: usize, to: usize },
     AskTakeAt { id: String },
+    AskOn,
     StartTake,
     StopTake,
     CancelTake,
@@ -471,6 +479,7 @@ impl From<Input> for Msg {
             Input::Restore { from, to } => Msg::Restore { from, to },
             Input::AskTake { from, to } => Msg::AskTake { from, to },
             Input::AskTakeAt { id } => Msg::AskTakeAt(id),
+            Input::AskOn => Msg::AskOn,
             Input::StartTake => Msg::StartTake,
             Input::StopTake => Msg::StopTake,
             Input::CancelTake => Msg::CancelTake,
@@ -523,7 +532,11 @@ fn models(model: &Model) -> Vec<ModelView> {
 }
 
 pub(crate) fn build(model: &Model) -> View {
-    let name = |p: &std::path::PathBuf| p.file_name().map(|n| n.to_string_lossy().into_owned());
+    // The name of a file there is, or what the chapter is called.
+    let name = |p: &std::path::PathBuf| {
+        let name = if model.scripted() { p.file_stem() } else { p.file_name() };
+        name.map(|n| n.to_string_lossy().into_owned())
+    };
     View {
         revision: model.revision,
         screen: match model.screen {
@@ -741,16 +754,26 @@ fn editor(model: &Model, p: &Project, doc: &ScriptDoc) -> EditorView {
         .filter(|x| d.resolution(&x.id) == Resolution::AcceptRead && d.live(a, x, &owners))
         .count();
 
-    let take = |(from, to): (usize, usize), stage| {
-        let (a, b) = (from.saturating_sub(TAKE_CONTEXT), (to + TAKE_CONTEXT).min(doc.words.len()));
+    let take = |wanted: &Wanted, stage| {
+        let words = doc.words.len();
+        let (on, (a, from, to, b)) = match *wanted {
+            Wanted::Again { from, to, .. } => (false, (from.saturating_sub(TAKE_CONTEXT), from, to, (to + TAKE_CONTEXT).min(words))),
+            Wanted::On { from } => (true, (0, from, words, words)),
+        };
         TakeView {
-            before: if a < from { doc.excerpt(a, from) } else { String::new() },
+            on,
+            // With the line breaks between the two where the script goes on.
+            before: match doc.words.get(from) {
+                Some(w) if on && from > 0 => format!("{}{}", doc.excerpt(a, from), w.before),
+                _ if a < from => doc.excerpt(a, from),
+                _ => String::new(),
+            },
             text: doc.excerpt(from, to),
             after: if to < b { doc.excerpt(to, b) } else { String::new() },
             stage,
             microphone: None,
             problem: None,
-            can_play: model.words_in_edit(from, to).is_some(),
+            can_play: model.words_to_play(wanted).and_then(|(from, to)| model.words_in_edit(from, to)).is_some(),
         }
     };
     EditorView {
@@ -787,14 +810,16 @@ fn editor(model: &Model, p: &Project, doc: &ScriptDoc) -> EditorView {
             Some(t) => Some(TakeView {
                 microphone: t.microphone.clone(),
                 problem: t.problem.clone(),
-                ..take((t.from, t.to), match t.stage {
+                ..take(&t.wanted, match t.stage {
                     TakeStage::Waiting => "waiting",
                     TakeStage::Recording => "recording",
                     TakeStage::Finishing => "finishing",
+                    TakeStage::Unplaced => "unplaced",
                 })
             }),
-            None => model.placing().map(|words| take(words, "placing")),
+            None => model.placing().map(|wanted| take(wanted, "placing")),
         },
+        unfinished: model.resume().is_some(),
         said: model.said.as_ref().map(|s| SaidView { start: s.start, end: s.end, heard: s.heard.clone() }),
     }
 }
@@ -1090,7 +1115,7 @@ pub(crate) fn edits(p: &Project, doc: &ScriptDoc) -> Vec<EditView> {
         let at = (f..t).find_map(|w| owners[w].and_then(|k| a.passes[k].read(w))).map_or(0.0, |r| r.start);
         out.push(EditView { id: format!("pickup:{i}"), kind: "pickup", label: format!("Re-record “{}”", short(doc, f, t)), at });
     }
-    for (i, r) in p.recordings.iter().enumerate() {
+    for (i, r) in p.parts.recordings.iter().enumerate() {
         let (label, at) = match r.words {
             Some((f, t)) => {
                 let own = a.passes.iter().filter(|k| k.take.is_none());

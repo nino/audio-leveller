@@ -199,18 +199,23 @@ export interface SaidView {
   heard: string;
 }
 
-/** Words being recorded again. */
+/** What is being recorded. */
 export interface TakeView {
-  /** The words, and the script either side of them. */
+  /** The script is read on from here, rather than some words of it again. */
+  on: boolean;
+  /** The words, and the script either side of them: all of it, when reading on. */
   before: string;
   text: string;
   after: string;
-  /** "finishing" is written to the disk, "placing" listened to and put in the chapter. */
-  stage: "waiting" | "recording" | "finishing" | "placing";
+  /**
+   * "finishing" is written to the disk, "placing" listened to and put in the
+   * chapter, and "unplaced" is when that could not be done.
+   */
+  stage: "waiting" | "recording" | "finishing" | "placing" | "unplaced";
   /** Its name, once it is open. */
   microphone: string | null;
   problem: string | null;
-  /** The edit has a reading of the words. */
+  /** The edit has a reading of the words, or of the ones before the rest. */
   canPlay: boolean;
 }
 
@@ -269,6 +274,8 @@ export interface EditorView {
   /** A correction of what was said, being written. */
   said: SaidView | null;
   take: TakeView | null;
+  /** There is more of the script to read. */
+  unfinished: boolean;
 }
 
 export interface Chapter {
@@ -283,6 +290,9 @@ export interface Chapter {
   left: number;
   total: number;
   edits: number;
+  /** In its script, and how many of them are still to be read. */
+  words: number;
+  toRead: number;
 }
 
 /** A speech model, as the settings window lists it. */
@@ -369,6 +379,7 @@ export type Input =
   | { kind: "restore"; from: number; to: number }
   | { kind: "askTake"; from: number; to: number }
   | { kind: "askTakeAt"; id: string }
+  | { kind: "askOn" }
   | { kind: "startTake" }
   | { kind: "stopTake" }
   | { kind: "cancelTake" }
@@ -398,6 +409,8 @@ export const shell = {
   send: (input: Input): Promise<View> => invoke("send", { input }),
   /** The open panel, for the recording or for a script file. */
   chooseFile: (script: boolean): Promise<View> => invoke("choose_file", { script }),
+  /** The save panel for a chapter that begins as the script in the window, and the chapter begun. */
+  beginChapter: (): Promise<View> => invoke("begin_chapter"),
   notes: (): Promise<Notes> => invoke("notes"),
   /**
    * The recording's waveform: the peak of every millisecond, a byte each,

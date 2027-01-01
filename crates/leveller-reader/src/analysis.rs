@@ -19,6 +19,7 @@
 //!   dynamic program over script positions (see [`suggest`]).
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
@@ -339,14 +340,28 @@ impl Overrides {
         out
     }
 
-    /// These with every moment from `from` on put `by` seconds later.
-    pub(crate) fn moved(&self, from: f64, by: f64) -> Self {
-        let later = |t: f64| if t >= from { t + by } else { t };
+    /// These with every moment in `when` put `by` seconds later.
+    pub(crate) fn moved(&self, when: &Range<f64>, by: f64) -> Self {
+        let later = |t: f64| if when.contains(&t) { t + by } else { t };
         Self {
             retakes: self.retakes.iter().map(|&t| later(t)).collect(),
             not_retakes: self.not_retakes.iter().map(|&(a, b)| (later(a), later(b))).collect(),
             said: self.said.iter().map(|s| Said { start: later(s.start), end: later(s.end), ..s.clone() }).collect(),
         }
+    }
+
+    /// These up to `at`, and from there on those `then` were.
+    #[must_use]
+    pub fn up_to(&self, at: f64, then: &Self) -> Self {
+        let before = |t: f64| t < at;
+        let mut out = self.clone();
+        out.retakes.retain(|&t| before(t));
+        out.not_retakes.retain(|s| before(s.0));
+        out.said.retain(|s| before(s.start));
+        out.retakes.extend(then.retakes.iter().filter(|&&t| !before(t)));
+        out.not_retakes.extend(then.not_retakes.iter().filter(|s| !before(s.0)));
+        out.said.extend(then.said.iter().filter(|s| !before(s.start)).cloned());
+        out
     }
 
     /// Mark a retake at `at`, undoing any "not a retake" that covered it.
@@ -477,6 +492,12 @@ pub struct Analysis {
     pub groups: Vec<RetakeGroup>,
     /// Script words `from..to` no pass read.
     pub unread: Vec<(usize, usize)>,
+    /// Stretches of the chapter's own recording that were silent because the
+    /// file they are from could not be read. They are left out of the edit,
+    /// and are worked out again with every analysis, not decided: when the
+    /// file is back, so is what was read in it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub silent: Vec<(f64, f64)>,
     /// The reader's own pause after a word, by what follows it in the script:
     /// within a phrase, at a comma, at a sentence end, at a paragraph end.
     pub pauses: Pauses,
@@ -486,6 +507,32 @@ pub struct Analysis {
 }
 
 impl Analysis {
+    /// The first of a script's `words` that the chapter's own recording has
+    /// not come to, or none when it is read to the end.
+    ///
+    /// Not the one after the last word read: a stray "the end", or a remark
+    /// about tomorrow, can be taken for the last line of a chapter that is
+    /// half read. Nor the first that was not: a word left out on page one is
+    /// not where the reading stopped. It is where the most was read before
+    /// and the least after, a word read weighing as much as several not.
+    pub fn read_until(&self, words: usize) -> Option<usize> {
+        const READ: i64 = 4;
+        let mut read = vec![false; words];
+        for r in self.passes.iter().filter(|p| p.take.is_none()).flat_map(|p| &p.words) {
+            if let Some(read) = read.get_mut(r.word) {
+                *read = true;
+            }
+        }
+        let (mut until, mut most, mut so_far) = (0, 0, 0);
+        for (w, read) in read.iter().enumerate() {
+            so_far += if *read { READ } else { -1 };
+            if so_far > most {
+                (until, most) = (w + 1, so_far);
+            }
+        }
+        (until < words).then_some(until)
+    }
+
     /// Where the timeline ends, takes and all.
     pub fn end(&self) -> f64 {
         self.takes.last().map_or(self.duration, |t| t.end.max(self.duration))
@@ -1461,6 +1508,7 @@ pub fn analyse_remembering(
 
     Analysis {
         duration: timeline.recording,
+        silent: Vec::new(),
         takes: timeline.takes.to_vec(),
         passes,
         jumps,
@@ -1869,6 +1917,34 @@ mod tests {
     use crate::synthetic::{analyse_said, analyse_takes};
 
     const SENTENCE: &str = "Nobody has ever found a reliable way to notice it from the inside, which is why the second pass exists at all.";
+
+    #[test]
+    fn the_script_is_read_until_where_hardly_any_of_it_is() {
+        let words: Vec<String> = (0..90).map(|i| format!("{}{}", ["ba", "do", "ki", "lu", "me"][i % 5], ["n", "st", "r"][i / 5 % 3])).collect();
+        let (_, a) = analyse_said(&words.join(" "), &words[..40].join(" "));
+        assert_eq!((a.read_until(90), a.read_until(40)), (Some(40), None));
+        // A remark taken for the last line but one.
+        let mut stray = a.clone();
+        let mut pass = stray.passes[0].clone();
+        pass.words.truncate(2);
+        pass.words.iter_mut().zip(85..).for_each(|(r, w)| r.word = w);
+        stray.passes.push(pass.clone());
+        assert_eq!(stray.read_until(90), Some(40));
+        // And in a take it is not the chapter's reading at all.
+        stray.passes[1].take = Some(0);
+        assert_eq!(stray.read_until(90), Some(40));
+        // Nor is a word left out near the start where it stopped.
+        let mut skipped = a.clone();
+        skipped.passes[0].words.retain(|r| r.word != 3);
+        assert_eq!(skipped.read_until(90), Some(40));
+        // A page missed in the middle is not where the reading stopped.
+        let mut missed = a.clone();
+        pass.words = a.passes[0].words.clone();
+        pass.words.iter_mut().zip(50..).for_each(|(r, w)| r.word = w);
+        missed.passes.push(pass);
+        assert_eq!(missed.read_until(90), None);
+        assert_eq!(Analysis { passes: Vec::new(), ..a }.read_until(90), Some(0));
+    }
 
     #[test]
     fn a_clean_read_is_one_pass_with_nothing_to_review() {

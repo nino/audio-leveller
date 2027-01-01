@@ -12,10 +12,13 @@ import { formatOpened, formatTime, pluralize } from "./format";
 function progress(c: Chapter): { fraction: number; text: string } {
   if (!c.exists) return { fraction: 0, text: "the recording has moved" };
   if (!c.checked) return { fraction: 0, text: "not checked yet" };
-  const edits = c.edits > 0 ? ` · ${pluralize(c.edits, "edit")}` : "";
-  if (c.total === 0) return { fraction: 1, text: `nothing suggested${edits}` };
-  if (c.left === 0) return { fraction: 1, text: `every suggestion looked at${edits}` };
-  return { fraction: 1 - c.left / c.total, text: `${c.left} of ${c.total} suggestions left${edits}` };
+  const toRead = c.toRead > 0 ? `${pluralize(c.toRead, "word")} to read` : "";
+  if (c.duration === 0) return { fraction: 0, text: toRead };
+  const read = c.words > 0 ? 1 - c.toRead / c.words : 1;
+  const rest = `${toRead && ` · ${toRead}`}${c.edits > 0 ? ` · ${pluralize(c.edits, "edit")}` : ""}`;
+  if (c.total === 0) return { fraction: read, text: `nothing suggested${rest}` };
+  if (c.left === 0) return { fraction: read, text: `every suggestion looked at${rest}` };
+  return { fraction: read * (1 - c.left / c.total), text: `${c.left} of ${c.total} suggestions left${rest}` };
 }
 
 export function Chapters({ view, send, choose }: { view: View; send: Send; choose: (script: boolean) => void }) {
@@ -60,7 +63,7 @@ export function Chapters({ view, send, choose }: { view: View; send: Send; choos
                           <b>{c.name}</b>
                           <div className="hint small">{c.folder}</div>
                         </td>
-                        <td>{c.checked ? formatTime(c.duration).replace(/\.\d$/, "") : "—"}</td>
+                        <td>{c.duration > 0 ? formatTime(c.duration).replace(/\.\d$/, "") : "—"}</td>
                         <td>
                           <div className="meter">
                             <span style={{ width: `${Math.round(p.fraction * 100)}%` }} />

@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-use leveller_io::takes::TakeWriter;
+use leveller_io::takes::{Matched, TakeWriter};
 use leveller_reader_ui::{Microphone, Msg, Taken};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
@@ -54,11 +54,53 @@ pub fn thread(app: AppHandle, commands: Receiver<Microphone>) {
             }
             Ok(Microphone::Recording(recording)) => ears.record(&recording),
             Ok(Microphone::Finishing) => {
-                ears.listen();
+                // Not when it is another try at a take that is over.
+                if ears.source.is_some() {
+                    ears.listen();
+                }
                 ears.finish(None);
+            }
+            Ok(Microphone::Keeping) => {
+                on = false;
+                ears.source = None;
             }
             Err(RecvTimeoutError::Timeout) => ears.listen(),
             Err(RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
+/// What is being recorded.
+struct Recording {
+    file: TakeWriter,
+    awake: Option<Awake>,
+    /// Why it ended, when nobody ended it.
+    cut_short: Option<String>,
+}
+
+/// Keeps the screen on for as long as it is held: a session is minutes of
+/// reading from it with nobody touching the computer.
+struct Awake {
+    #[cfg(target_os = "macos")]
+    caffeinate: Option<std::process::Child>,
+}
+
+impl Awake {
+    fn new() -> Self {
+        Self {
+            // Ended with the app too, should it crash in the middle of one.
+            #[cfg(target_os = "macos")]
+            caffeinate: std::process::Command::new("/usr/bin/caffeinate").args(["-d", "-w", &std::process::id().to_string()]).spawn().ok(),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for Awake {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.caffeinate.take() {
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
 }
@@ -68,7 +110,7 @@ struct Ears {
     source: Option<Source>,
     /// When opening it was last tried.
     tried: Option<Instant>,
-    take: Option<TakeWriter>,
+    take: Option<Recording>,
     heard: Vec<f32>,
     /// When something other than an exact zero was last heard.
     sound_at: Instant,
@@ -97,7 +139,7 @@ impl Ears {
 
     fn discard(&mut self) {
         if let Some(take) = self.take.take() {
-            take.discard();
+            take.file.discard();
         }
     }
 
@@ -109,7 +151,7 @@ impl Ears {
         // What was heard before is not in the take.
         source.start();
         match TakeWriter::create(recording, source.channels(), source.sample_rate()) {
-            Ok(take) => self.take = Some(take),
+            Ok(file) => self.take = Some(Recording { file, awake: Some(Awake::new()), cut_short: None }),
             Err(e) => publish(&self.app, Msg::Taken(Err(e.to_string()))),
         }
     }
@@ -137,11 +179,11 @@ impl Ears {
         }
         let mut stopped = failure;
         if let Some(take) = &mut self.take
-            && let Err(e) = take.append(&self.heard)
+            && let Err(e) = take.file.append(&self.heard)
         {
             stopped = Some(e.to_string());
         }
-        let seconds = self.take.as_ref().map(TakeWriter::seconds);
+        let seconds = self.take.as_ref().map(|take| take.file.seconds());
         let _ = self.app.emit("microphone", Meter { peak, seconds });
         if stopped.is_some() {
             self.source = None;
@@ -159,12 +201,19 @@ impl Ears {
 
     /// End the take, if one is being recorded, and hand it over.
     fn finish(&mut self, cut_short: Option<String>) {
-        let Some(take) = self.take.take() else { return };
-        let taken = take
-            .finish()
-            .map(|(file, seconds)| Taken { level: crate::level_for(&self.app, &file), file, seconds, cut_short })
-            .map_err(|e| e.to_string());
-        publish(&self.app, Msg::Taken(taken));
+        let Some(take) = &mut self.take else { return };
+        take.awake = None;
+        // Why it ended is still so when only the second try can write it.
+        take.cut_short = take.cut_short.take().or(cut_short);
+        match take.file.finish() {
+            Ok((file, seconds)) => {
+                let cut_short = self.take.take().and_then(|take| take.cut_short);
+                // Where that cannot be told, all of it as it is.
+                let (spoken, level) = crate::heard_in(&self.app, &file).unwrap_or(((0.0, seconds), Matched::default()));
+                publish(&self.app, Msg::Taken(Ok(Taken { file, seconds, spoken, level, cut_short })));
+            }
+            Err(e) => publish(&self.app, Msg::Unwritten(e.to_string())),
+        }
     }
 }
 
