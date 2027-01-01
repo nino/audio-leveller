@@ -105,6 +105,10 @@ pub struct Pass {
     /// pass. A pass far below the others is usually muttered, not read.
     pub level_offset_db: f32,
     pub words_per_sec: f64,
+    /// The take it is in, as an index into [`Analysis::takes`]; none for the
+    /// chapter's own recording.
+    #[serde(default)]
+    pub take: Option<usize>,
 }
 
 impl Pass {
@@ -346,11 +350,13 @@ impl Overrides {
         self.not_retakes.push((from, to));
     }
 
-    fn hints(&self, heard: &[Heard], sec: impl Fn(usize) -> f64 + Copy) -> route::Hints {
+    /// The route's hints from the corrections made in the recording that
+    /// `heard` is from, which lies within `span` of the timeline.
+    fn hints(&self, heard: &[Heard], sec: impl Fn(usize) -> f64 + Copy, span: (f64, f64)) -> route::Hints {
         // Row `h` is the point just before heard word `h`.
         let first_from = |t: f64| heard.iter().position(|h| sec(h.start) >= t - OVERRIDE_SLACK);
         route::Hints {
-            force: self.retakes.iter().filter_map(|&t| first_from(t)).collect(),
+            force: self.retakes.iter().filter(|&&t| (span.0..span.1).contains(&t)).filter_map(|&t| first_from(t)).collect(),
             forbid: self
                 .not_retakes
                 .iter()
@@ -366,6 +372,44 @@ impl Overrides {
                 })
                 .collect(),
         }
+    }
+}
+
+/// A recording made after the chapter's own, to replace some of its words.
+///
+/// It sits on the chapter's timeline past the end of that recording, with a
+/// gap between them, so that a moment of any of a chapter's audio is one
+/// number. Everything that names a moment (a cut, a trim, a correction, a
+/// piece of the edit) then works in a take without knowing it is one.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Take {
+    /// Seconds of the timeline.
+    pub start: f64,
+    pub end: f64,
+    /// Script words `from..to` it was recorded for. None when the script has
+    /// changed since and they are no longer in it: then it counts wherever it
+    /// reads, and is preferred nowhere.
+    pub words: Option<(usize, usize)>,
+}
+
+/// What was recorded for a chapter: where its own recording ends, and the
+/// takes after it, in order.
+#[derive(Clone, Copy, Debug)]
+pub struct Timeline<'a> {
+    pub recording: f64,
+    pub takes: &'a [Take],
+}
+
+impl<'a> Timeline<'a> {
+    /// Only the chapter's own recording.
+    pub fn of(emissions: &Emissions) -> Self {
+        Self { recording: emissions.seconds(emissions.frames), takes: &[] }
+    }
+
+    /// Each recording's start and end, the chapter's own first.
+    fn sections(&self) -> Vec<(f64, f64)> {
+        std::iter::once((0.0, self.recording)).chain(self.takes.iter().map(|t| (t.start, t.end))).collect()
     }
 }
 
@@ -408,7 +452,12 @@ pub struct RetakeGroup {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Analysis {
+    /// The chapter's own recording's length, which is where the timeline of
+    /// a chapter without takes ends.
     pub duration: f64,
+    /// What was recorded after it: see [`Take`].
+    #[serde(default)]
+    pub takes: Vec<Take>,
     pub passes: Vec<Pass>,
     pub jumps: Vec<Jump>,
     pub divergences: Vec<Divergence>,
@@ -421,6 +470,18 @@ pub struct Analysis {
     /// Mean clarity of the heard words: how well the model could hear this
     /// recording at all.
     pub clarity: f32,
+}
+
+impl Analysis {
+    /// Where the timeline ends, takes and all.
+    pub fn end(&self) -> f64 {
+        self.takes.last().map_or(self.duration, |t| t.end.max(self.duration))
+    }
+
+    /// The take a moment of the timeline is in, as an index into `takes`.
+    pub fn take_at(&self, seconds: f64) -> Option<usize> {
+        self.takes.iter().rposition(|t| seconds >= t.start - 1e-9)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -514,7 +575,7 @@ pub fn analyse_with(
     levels: &Levels,
     overrides: &Overrides,
 ) -> Analysis {
-    analyse_remembering(script, emissions, heard, levels, overrides, &Memo::default())
+    analyse_remembering(script, emissions, heard, levels, Timeline::of(emissions), overrides, &Memo::default())
 }
 
 /// The forced alignments an analysis has worked out, kept for the next
@@ -540,6 +601,15 @@ type AlignKey = (usize, usize, Vec<Vec<usize>>);
 const MEMO_LIMIT: usize = 100_000;
 
 impl Memo {
+    /// The alignments that lie in the first `frames` frames, for emissions
+    /// that are the same as these up to there and differ after.
+    #[must_use]
+    pub fn up_to(&self, frames: usize) -> Self {
+        let aligned = self.aligned.lock().expect("the memo lock");
+        let kept = aligned.iter().filter(|(k, _)| k.1 <= frames).map(|(k, v)| (k.clone(), v.clone())).collect();
+        Self { aligned: Mutex::new(kept) }
+    }
+
     fn force_align(&self, emissions: &Emissions, from: usize, to: usize, words: Vec<Vec<usize>>) -> Option<Vec<ctc::Placed>> {
         let key = (from, to, words);
         if let Some(found) = self.aligned.lock().expect("the memo lock").get(&key) {
@@ -555,13 +625,24 @@ impl Memo {
     }
 }
 
+/// How many script words either side of the ones a take was recorded for it
+/// may also read: a run at them from the sentence before, or reading on.
+const TAKE_CONTEXT: usize = 60;
+
 /// [`analyse_with`], reusing and adding to the alignments in `memo`, which
 /// must have come from analyses of these same `emissions`.
+///
+/// Each recording on the `timeline` is followed through the script on its
+/// own. A take was recorded on purpose for words somebody chose, so it is not
+/// the reader going back, and the route of the chapter's own recording must
+/// not change because one was added: every decision already made about that
+/// recording names its passes and words.
 pub fn analyse_remembering(
     script: &ScriptDoc,
     emissions: &Emissions,
     heard: &[Heard],
     levels: &Levels,
+    timeline: Timeline,
     overrides: &Overrides,
     memo: &Memo,
 ) -> Analysis {
@@ -575,69 +656,75 @@ pub fn analyse_remembering(
             sentence_start: t.sentence_start,
         })
         .collect();
-    let (heard, said) = crate::readings::rewrite(&join_split_words(&overrides.heard_with_said(heard, emissions), &tokens), script);
-    let heard = &heard;
-    let heard_text: Vec<&str> = heard.iter().map(|h| h.text.as_str()).collect();
     let sec = |frame: usize| emissions.seconds(frame);
-    let hints = overrides.hints(heard, sec);
-    let steps = route::route_with(&heard_text, &targets, Costs::default(), &hints);
     let nwords = script.words.len();
+    let sections = timeline.sections();
 
-    // ---- passes, from the steps ----
+    // ---- passes, from each recording's steps ----
     struct Build {
+        section: usize,
         reads: Vec<(usize, usize)>,
         deleted: Vec<usize>,
         inserts: Vec<(usize, usize)>,
     }
-    let mut builds = vec![Build {
-        reads: Vec::new(),
-        deleted: Vec::new(),
-        inserts: Vec::new(),
-    }];
-    let mut jumps_at = Vec::new();
-    let mut position = 0usize;
-    for step in &steps {
-        match *step {
-            Step::Read { heard, token } => {
-                builds.last_mut().expect("a pass").reads.push((heard, token));
-                position = token + 1;
+    let new_build = |section: usize| Build { section, reads: Vec::new(), deleted: Vec::new(), inserts: Vec::new() };
+    let mut builds: Vec<Build> = Vec::new();
+    let corrected = overrides.heard_with_said(heard, emissions);
+    let mut heard: Vec<Heard> = Vec::new();
+    let mut said: Vec<Option<crate::readings::Said>> = Vec::new();
+    for (section, &(start, _)) in sections.iter().enumerate() {
+        let until = sections.get(section + 1).map_or(f64::INFINITY, |next| next.0);
+        let since = if section == 0 { f64::NEG_INFINITY } else { start };
+        let own: Vec<Heard> = corrected.iter().filter(|h| (since..until).contains(&sec(h.start))).cloned().collect();
+        let (own, own_said) = crate::readings::rewrite(&join_split_words(&own, &tokens), script);
+        // A take is looked for only around the words it was recorded for:
+        // the same few words elsewhere in the chapter are not what it read.
+        let window = match section.checked_sub(1).and_then(|k| timeline.takes[k].words) {
+            Some((from, to)) => {
+                let first = from.saturating_sub(TAKE_CONTEXT);
+                tokens.partition_point(|t| t.word < first)..tokens.partition_point(|t| t.word < to + TAKE_CONTEXT)
             }
-            Step::Delete { token } => {
-                builds.last_mut().expect("a pass").deleted.push(token);
-                position = token + 1;
-            }
-            Step::Insert { heard } => {
-                builds.last_mut().expect("a pass").inserts.push((heard, position));
-            }
-            Step::Jump { from, to } => {
-                jumps_at.push((from, to));
-                builds.push(Build {
-                    reads: Vec::new(),
-                    deleted: Vec::new(),
-                    inserts: Vec::new(),
-                });
-                position = to;
+            None => 0..tokens.len(),
+        };
+        let texts: Vec<&str> = own.iter().map(|h| h.text.as_str()).collect();
+        let hints = overrides.hints(&own, sec, (since, until));
+        let steps = route::route_with(&texts, &targets[window.clone()], Costs::default(), &hints);
+        // Words and tokens are numbered over the whole timeline and script
+        // from here on.
+        let (h0, t0) = (heard.len(), window.start);
+        builds.push(new_build(section));
+        let mut position = t0;
+        for step in &steps {
+            let build = builds.last_mut().expect("a pass");
+            match *step {
+                Step::Read { heard, token } => {
+                    build.reads.push((h0 + heard, t0 + token));
+                    position = t0 + token + 1;
+                }
+                Step::Delete { token } => {
+                    build.deleted.push(t0 + token);
+                    position = t0 + token + 1;
+                }
+                Step::Insert { heard } => build.inserts.push((h0 + heard, position)),
+                Step::Jump { to, .. } => {
+                    builds.push(new_build(section));
+                    position = t0 + to;
+                }
             }
         }
+        heard.extend(own);
+        said.extend(own_said.into_iter().map(|s| s.map(|s| crate::readings::Said { group: h0 + s.group, ..s })));
     }
+    let heard = &heard;
     let word_of = |token: usize| tokens.get(token).map_or(nwords, |t| t.word);
     // A rewrite the route split, part read and part added, is no longer one
     // reading of anything: its pieces are judged as heard, each where it
     // went.
-    let mut said = said;
     {
-        let groups = |read: bool| -> std::collections::HashSet<usize> {
-            steps
-                .iter()
-                .filter_map(|s| match *s {
-                    Step::Read { heard: h, .. } if read => Some(h),
-                    Step::Insert { heard: h } if !read => Some(h),
-                    _ => None,
-                })
-                .filter_map(|h| said[h].as_ref().map(|s| s.group))
-                .collect()
-        };
-        let (read, added) = (groups(true), groups(false));
+        use std::collections::HashSet;
+        let group = |&(h, _): &(usize, usize)| said[h].as_ref().map(|s| s.group);
+        let read: HashSet<usize> = builds.iter().flat_map(|b| &b.reads).filter_map(group).collect();
+        let added: HashSet<usize> = builds.iter().flat_map(|b| &b.inserts).filter_map(group).collect();
         for s in &mut said {
             if s.as_ref().is_some_and(|s| read.contains(&s.group) && added.contains(&s.group)) {
                 *s = None;
@@ -650,18 +737,17 @@ pub fn analyse_remembering(
     // its tokens were skipped.
     let mut deleted_words: Vec<Vec<usize>> = Vec::new();
     let mut pass_inserts: Vec<Vec<(usize, usize)>> = Vec::new();
-    let mut kept_jumps: Vec<(usize, usize)> = Vec::new();
-    for (k, build) in builds.iter().enumerate() {
+    for build in &builds {
+        let take = build.section.checked_sub(1);
         if build.reads.is_empty() {
             // A pass that read nothing is only insertions: they belong to the
             // pass before, as an aside at the point it stopped.
-            if let Some(prev) = pass_inserts.last_mut() {
+            if let Some(prev) = pass_inserts.last_mut()
+                && passes.last().is_some_and(|p| p.take == take)
+            {
                 prev.extend(build.inserts.iter().copied());
             }
             continue;
-        }
-        if k > 0 && !passes.is_empty() {
-            kept_jumps.push(jumps_at[k - 1]);
         }
         let mut words: Vec<ReadWord> = Vec::new();
         let mut groups_seen: Vec<usize> = Vec::new();
@@ -767,6 +853,7 @@ pub fn analyse_remembering(
             truncated: false,
             level_offset_db: 0.0,
             words_per_sec: 0.0,
+            take,
         });
         deleted_words.push(deleted);
         pass_inserts.push(build.inserts.clone());
@@ -910,10 +997,10 @@ pub fn analyse_remembering(
     }
 
     // ---- gaps, rate, level ----
-    let total = sec(emissions.frames);
     for k in 0..passes.len() {
-        let next_start = passes.get(k + 1).map_or(total, |n| n.start);
-        let prev_end = if k == 0 { 0.0 } else { passes[k - 1].end };
+        let (start, end) = sections[passes[k].take.map_or(0, |t| t + 1)];
+        let next_start = passes.get(k + 1).filter(|n| n.take == passes[k].take).map_or(end, |n| n.start);
+        let prev_end = k.checked_sub(1).map(|j| &passes[j]).filter(|p| p.take == passes[k].take).map_or(start, |p| p.end);
         let p = &mut passes[k];
         let mut events: Vec<(f64, f64)> = p.words.iter().map(|w| (w.start, w.end)).collect();
         events.extend(p.inserted.iter().map(|i| (i.start, i.end)));
@@ -947,13 +1034,19 @@ pub fn analyse_remembering(
             power_mean_db(&frames)
         })
         .collect();
-    let median_level = median_f32(&pass_levels);
+    // Against the chapter's own recording: takes made with the microphone
+    // somewhere else must not move what every other pass is measured by.
+    let own_levels: Vec<f32> = passes.iter().zip(&pass_levels).filter(|(p, _)| p.take.is_none()).map(|(_, l)| *l).collect();
+    let median_level = median_f32(if own_levels.is_empty() { &pass_levels } else { &own_levels });
     for (p, level) in passes.iter_mut().zip(&pass_levels) {
         p.level_offset_db = level - median_level;
     }
 
+    // Whether the reader went back after pass `k`, rather than stopping.
+    let went_back: Vec<bool> = (0..passes.len()).map(|k| passes.get(k + 1).is_some_and(|n| n.take == passes[k].take)).collect();
+
     // ---- truncation: the last word of a pass that is followed by a jump ----
-    for k in 0..passes.len().saturating_sub(1) {
+    for k in (0..passes.len()).filter(|&k| went_back[k]) {
         let Some(last) = passes[k].words.last() else { continue };
         let expected = script.words[last.word].spoken.concat();
         let truncated = last.heard.as_deref().is_some_and(|h| {
@@ -965,7 +1058,7 @@ pub fn analyse_remembering(
 
     // ---- jumps, and what supports them ----
     let mut jumps = Vec::new();
-    for k in 0..passes.len().saturating_sub(1) {
+    for k in (0..passes.len()).filter(|&k| went_back[k]) {
         let (a, b) = (&passes[k], &passes[k + 1]);
         let gap = b.start - a.end;
         let mut evidence = Vec::new();
@@ -993,7 +1086,7 @@ pub fn analyse_remembering(
     // ---- divergences ----
     let mut divergences = Vec::new();
     for (k, p) in passes.iter().enumerate() {
-        let abandoned_tail = k + 1 < passes.len();
+        let abandoned_tail = went_back[k];
         for r in &p.words {
             let Some(heard_text) = r.heard.as_deref() else { continue };
             let sw = &script.words[r.word];
@@ -1209,15 +1302,45 @@ pub fn analyse_remembering(
             coverage[r.word] += 1;
         }
     }
+    // The edit plays a take only where a group's comp takes words from it, so
+    // whatever one reads is a choice to make, also where nothing else read
+    // it: recording a skipped line is how it gets into the chapter.
+    let reads = |own: bool| {
+        let mut read = vec![false; nwords];
+        for r in passes.iter().filter(|p| p.take.is_none() == own).flat_map(|p| &p.words) {
+            read[r.word] = true;
+        }
+        read
+    };
+    let (in_recording, in_take) = (reads(true), reads(false));
     let mut runs: Vec<(usize, usize)> = Vec::new();
-    for (w, &count) in coverage.iter().enumerate() {
-        if count >= 2 {
-            match runs.last_mut() {
-                Some(run) if w <= run.1 + MERGE_GAP => run.1 = w + 1,
-                _ => runs.push((w, w + 1)),
-            }
+    for w in (0..nwords).filter(|&w| coverage[w] >= 2 || in_take[w]) {
+        match runs.last_mut() {
+            Some(run) if w <= run.1 + MERGE_GAP => run.1 = w + 1,
+            _ => runs.push((w, w + 1)),
         }
     }
+    // A comp plays where the chapter's own recording reads its first words,
+    // so a run that recording reads nothing beside reaches back to the last
+    // word it does read, or on to the next.
+    for run in &mut runs {
+        let beside = run.0.saturating_sub(1)..(run.1 + 1).min(nwords);
+        if in_recording[beside].contains(&true) {
+            continue;
+        }
+        if let Some(before) = in_recording[..run.0].iter().rposition(|&r| r) {
+            run.0 = before + 1;
+        } else if let Some(after) = in_recording[run.1..].iter().position(|&r| r) {
+            run.1 += after;
+        }
+    }
+    let runs = runs.into_iter().fold(Vec::<(usize, usize)>::new(), |mut out, run| {
+        match out.last_mut() {
+            Some(last) if run.0 <= last.1 + MERGE_GAP => last.1 = last.1.max(run.1),
+            _ => out.push(run),
+        }
+        out
+    });
     let mut groups = Vec::new();
     for (a, b) in runs {
         let from = a.saturating_sub(1);
@@ -1228,7 +1351,7 @@ pub fn analyse_remembering(
         if members.len() < 2 {
             continue;
         }
-        let suggested = suggest(script, &passes, &divergences, &members, from, to);
+        let suggested = suggest(script, &passes, timeline.takes, &divergences, &members, from, to);
         let group_jumps: Vec<&Jump> = jumps
             .iter()
             .filter(|j| members.contains(&j.after) && members.contains(&(j.after + 1)))
@@ -1249,6 +1372,10 @@ pub fn analyse_remembering(
             .collect();
         if doubtful {
             notes.push("The script repeats itself here, so this may be the text, not a retake.".into());
+        }
+        let recorded: std::collections::BTreeSet<usize> = members.iter().filter_map(|&k| passes[k].take).collect();
+        for (from, to) in recorded.into_iter().filter_map(|t| timeline.takes[t].words) {
+            notes.push(format!("“{}” was recorded again.", script.excerpt(from, to)));
         }
         let joins = suggested.windows(2).filter(|w| w[0].is_some() && w[1].is_some() && w[0] != w[1]).count();
         let mut confidence = 0.97 - 0.06 * joins as f32;
@@ -1287,7 +1414,8 @@ pub fn analyse_remembering(
 
     // ---- the reader's pauses ----
     let mut by_boundary: [Vec<f64>; 4] = Default::default();
-    for p in &passes {
+    let only_takes = passes.iter().all(|p| p.take.is_some());
+    for p in passes.iter().filter(|p| p.take.is_none() || only_takes) {
         for pair in p.words.windows(2) {
             if pair[1].word != pair[0].word + 1 {
                 continue;
@@ -1309,14 +1437,12 @@ pub fn analyse_remembering(
     let fallback = [0.05, 0.25, 0.5, 0.9];
     let pause = |k: usize| median_f64(&by_boundary[k]).unwrap_or(fallback[k]);
 
-    let clarity = if heard.is_empty() {
-        f32::NEG_INFINITY
-    } else {
-        heard.iter().map(|h| h.score).sum::<f32>() / heard.len() as f32
-    };
+    let own: Vec<f32> = heard.iter().filter(|h| sec(h.start) < timeline.recording).map(|h| h.score).collect();
+    let clarity = if own.is_empty() { f32::NEG_INFINITY } else { own.iter().sum::<f32>() / own.len() as f32 };
 
     Analysis {
-        duration: total,
+        duration: timeline.recording,
+        takes: timeline.takes.to_vec(),
         passes,
         jumps,
         divergences,
@@ -1581,9 +1707,16 @@ fn is_false_start(script: &ScriptDoc, before: usize, words: &[&str]) -> bool {
 ///
 /// And every join costs something, more in the middle of a phrase than at a
 /// pause, and more where either side has no silence to cut in.
+///
+/// A take recorded for a word is another matter: somebody asked for that
+/// word again and read it, so nothing argues against using it but a better
+/// take of the same word. Words it reads on the way in and out were not asked
+/// for, and stay with the recording unless a join is better a word or two
+/// along.
 pub fn suggest(
     script: &ScriptDoc,
     passes: &[Pass],
+    takes: &[Take],
     divergences: &[Divergence],
     members: &[usize],
     from: usize,
@@ -1591,10 +1724,23 @@ pub fn suggest(
 ) -> Vec<Option<usize>> {
     let len = to - from;
     let n = members.len();
+    let recorded_for = |m: usize, w: usize| {
+        let p = &passes[members[m]];
+        p.reads(w) && p.take.and_then(|t| takes[t].words).is_some_and(|(a, b)| (a..b).contains(&w))
+    };
     let word_cost = |m: usize, w: usize| -> Option<f64> {
         let p = &passes[members[m]];
-        let r = p.read(w)?;
+        p.read(w)?;
         let mut c = (n - 1 - m) as f64 * 0.25;
+        if !recorded_for(m, w) {
+            if (0..n).any(|q| recorded_for(q, w)) {
+                // More than two joins in the middle of a phrase and a
+                // misreading together.
+                c += 20.0;
+            } else if p.take.is_some_and(|t| takes[t].words.is_some()) {
+                c += 1.0;
+            }
+        }
         let diverges = divergences.iter().any(|d| {
             d.pass == members[m] && d.kind != Kind::Insertion && d.from <= w && w < d.to.max(d.from + 1)
         });
@@ -1607,7 +1753,9 @@ pub fn suggest(
         if p.truncated && w + 1 == p.to {
             c += 10.0;
         }
-        if p.level_offset_db.abs() > 3.0 {
+        // Of a take it says how the microphone was set that day, not that the
+        // words were muttered.
+        if p.level_offset_db.abs() > 3.0 && p.take.is_none() {
             c += 3.0;
         }
         // Only a restart in the middle of a sentence: a reader starting a
@@ -1618,7 +1766,6 @@ pub fn suggest(
         if mid_sentence && w == p.from && members[..m].iter().any(|&q| passes[q].reads(w - 1)) {
             c += 2.0;
         }
-        let _ = r;
         Some(c)
     };
     let splice = |a: usize, b: usize, w: usize| -> f64 {
@@ -1700,7 +1847,7 @@ fn median_f64(values: &[f64]) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::synthetic::analyse_said;
+    use crate::synthetic::{analyse_said, analyse_takes};
 
     const SENTENCE: &str = "Nobody has ever found a reliable way to notice it from the inside, which is why the second pass exists at all.";
 
@@ -1713,6 +1860,81 @@ mod tests {
         assert!(a.groups.is_empty());
         assert!(a.unread.is_empty());
         assert!(a.passes[0].words.iter().all(|w| w.pinned));
+    }
+
+    const MISREAD: &str = "nobody has ever found a dependable way to notice it from the inside / which is why the second pass exists at all";
+
+    #[test]
+    fn a_take_leaves_what_was_found_in_the_recording_as_it_was() {
+        let (_, before) = analyse_said(SENTENCE, MISREAD);
+        let (_, after) = analyse_takes(SENTENCE, MISREAD, &[("a reliable way", Some((5, 6)))]);
+        let own = before.passes.len();
+        assert_eq!(after.passes[..own], before.passes);
+        assert_eq!(after.jumps, before.jumps);
+        assert_eq!(after.duration, before.duration);
+        assert_eq!(after.passes.len(), own + 1);
+        assert_eq!(after.passes[own].take, Some(0));
+        let ids = |a: &Analysis| a.divergences.iter().filter(|d| d.pass < own).map(|d| d.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&after), ids(&before));
+    }
+
+    #[test]
+    fn a_take_gives_the_comp_the_words_it_was_recorded_for_and_no_others() {
+        // Read from "found" on, to have a run at it, for one word.
+        let (_, a) = analyse_takes(SENTENCE, MISREAD, &[("found a reliable way to", Some((5, 6)))]);
+        assert_eq!(a.groups.len(), 1);
+        let g = &a.groups[0];
+        let take = g.passes.iter().position(|&p| a.passes[p].take.is_some()).unwrap();
+        for (w, m) in (g.from..g.to).zip(&g.suggested) {
+            assert_eq!(*m == Some(take), w == 5, "word {w} of {g:?}");
+        }
+    }
+
+    #[test]
+    fn of_two_takes_of_the_same_words_the_later_is_suggested() {
+        let words = Some((3, 8));
+        let (_, a) = analyse_takes(SENTENCE, MISREAD, &[("found a reliable way to", words), ("found a reliable way to", words)]);
+        let g = &a.groups[0];
+        let last = g.passes.len() - 1;
+        assert!((3..8).all(|w| g.suggested[w - g.from] == Some(last)), "{g:?}");
+        // Unless it is read wrong again and the earlier one was right.
+        let (_, a) = analyse_takes(SENTENCE, MISREAD, &[("found a reliable way to", words), ("lost a dependable way to", words)]);
+        let g = &a.groups[0];
+        assert!((3..8).all(|w| g.suggested[w - g.from] == Some(last - 1)), "{g:?}");
+    }
+
+    const SKIPPED: &str = "One morning in the kitchen the cat sat on the mat. It was a very old rug indeed. Then the dog came in and barked at it until lunch.";
+    const SKIPPED_SAID: &str = "one morning in the kitchen the cat sat on the mat / then the dog came in and barked at it until lunch";
+
+    #[test]
+    fn recording_a_line_that_was_skipped_makes_a_group_for_it() {
+        let (_, a) = analyse_takes(SKIPPED, SKIPPED_SAID, &[("it was a very old rug indeed", Some((11, 18)))]);
+        assert!(a.unread.is_empty(), "{:?}", a.unread);
+        assert_eq!(a.groups.len(), 1);
+        let g = &a.groups[0];
+        assert_eq!((g.from, g.to), (10, 19));
+        assert!(g.suggested.iter().all(Option::is_some), "{g:?}");
+    }
+
+    #[test]
+    fn a_take_with_nothing_read_beside_it_joins_on_to_the_last_word_read() {
+        let script = "The cat sat on the mat. It was a very old rug indeed. Then the dog came in and barked.";
+        let (_, a) = analyse_takes(script, "the cat sat on the mat", &[("then the dog came in", Some((13, 18)))]);
+        let g = &a.groups[0];
+        assert_eq!((g.from, g.to), (5, 19));
+        assert!(a.passes[g.passes[0]].take.is_none(), "the chapter's own recording is part of it");
+        assert_eq!(a.unread, [(6, 13), (18, 20)]);
+    }
+
+    #[test]
+    fn a_take_is_followed_only_around_the_words_it_was_recorded_for() {
+        let line = "and so they went up the hill";
+        let filler = "one two three four five six seven eight nine ten ".repeat(8);
+        let script = format!("{line} {filler} {line}");
+        let second = 7 + 80;
+        let (_, a) = analyse_takes(&script, &script, &[(line, Some((second, second + 7)))]);
+        let take = a.passes.last().unwrap();
+        assert_eq!((take.take, take.from, take.to), (Some(0), second, second + 7));
     }
 
     #[test]

@@ -57,6 +57,21 @@ impl Emissions {
         }
     }
 
+    /// Put what was heard in another recording at `frame`, with nothing heard
+    /// between the end of this one and there.
+    ///
+    /// # Panics
+    /// If `frame` is inside this one, or the two have different alphabets.
+    pub fn extend_at(&mut self, frame: usize, other: &Self) {
+        assert!(frame >= self.frames && other.symbols == self.symbols, "a recording goes after the ones before it");
+        for _ in self.frames..frame {
+            // Certain of a blank, as the model all but is of silence.
+            self.logp.extend((0..self.symbols).map(|s| if s == BLANK { 0.0 } else { -30.0 }));
+        }
+        self.logp.extend_from_slice(&other.logp);
+        self.frames = frame + other.frames;
+    }
+
     pub fn row(&self, frame: usize) -> &[f32] {
         &self.logp[frame * self.symbols..(frame + 1) * self.symbols]
     }

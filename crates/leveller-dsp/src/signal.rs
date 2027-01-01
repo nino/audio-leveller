@@ -95,12 +95,20 @@ impl Signal {
     /// long-term average spectrum — runs on this rather than on channel 0, so a
     /// hard-panned recording is not measured on the empty side.
     pub fn to_mono(&self) -> Vec<f32> {
+        self.to_mono_between(0..self.len())
+    }
+
+    /// [`Self::to_mono`] for some of the frames, without copying the rest.
+    ///
+    /// # Panics
+    /// If the frames are not all in the signal.
+    pub fn to_mono_between(&self, frames: std::ops::Range<usize>) -> Vec<f32> {
         match self.channels.as_slice() {
             [] => Vec::new(),
-            [only] => only.clone(),
+            [only] => only[frames].to_vec(),
             channels => {
                 let scale = 1.0 / channels.len() as f32;
-                (0..self.len())
+                frames
                     .map(|i| channels.iter().map(|c| c[i]).sum::<f32>() * scale)
                     .collect()
             }

@@ -242,6 +242,24 @@ impl ScriptDoc {
         out
     }
 
+    /// Where words `from..to` of this script are in `other`, a later version
+    /// of it: the same words said, and of several such places the one whose
+    /// surroundings are most alike. None when they are no longer there as
+    /// they were.
+    pub fn locate(&self, other: &Self, from: usize, to: usize) -> Option<(usize, usize)> {
+        let wanted = self.words.get(from..to).filter(|w| !w.is_empty())?;
+        let said = |a: &ScriptWord, b: &ScriptWord| a.spoken == b.spoken;
+        let alike = |at: usize| {
+            let before = self.words[..from].iter().rev().zip(other.words[..at].iter().rev()).take_while(|(a, b)| said(a, b)).count();
+            let after = self.words[to..].iter().zip(&other.words[at + wanted.len()..]).take_while(|(a, b)| said(a, b)).count();
+            (before + after, std::cmp::Reverse(at.abs_diff(from)))
+        };
+        (0..(other.words.len() + 1).saturating_sub(wanted.len()))
+            .filter(|&at| wanted.iter().zip(&other.words[at..]).all(|(a, b)| said(a, b)))
+            .max_by_key(|&at| alike(at))
+            .map(|at| (at, at + wanted.len()))
+    }
+
     /// The text of words `from..to`, as written, without what surrounds them.
     pub fn excerpt(&self, from: usize, to: usize) -> String {
         if from >= to || to > self.words.len() {
@@ -723,6 +741,18 @@ mod tests {
 
     fn spoken(raw: &str) -> String {
         spoken_form(raw).0.join(" ")
+    }
+
+    #[test]
+    fn words_are_found_again_in_a_changed_script() {
+        let old = ScriptDoc::parse("He went home. She sat down. He went home again and slept.");
+        let new = ScriptDoc::parse("At last he went home. She sat down then. He went home again, and slept.");
+        // The second "He went home", which has "again" after it.
+        assert_eq!(old.locate(&new, 6, 9), Some((9, 12)));
+        assert_eq!(old.locate(&new, 0, 3), Some((2, 5)));
+        assert_eq!(old.locate(&new, 3, 8), None, "a word was put in the middle of them");
+        assert_eq!(old.locate(&old, 6, 9), Some((6, 9)));
+        assert_eq!(old.locate(&ScriptDoc::parse("Home."), 0, 3), None);
     }
 
     #[test]

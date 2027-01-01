@@ -663,7 +663,9 @@ impl Decisions {
                 && (g.from..=g.to).contains(&divergence.from)
         });
         if every_take_kept {
-            return true;
+            // All of them as the chapter was recorded, which a take made
+            // since was not part of.
+            return analysis.passes[divergence.pass].take.is_none();
         }
         let owns = |w: usize| owners.get(w).copied().flatten() == Some(divergence.pass);
         match divergence.kind {
@@ -772,6 +774,10 @@ impl Decisions {
                 resume: after,
             });
         }
+        // A take plays only where a comp puts it; what it stands on beyond
+        // the end of the chapter's own recording is not in the edit to begin
+        // with.
+        replacements.retain(|r| r.r0 < analysis.duration);
         replacements.sort_by(|a, b| a.r0.total_cmp(&b.r0));
         // An insertion cut inside an applied group's region is part of that
         // group's decision; drop overlapping replacements after the first.
@@ -924,6 +930,73 @@ impl Decisions {
         self.pickups.sort_unstable();
     }
 
+    /// Take script words `from..to` off the pick-ups: they have been recorded.
+    pub fn picked_up(&mut self, from: usize, to: usize) {
+        let left = self.pickups.iter().flat_map(|&(a, b)| [(a, b.min(from)), (a.max(to), b)]).filter(|(a, b)| a < b).collect();
+        self.pickups = left;
+    }
+
+    /// These decisions for `new`, an analysis of the same script and the
+    /// same recording as `old` with takes added or taken away.
+    ///
+    /// A take joins the group of the words it reads, or makes one, or runs
+    /// two together, and a group that changed is not the one a comp was made
+    /// for. So a person's comp is carried over word by word: each word stays
+    /// with the pass it was given to, except those a new take was recorded
+    /// for, which are left to the suggestion, and that takes them from it.
+    #[must_use]
+    pub fn carried(&self, old: &Analysis, new: &Analysis) -> Self {
+        let now = |k: usize| {
+            let p = &old.passes[k];
+            new.passes.iter().position(|q| (q.start, q.end, q.from, q.to) == (p.start, p.end, p.from, p.to))
+        };
+        let is_new = |t: usize| !old.takes.iter().any(|o| o.start == new.takes[t].start);
+        let mut groups = self.groups.clone();
+        groups.retain(|id, _| !old.groups.iter().any(|g| &g.id == id));
+        for g in &new.groups {
+            let same = old.groups.iter().find(|o| {
+                (o.from, o.to) == (g.from, g.to) && o.passes.iter().map(|&k| now(k)).eq(g.passes.iter().map(|&k| Some(k)))
+            });
+            if let Some(o) = same {
+                groups.extend(self.groups.get(&o.id).map(|d| (g.id.clone(), d.clone())));
+                continue;
+            }
+            let recorded: Vec<(usize, usize)> = g
+                .passes
+                .iter()
+                .filter_map(|&k| new.passes[k].take)
+                .filter(|&t| is_new(t))
+                .filter_map(|t| new.takes[t].words)
+                .collect();
+            let mut decided = Self::default();
+            let mut owner = g.suggested.clone();
+            let mut trims = Vec::new();
+            for o in old.groups.iter().filter(|o| o.from < g.to && o.to > g.from) {
+                // A group kept as it was recorded has no comp to carry, and
+                // recording its words again asks for one.
+                let Some(d) = self.groups.get(&o.id).filter(|d| d.status != GroupStatus::Rejected) else { continue };
+                let member = |m: usize| now(o.passes[m]).and_then(|k| g.passes.iter().position(|&p| p == k));
+                for (w, m) in (o.from..o.to).zip(self.owner(o)) {
+                    let again = recorded.iter().any(|&(a, b)| (a..b).contains(&w));
+                    if let Some(i) = w.checked_sub(g.from).filter(|&i| i < owner.len() && !again)
+                        && let Some(m) = m.and_then(member)
+                    {
+                        owner[i] = Some(m);
+                    }
+                }
+                trims.extend(d.trims.iter().filter_map(|t| Some(Trim { member: member(t.member)?, ..t.clone() })));
+            }
+            decided.set_owner(g, owner);
+            decided.groups.entry(g.id.clone()).or_default().trims = trims;
+            let trims = decided.trims(g);
+            let owner = decided.groups.remove(&g.id).and_then(|d| d.owner);
+            if owner.is_some() || !trims.is_empty() {
+                groups.insert(g.id.clone(), GroupDecision { owner, trims, status: GroupStatus::Open });
+            }
+        }
+        Self { groups, ..self.clone() }
+    }
+
     /// Put back whatever hand cuts overlap `start..end` of the recording.
     pub fn restore(&mut self, start: f64, end: f64) -> bool {
         let before = self.cuts.len();
@@ -1021,12 +1094,13 @@ pub fn group_cuts(analysis: &Analysis, group: &RetakeGroup) -> Vec<(f64, f64)> {
     out
 }
 
-/// The whole span a group covers, from the first time any member reads its
-/// words to the last: where to point at it, not what to cut.
+/// The whole span a group covers, from the first time the chapter's own
+/// recording reads its words to the last: where to point at it, not what to
+/// cut. A take of it is the length of the chapter away.
 pub fn group_region(analysis: &Analysis, group: &RetakeGroup) -> Option<(f64, f64)> {
     let mut lo = f64::INFINITY;
     let mut hi = f64::NEG_INFINITY;
-    for &p in &group.passes {
+    for &p in group.passes.iter().filter(|&&p| analysis.passes[p].take.is_none()) {
         for r in &analysis.passes[p].words {
             if r.word >= group.from && r.word < group.to {
                 lo = lo.min(r.start);
@@ -1073,7 +1147,10 @@ fn reach(analysis: &Analysis, group: &RetakeGroup, spans: &[(f64, f64)], s: &Seg
         .find(|&(a, b)| first.start >= a - 1e-9 && last.end <= b + 1e-9)
         .unwrap_or((first.start, last.end));
     let lo = (r0 - gap_at(analysis, group, r0, true)).max(0.0);
-    let hi = (r1 + gap_at(analysis, group, r1, false)).min(analysis.duration);
+    let hi = (r1 + gap_at(analysis, group, r1, false)).min(match pass.take {
+        Some(t) => analysis.takes[t].end,
+        None => analysis.duration,
+    });
     Some((lo, hi))
 }
 
@@ -1139,7 +1216,8 @@ fn comp_parts(analysis: &Analysis, group: &RetakeGroup, owner: &[Option<usize>],
 
 /// The stretches of the recording with nothing heard in them, between two
 /// things heard: a word of any pass, or words added to the script. The
-/// silence before the first word and after the last is not a pause.
+/// silence before the first word and after the last is not a pause, in the
+/// chapter's own recording or in any take.
 pub fn silences(analysis: &Analysis) -> Vec<(f64, f64)> {
     let mut speech: Vec<(f64, f64)> = analysis
         .passes
@@ -1156,6 +1234,7 @@ pub fn silences(analysis: &Analysis) -> Vec<(f64, f64)> {
     for (s, e) in speech {
         if let Some(h) = heard_until
             && s > h
+            && analysis.take_at(h) == analysis.take_at(s)
         {
             out.push((h, s));
         }
@@ -1355,6 +1434,11 @@ pub fn why(script: &ScriptDoc, analysis: &Analysis, group: &RetakeGroup, owner: 
                     .iter()
                     .map(|&m| {
                         let q = member_pass(m);
+                        if let Some((from, to)) = q.take.and_then(|t| analysis.takes[t].words)
+                            && (b < from || a >= to)
+                        {
+                            return format!("pass {} was recorded for {}", q.number, quote(from, to - 1));
+                        }
                         if restart(m, a) {
                             return format!("pass {} starts its restart on “{}”", q.number, word(a));
                         }
@@ -1462,7 +1546,9 @@ pub fn punch_list(script: &ScriptDoc, analysis: &Analysis, decisions: &Decisions
     let mut out: Vec<PunchItem> = analysis
         .divergences
         .iter()
-        .filter(|d| decisions.resolution(&d.id) == Resolution::KeepScript)
+        // One the comp no longer plays has been recorded again, or another
+        // take read it right.
+        .filter(|d| decisions.resolution(&d.id) == Resolution::KeepScript && decisions.live(analysis, d, &owners))
         .map(|d| {
             // Out to the sentence around the problem.
             let sentence_of = |w: usize| script.words.get(w).map(|s| s.sentence);
@@ -1495,7 +1581,7 @@ pub fn punch_list(script: &ScriptDoc, analysis: &Analysis, decisions: &Decisions
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::synthetic::analyse_said;
+    use crate::synthetic::{analyse_said, analyse_takes};
 
     const SENTENCE: &str = "Nobody has ever found a reliable way to notice it from the inside, which is why the second pass exists at all.";
     const SAID: &str = "nobody has ever found a reliable way to notice it from the inside which is why the second pass exists at all / \
@@ -1516,6 +1602,79 @@ mod tests {
         assert_eq!(owner[g.to - 1 - g.from], Some(3));
         d.reset(g);
         assert_eq!(d.owner(g), g.suggested);
+    }
+
+    const MISREAD: &str = "nobody has ever found a dependable way to notice it from the inside / which is why the second pass exists at all";
+
+    #[test]
+    fn a_take_plays_where_its_words_are_and_nowhere_else() {
+        let (_, a) = analyse_takes(SENTENCE, MISREAD, &[("found a reliable way to", Some((5, 6)))]);
+        let pieces = Decisions::default().pieces(&a);
+        let take = a.takes[0];
+        let inside: Vec<bool> = pieces.iter().map(|p| p.start >= take.start && p.end <= take.end).collect();
+        assert_eq!(inside, [false, true, false], "{pieces:?}");
+        assert!(pieces.iter().zip(&inside).all(|(p, take)| *take || p.end <= a.duration + 1e-9), "nothing plays from the gap: {pieces:?}");
+        let word = a.passes.last().unwrap().read(5).unwrap();
+        assert!(pieces[1].start == word.start && (word.end..word.end + 0.1).contains(&pieces[1].end), "{pieces:?}");
+        // Kept as recorded, the chapter is what was recorded first.
+        let mut d = Decisions::default();
+        d.set_status(&a.groups[0], GroupStatus::Rejected);
+        assert_eq!(d.pieces(&a), [Piece::span(0.0, a.duration)]);
+    }
+
+    #[test]
+    fn a_line_recorded_later_goes_in_between_the_lines_around_it() {
+        let script = "One morning in the kitchen the cat sat on the mat. It was a very old rug indeed. Then the dog came in and barked at it until lunch.";
+        let said = "one morning in the kitchen the cat sat on the mat / then the dog came in and barked at it until lunch";
+        let (_, a) = analyse_takes(script, said, &[("it was a very old rug indeed", Some((11, 18)))]);
+        let pieces = Decisions::default().pieces(&a);
+        let middle = pieces.iter().position(|p| p.start >= a.duration).expect("the take plays");
+        assert!(middle > 0 && middle + 1 < pieces.len(), "{pieces:?}");
+        let map = EditMap::new(&pieces);
+        let at = |w: usize| {
+            let r = a.passes.iter().find_map(|p| p.read(w)).unwrap();
+            map.to_edit(r.start).unwrap_or_else(|| panic!("word {w} is not in the edit"))
+        };
+        assert!((0..script.split(' ').count() - 1).all(|w| at(w) < at(w + 1)));
+    }
+
+    #[test]
+    fn the_gap_before_a_take_is_not_a_pause_or_room_tone() {
+        let (_, a) = analyse_takes(SENTENCE, MISREAD, &[("found a reliable way to", Some((3, 8)))]);
+        assert!(silences(&a).iter().all(|&(x, y)| a.take_at(x) == a.take_at(y)));
+        let (from, to) = room_tone(&a, &[], 0.01).unwrap_or((0.0, 0.0));
+        assert!(to <= a.duration, "{from}..{to}");
+    }
+
+    #[test]
+    fn a_comp_made_by_hand_keeps_every_word_but_the_ones_recorded_again() {
+        let (_, old) = analyse_said(SENTENCE, SAID);
+        let g = &old.groups[0];
+        let mut d = Decisions::default();
+        // The second half from the first pass, not the last.
+        assert!(g.suggested[14..18].iter().all(|m| *m != Some(0)));
+        d.take(&old.passes, g, 0, 13, g.to - 1);
+        let (_, new) = analyse_takes(SENTENCE, SAID, &[("found a reliable way to", Some((3, 8)))]);
+        let carried = d.carried(&old, &new);
+        let owner = carried.owner(&new.groups[0]);
+        let take = new.groups[0].passes.len() - 1;
+        assert!((3..8).all(|w| owner[w] == Some(take)), "{owner:?}");
+        assert!((13..g.to).all(|w| owner[w] == Some(0)), "{owner:?}");
+        // And back, without the take, to what the person had made.
+        assert_eq!(carried.carried(&new, &old), d);
+        // Where nothing changed, nothing does.
+        assert_eq!(d.carried(&old, &old), d);
+    }
+
+    #[test]
+    fn words_recorded_leave_the_pickups_and_the_rest_of_them_stay() {
+        let mut d = Decisions::default();
+        d.pickup(2, 10);
+        d.pickup(20, 22);
+        d.picked_up(4, 6);
+        assert_eq!(d.pickups, [(2, 4), (6, 10), (20, 22)]);
+        d.picked_up(0, 30);
+        assert!(d.pickups.is_empty());
     }
 
     #[test]
