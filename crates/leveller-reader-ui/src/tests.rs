@@ -888,6 +888,17 @@ fn recording_again_opens_the_microphone_and_closes_it() {
     m.update(Msg::CancelTake);
     assert_eq!(m.microphone(), Microphone::Off);
 
+    // Other words while it is open are recorded with the same microphone.
+    m.update(Msg::AskTake { from: 4, to: 6 });
+    m.update(Msg::Microphone(Ok("Desk".into())));
+    m.update(Msg::AskTake { from: 7, to: 9 });
+    assert_eq!(m.view().editor.unwrap().take.unwrap().microphone.as_deref(), Some("Desk"));
+    m.update(Msg::StartTake);
+    assert!(matches!(m.microphone(), Microphone::Recording(_)));
+    m.update(Msg::AskTake { from: 0, to: 2 });
+    assert!(matches!(m.microphone(), Microphone::Recording(_)), "not while one is being read");
+    m.update(Msg::CancelTake);
+
     // Leaving the editor takes the sheet, and the microphone, with it.
     m.update(Msg::AskTake { from: 4, to: 6 });
     m.update(Msg::ShowChapters);

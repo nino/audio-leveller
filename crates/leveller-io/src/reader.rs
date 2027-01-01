@@ -546,9 +546,13 @@ pub fn analyse_recording(
         None => saved(recording, script)?,
     };
     progress(Phase::Reading, 0.0);
-    let audio = ChapterAudio::read_clear(recording, &kept.recordings)?;
+    let (audio, by) = ChapterAudio::read_clear(recording, &kept.recordings)?;
+    let decisions = match kept.recordings.first() {
+        Some(first) if by > 0.0 => kept.decisions.moved(first.at, by),
+        _ => kept.decisions,
+    };
     let inputs = prepare(recording, &audio, script, transcriber, progress, true)?.ok_or(ReaderError::NoModel)?;
-    let project = analyse_inputs(&inputs, kept.decisions)?;
+    let project = analyse_inputs(&inputs, decisions)?;
     Ok((project, audio, inputs))
 }
 

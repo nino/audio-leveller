@@ -1362,8 +1362,8 @@ impl Model {
                 }
                 // Decisions name words by their place in the script, so
                 // earlier ones undone onto another script would land on other
-                // words.
-                if self.project.as_ref().is_none_or(|p| p.script != project.script) {
+                // words; and where takes were moved, on other audio.
+                if self.project.as_ref().is_none_or(|p| p.script != project.script || p.recordings != project.recordings) {
                     self.undo.clear();
                     self.redo.clear();
                 }
@@ -1396,7 +1396,17 @@ impl Model {
             return None;
         }
         self.said = None;
-        self.take = Some(TakeDraft { from, to, issue, stage: TakeStage::Waiting, microphone: None, problem: None });
+        // Other words, with the sheet open: the microphone is listening
+        // already, and will not say so again.
+        let (microphone, problem) = match self.take.take() {
+            Some(open) if open.stage != TakeStage::Waiting => {
+                self.take = Some(open);
+                return None;
+            }
+            Some(open) => (open.microphone, open.problem),
+            None => (None, None),
+        };
+        self.take = Some(TakeDraft { from, to, issue, stage: TakeStage::Waiting, microphone, problem });
         self.playing.then_some(Effect::Stop)
     }
 

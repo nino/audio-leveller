@@ -742,6 +742,9 @@ impl Decisions {
         // comp's own audio starts or ends, which that search must stop
         // short of.
         let mut replacements: Vec<Replacement> = Vec::new();
+        // Words added in a take, which are not in the way of anything but the
+        // comp that plays it: each with how far its edges may settle.
+        let mut in_takes: Vec<((f64, f64), f64)> = Vec::new();
         for g in &analysis.groups {
             if self.status(g) == GroupStatus::Rejected {
                 continue;
@@ -786,6 +789,10 @@ impl Decisions {
             let pass = &analysis.passes[d.pass];
             let before = pass.read(d.from.wrapping_sub(1)).map_or(d.start, |r| r.end.min(d.start));
             let after = pass.read(d.from).map_or(d.end, |r| r.start.max(d.end));
+            if pass.take.is_some() {
+                in_takes.push(((before, after), (d.start - before).min(after - d.end).min(MAX_WINDOW)));
+                continue;
+            }
             replacements.push(Replacement {
                 r0: before,
                 r1: after,
@@ -834,7 +841,11 @@ impl Decisions {
             lead = cursor - from;
         }
         out.push(Piece { lead, ..Piece::span(cursor, analysis.duration) });
-        merge(subtract(merge(out), &self.cuts, CUT_WINDOW))
+        let mut out = merge(out);
+        for (span, window) in in_takes {
+            out = subtract(out, &[span], window);
+        }
+        merge(subtract(out, &self.cuts, CUT_WINDOW))
     }
 
     /// The silences the text offers to tighten: each one the edit plays
@@ -1032,6 +1043,36 @@ impl Decisions {
             }
         }
         Self { groups, ..self.clone() }
+    }
+
+    /// These with every moment from `from` on put `by` seconds later, for
+    /// takes that were moved on the timeline: a cut made in one goes with it.
+    #[must_use]
+    pub fn moved(&self, from: f64, by: f64) -> Self {
+        let later = |t: f64| if t >= from { t + by } else { t };
+        let both = |(a, b): (f64, f64)| (later(a), later(b));
+        // A divergence is named by where it is, in hundredths of a second.
+        let named = |id: &String| {
+            let (name, at) = id.rsplit_once('-')?;
+            let at: f64 = at.parse().ok()?;
+            Some(format!("{name}-{:.0}", later(at / 100.0) * 100.0))
+        };
+        let trims = |d: &GroupDecision| {
+            d.trims.iter().map(|t| Trim { start: t.start.map(later), end: t.end.map(later), ..t.clone() }).collect()
+        };
+        Self {
+            resolutions: self.resolutions.iter().map(|(id, r)| (named(id).unwrap_or_else(|| id.clone()), *r)).collect(),
+            groups: self.groups.iter().map(|(id, d)| (id.clone(), GroupDecision { trims: trims(d), ..d.clone() })).collect(),
+            overrides: self.overrides.moved(from, by),
+            cuts: self.cuts.iter().copied().map(both).collect(),
+            pickups: self.pickups.clone(),
+            shortened: self
+                .shortened
+                .iter()
+                .map(|s| Shortened { start: later(s.start), end: later(s.end), tone: s.tone.map(both), ..*s })
+                .collect(),
+            added: self.added.iter().map(|p| AddedPause { at: later(p.at), tone: both(p.tone), ..*p }).collect(),
+        }
     }
 
     /// Put back whatever hand cuts overlap `start..end` of the recording.
@@ -1354,7 +1395,7 @@ pub fn room_tone(analysis: &Analysis, envelope: &[f32], envelope_sec: f64) -> Op
 /// there, and the tone repeats until the pause is as long as asked.
 fn add_pauses(analysis: &Analysis, pieces: Vec<Piece>, added: &[AddedPause]) -> Vec<Piece> {
     let mut out = pieces;
-    for pause in added {
+    for pause in added.iter().filter(|p| analysis.holds(p.at)) {
         let (t0, t1) = pause.tone;
         let length = t1 - t0;
         if length <= 1e-3 {
@@ -1845,6 +1886,57 @@ mod tests {
     }
 
     #[test]
+    fn added_words_in_a_take_can_be_cut() {
+        let (_, a) = analyse_takes(STORY, TOLD, &[("the old cat um sat down by the fire", Some((3, 11)))]);
+        let um = a.divergences.iter().find(|d| d.kind == Kind::Insertion && d.start > a.duration).expect("um");
+        let mut d = Decisions::default();
+        let plays = |d: &Decisions| EditMap::new(&d.pieces(&a)).to_edit((um.start + um.end) / 2.0).is_some();
+        assert!(plays(&d));
+        d.resolutions.insert(um.id.clone(), Resolution::Cut);
+        assert!(!plays(&d));
+        let map = EditMap::new(&d.pieces(&a));
+        let take = a.passes.iter().find(|p| p.take.is_some()).unwrap();
+        assert!(take.words.iter().all(|r| map.to_edit((r.start + r.end) / 2.0).is_some()), "and nothing else with it");
+    }
+
+    #[test]
+    fn a_correction_made_in_a_take_goes_with_it() {
+        use crate::analysis::{Levels, Memo, Overrides, Said, Timeline, analyse_remembering};
+        let (doc, emissions, heard, levels) = crate::synthetic::said(STORY, TOLD);
+        let analysed = |overrides: &Overrides| {
+            let levels = Levels { frame_db: &levels };
+            analyse_remembering(&doc, &emissions, &heard, &levels, Timeline::of(&emissions), overrides, &Memo::default())
+        };
+        let plain = analysed(&Overrides::default());
+        let at = plain.duration + 2.0;
+        let said = vec![Said { start: at, end: at + 0.5, text: "old".into() }];
+        assert_eq!(analysed(&Overrides { said, ..Overrides::default() }), plain);
+    }
+
+    #[test]
+    fn what_was_done_in_a_take_does_nothing_without_it() {
+        let takes = [("the old cat sat down by the fire", Some((3, 11)))];
+        let (_, with) = analyse_takes(STORY, TOLD, &takes);
+        let (_, without) = analyse_said(STORY, TOLD);
+        let at = with.takes[0].start + 1.0;
+        let mut d = Decisions::default();
+        assert!(d.add_pause(at, 2.0, (0.0, 0.3)));
+        assert!(d.pieces(&with).iter().any(|p| p.fill.is_some()));
+        assert!(d.pieces(&without).iter().all(|p| p.fill.is_none()));
+
+        // Moved with the take, when that is moved.
+        d.cut(at, at + 0.2);
+        d.cut(1.0, 1.2);
+        d.resolutions.insert(format!("ins-4-{:.0}", at * 100.0), Resolution::Cut);
+        d.resolutions.insert("sub-4-80".into(), Resolution::Ignore);
+        let moved = d.moved(with.takes[0].start, 30.0);
+        assert_eq!(moved.cuts, [(1.0, 1.2), (at + 30.0, at + 0.2 + 30.0)]);
+        assert_eq!((moved.added[0].at, moved.added[0].tone), (at + 30.0, (0.0, 0.3)));
+        assert!(moved.resolutions.contains_key("sub-4-80"));
+        assert!(moved.resolutions.contains_key(&format!("ins-4-{:.0}", (at + 30.0) * 100.0)));
+    }
+
+    #[test]
     fn words_recorded_leave_the_pickups_and_the_rest_of_them_stay() {
         let mut d = Decisions::default();
         d.pickup(2, 10);
@@ -2247,7 +2339,8 @@ mod tests {
     fn a_pause_goes_where_it_was_added_even_after_a_pick_up_in_the_edit() {
         // A pick-up from the end of the session plays early in the edit.
         let pieces = vec![Piece::span(0.0, 100.0), Piece::span(3600.0, 3610.0), Piece::span(110.0, 3600.0), Piece::span(3610.0, 4000.0)];
-        let (_, a) = analyse_said("The cat sat.", "the cat sat");
+        let (_, mut a) = analyse_said("The cat sat.", "the cat sat");
+        a.duration = 1000.0;
         let out = add_pauses(&a, pieces, &[AddedPause { at: 500.0, seconds: 1.0, tone: (10.0, 11.0) }]);
         let k = out.iter().position(|p| p.fill.is_some()).unwrap();
         assert_eq!((out[k - 1].start, out[k - 1].end, out[k + 1].start), (110.0, 500.0, 500.0), "{out:?}");

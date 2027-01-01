@@ -302,11 +302,14 @@ impl Overrides {
     /// transcript heard under them. Each correction's words are forced onto
     /// its stretch of frames, so they get real timings; where they will not
     /// fit (more letters than frames), they share the stretch evenly.
-    fn heard_with_said(&self, heard: &[Heard], emissions: &Emissions) -> Vec<Heard> {
+    fn heard_with_said(&self, heard: &[Heard], emissions: &Emissions, sections: &[(f64, f64)]) -> Vec<Heard> {
         // A correction the model cannot spell changes nothing: taking the
         // transcript's words away with nothing in their place would make
         // them skipped words nobody skipped.
-        let said: Vec<(&Said, Vec<String>)> = self.said.iter().filter_map(|s| Some((s, Said::words(&s.text).ok()?))).collect();
+        // Nor does one made in a take that was since taken out: it is kept,
+        // for the take to come back to, and its words are nowhere.
+        let there = |s: &&Said| sections.iter().any(|&(start, end)| s.start < end && s.end > start);
+        let said: Vec<(&Said, Vec<String>)> = self.said.iter().filter(there).filter_map(|s| Some((s, Said::words(&s.text).ok()?))).collect();
         if said.is_empty() {
             return heard.to_vec();
         }
@@ -334,6 +337,16 @@ impl Overrides {
         }
         out.sort_by_key(|h| h.start);
         out
+    }
+
+    /// These with every moment from `from` on put `by` seconds later.
+    pub(crate) fn moved(&self, from: f64, by: f64) -> Self {
+        let later = |t: f64| if t >= from { t + by } else { t };
+        Self {
+            retakes: self.retakes.iter().map(|&t| later(t)).collect(),
+            not_retakes: self.not_retakes.iter().map(|&(a, b)| (later(a), later(b))).collect(),
+            said: self.said.iter().map(|s| Said { start: later(s.start), end: later(s.end), ..s.clone() }).collect(),
+        }
     }
 
     /// Mark a retake at `at`, undoing any "not a retake" that covered it.
@@ -481,6 +494,12 @@ impl Analysis {
     /// The take a moment of the timeline is in, as an index into `takes`.
     pub fn take_at(&self, seconds: f64) -> Option<usize> {
         self.takes.iter().rposition(|t| seconds >= t.start - 1e-9)
+    }
+
+    /// Whether a moment of the timeline is in any recording, and not where a
+    /// take was that has since been taken out.
+    pub fn holds(&self, seconds: f64) -> bool {
+        seconds <= self.duration + 1e-6 || self.take_at(seconds).is_some_and(|t| seconds <= self.takes[t].end + 1e-6)
     }
 }
 
@@ -669,7 +688,7 @@ pub fn analyse_remembering(
     }
     let new_build = |section: usize| Build { section, reads: Vec::new(), deleted: Vec::new(), inserts: Vec::new() };
     let mut builds: Vec<Build> = Vec::new();
-    let corrected = overrides.heard_with_said(heard, emissions);
+    let corrected = overrides.heard_with_said(heard, emissions, &sections);
     let mut heard: Vec<Heard> = Vec::new();
     let mut said: Vec<Option<crate::readings::Said>> = Vec::new();
     for (section, &(start, _)) in sections.iter().enumerate() {
