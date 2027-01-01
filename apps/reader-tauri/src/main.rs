@@ -629,9 +629,9 @@ fn analyse(
         let result = std::panic::catch_unwind(AssertUnwindSafe(run)).unwrap_or_else(|panic| Err(panic_message(panic.as_ref())));
         match result {
             Ok((project, audio)) => {
-                if let Some(audio) = audio
-                    && audio_missing(&app, &recording, &project.recordings)
-                {
+                // Always what was analysed: the file may have been replaced
+                // since the chapter was opened.
+                if let Some(audio) = audio {
                     hold(&app, recording, audio);
                 }
                 publish(&app, Msg::Analysed(Ok(Box::new(project))));
@@ -639,15 +639,6 @@ fn analyse(
             Err(message) => publish(&app, Msg::Analysed(Err(message))),
         }
     });
-}
-
-fn audio_missing(app: &AppHandle, recording: &Path, recordings: &[Recorded]) -> bool {
-    app.state::<Shell>()
-        .audio
-        .lock()
-        .expect("the audio lock")
-        .as_ref()
-        .is_none_or(|o| o.path != recording || !o.audio.holds(recordings))
 }
 
 /// Render what to play and hand it to the player. The rendering runs on a
@@ -675,7 +666,7 @@ fn play(app: &AppHandle, playback: Playback) {
                 vec![Span { at: 0.0, source: start, length: (end - start).max(0.0), fill: false }],
             ),
             Playback::Pieces(pieces) => {
-                let (samples, placed) = render::render_placed(channels, rate, &pieces);
+                let (samples, placed) = render::render_placed(channels, rate, audio.own(), &pieces);
                 // Room tone plays where its pause was added, not where the
                 // tone came from.
                 let spans = placed

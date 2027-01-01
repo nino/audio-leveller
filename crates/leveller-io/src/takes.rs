@@ -90,17 +90,10 @@ impl ChapterAudio {
         Ok(chapter)
     }
 
-    /// The chapter as an analysis starts from it: its takes moved past the
-    /// end of its recording, if that was replaced by a longer one since they
-    /// were made. All by as much, so they stay in order and as far apart:
-    /// that many seconds is returned too, for what was done in them.
-    pub(crate) fn read_clear(recording: &Path, recordings: &[Recorded]) -> Result<(Self, f64), ReaderError> {
-        let mut chapter = Self::read(recording, &[])?;
-        let own = chapter.seconds();
-        let by = recordings.first().filter(|r| r.at < own).map_or(0.0, |r| (own + TAKE_GAP).ceil() - r.at);
-        let moved: Vec<Recorded> = recordings.iter().map(|r| Recorded { at: r.at + by, ..r.clone() }).collect();
-        chapter.set_recordings(recording, &moved)?;
-        Ok((chapter, by))
+    /// How many samples of it are the chapter's own recording, which comes
+    /// first.
+    pub fn own(&self) -> usize {
+        self.own
     }
 
     /// The length of the chapter's own recording.
@@ -330,14 +323,9 @@ mod tests {
         chapter.set_recordings(&wav, &[]).unwrap();
         assert_eq!(chapter.audio.signal.len(), 44_100);
 
-        // The recording replaced by one that reaches past them: refused, or
-        // moved after it for a new analysis.
+        // Nor are they held where a longer recording now is.
         write(&wav, 44_100, vec![vec![0.1; 4 * 44_100]]);
-        assert!(matches!(ChapterAudio::read(&wav, &[one.clone(), two.clone()]), Err(ReaderError::Longer)));
-        let (moved, by) = ChapterAudio::read_clear(&wav, &[one, two]).unwrap();
-        assert_eq!(by, 2.0);
-        assert_eq!(moved.recordings().iter().map(|r| r.at).collect::<Vec<_>>(), [5.0, 7.0]);
-        assert_eq!(moved.model_input(None).len(), 4 * 16_000);
+        assert!(matches!(ChapterAudio::read(&wav, &[one, two]), Err(ReaderError::Longer)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

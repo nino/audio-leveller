@@ -512,6 +512,37 @@ fn cached_words(cache: &Cache, fingerprint: u64, spec: &TranscriberSpec) -> Opti
 pub struct Kept {
     pub decisions: Decisions,
     pub recordings: Vec<Recorded>,
+    /// How long the chapter's own recording was when it was done.
+    pub duration: f64,
+}
+
+impl Kept {
+    pub fn of(project: &Project) -> Self {
+        Self {
+            decisions: project.decisions.clone(),
+            recordings: project.recordings.clone(),
+            duration: project.analysis.duration,
+        }
+    }
+
+    /// This for a recording that is `seconds` long now.
+    ///
+    /// Replaced by a longer one it may reach over its takes, and over where
+    /// takes were that have since been taken out. All of that is moved past
+    /// its end, by as much, so that takes stay in order and as far apart, and
+    /// a cut made in one stays in it and out of the chapter's new audio.
+    fn clear_of(self, seconds: f64) -> Self {
+        let first = (self.duration + TAKE_GAP).ceil();
+        if first >= seconds {
+            return self;
+        }
+        let by = (seconds + TAKE_GAP).ceil() - first;
+        Self {
+            decisions: self.decisions.moved(first, by),
+            recordings: self.recordings.into_iter().map(|r| Recorded { at: r.at + by, ..r }).collect(),
+            duration: seconds,
+        }
+    }
 }
 
 /// Analyse a recording against a script, keeping the person's decisions.
@@ -546,13 +577,11 @@ pub fn analyse_recording(
         None => saved(recording, script)?,
     };
     progress(Phase::Reading, 0.0);
-    let (audio, by) = ChapterAudio::read_clear(recording, &kept.recordings)?;
-    let decisions = match kept.recordings.first() {
-        Some(first) if by > 0.0 => kept.decisions.moved(first.at, by),
-        _ => kept.decisions,
-    };
+    let mut audio = ChapterAudio::read(recording, &[])?;
+    let kept = kept.clear_of(audio.seconds());
+    audio.set_recordings(recording, &kept.recordings)?;
     let inputs = prepare(recording, &audio, script, transcriber, progress, true)?.ok_or(ReaderError::NoModel)?;
-    let project = analyse_inputs(&inputs, decisions)?;
+    let project = analyse_inputs(&inputs, kept.decisions)?;
     Ok((project, audio, inputs))
 }
 
@@ -574,11 +603,12 @@ fn saved(recording: &Path, script: &str) -> Result<Kept, ReaderError> {
         // the same script and the same kind of analysis. Otherwise they start
         // again.
         let decisions = if old.version == PROJECT_VERSION { old.decisions } else { Decisions::default() };
-        return Ok(Kept { decisions, recordings: old.recordings });
+        return Ok(Kept { decisions, recordings: old.recordings, duration: old.analysis.duration });
     }
     let (before, now) = (old.script_doc(), ScriptDoc::parse(script));
     let found = |r: Recorded| Recorded { words: r.words.and_then(|(from, to)| before.locate(&now, from, to)), ..r };
-    Ok(Kept { decisions: Decisions::default(), recordings: old.recordings.into_iter().map(found).collect() })
+    let recordings = old.recordings.into_iter().map(found).collect();
+    Ok(Kept { decisions: Decisions::default(), recordings, duration: old.analysis.duration })
 }
 
 /// Everything an analysis is worked out from except the person's
@@ -818,7 +848,9 @@ fn set_aside(recording: &Path) -> Result<(), ReaderError> {
 /// project's decisions, in the recording's own format.
 pub fn write_edit(recording: &Path, audio: &Audio, project: &Project) -> Result<PathBuf, ReaderError> {
     let pieces = project.decisions.pieces(&project.analysis);
-    let channels = render::render(audio.signal.channels(), audio.signal.sample_rate(), &pieces);
+    let rate = audio.signal.sample_rate();
+    let own = (project.analysis.duration * f64::from(rate)).round() as usize;
+    let channels = render::render(audio.signal.channels(), rate, own, &pieces);
     let signal = leveller_dsp::Signal::new(audio.signal.sample_rate(), channels);
     let path = crate::sibling_path(recording, "edited");
     let bytes = leveller_wav::encode(&Audio::like(signal, audio)).map_err(|e| ReaderError::Project(e.to_string()))?;
@@ -1003,6 +1035,21 @@ mod tests {
     }
 
     #[test]
+    fn what_follows_a_recording_moves_past_the_end_of_a_longer_one() {
+        let take = Recorded { file: "take-002.wav".into(), at: 15.0, seconds: 1.0, words: None };
+        let mut decisions = Decisions::default();
+        decisions.cut(5.0, 5.5);
+        // In a take at 12 s that is no longer there.
+        decisions.cut(13.0, 13.5);
+        let kept = Kept { decisions, recordings: vec![take], duration: 10.5 };
+        assert_eq!(kept.clone().clear_of(9.0), kept);
+        assert_eq!(kept.clone().clear_of(10.5), kept);
+        let moved = kept.clear_of(20.0);
+        assert_eq!(moved.recordings[0].at, 24.0);
+        assert_eq!(moved.decisions.cuts, [(5.0, 5.5), (22.0, 22.5)]);
+    }
+
+    #[test]
     fn a_correction_from_the_kept_inputs_is_the_analysis_from_the_disk() {
         let script = "The cat sat on the mat. The dog lay on the rug.";
         let wav = cached_recording("kept", "the cat sat on the mat the dog lay the dog lay on the rug");
@@ -1016,7 +1063,7 @@ mod tests {
         let insertion = first.analysis.divergences.iter().find(|d| d.kind == leveller_reader::analysis::Kind::Insertion);
         let at = insertion.map_or(1.0, |d| d.retake_at.unwrap_or(d.start));
         decisions.overrides.mark_not_retake(at, at + 1.0);
-        let keep = Kept { decisions: decisions.clone(), recordings: Vec::new() };
+        let keep = Kept { decisions: decisions.clone(), ..Kept::of(&first) };
         let from_disk = analyse_recording(&wav, script, Some(keep), &WAV2VEC2_READING, &|_, _| {}).unwrap().0;
         // Twice, so the second reuses the first's alignments.
         for _ in 0..2 {

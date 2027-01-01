@@ -870,7 +870,13 @@ fn pauses(words: &mut [WordView], p: &Project, pauses: &[edit::Pause]) {
         .filter_map(|(i, w)| w.span.map(|s| (s.0, i)))
         .collect();
     starts.sort_by(|x, y| x.0.total_cmp(&y.0));
-    let word_after = |t: f64| starts.get(starts.partition_point(|s| s.0 < t)).map(|s| s.1);
+    // In the same recording: the one after the chapter's last word is not
+    // before the first of a take.
+    let a = &p.analysis;
+    let word_after = |t: f64| {
+        let (start, w) = *starts.get(starts.partition_point(|s| s.0 < t))?;
+        (a.holds(t) && a.take_at(start) == a.take_at(t)).then_some(w)
+    };
     let d = &p.decisions;
     for x in pauses {
         let Some(w) = word_after(x.end - 0.05) else { continue };

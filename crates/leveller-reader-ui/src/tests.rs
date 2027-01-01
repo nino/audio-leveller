@@ -1043,3 +1043,16 @@ fn the_original_has_only_the_chapters_own_recording_on_it() {
     let Some(Effect::Play(Playback::Range { start, end })) = m.update(Msg::PlayIssue(wrong)) else { panic!("plays") };
     assert!(start < end, "{start}..{end}");
 }
+
+#[test]
+fn a_pause_at_the_end_is_not_drawn_at_a_take() {
+    let mut m = story_open();
+    let kept = record(&mut m, 4, 5);
+    let mut project = story(&[("the old cat sat", (4, 5))]);
+    project.decisions = kept.decisions.clone();
+    let end = project.analysis.duration - 0.01;
+    assert!(project.decisions.add_pause(end, 2.0, (0.0, 0.3)));
+    m.update(Msg::Analysed(Ok(Box::new(project))));
+    let words = m.view().editor.unwrap().words;
+    assert!(words.iter().all(|w| w.pauses.iter().all(|p| p.kind != "added")), "no word comes after it");
+}

@@ -1002,17 +1002,18 @@ impl Decisions {
                 groups.extend(self.groups.get(&o.id).map(|d| (g.id.clone(), d.clone())));
                 continue;
             }
-            let recorded: Vec<(usize, usize)> = g
-                .passes
-                .iter()
-                .filter_map(|&k| new.passes[k].take)
-                .filter(|&t| is_new(t))
-                .filter_map(|t| new.takes[t].words)
-                .collect();
+            // What was recorded again is what was asked for and read: the
+            // words a take stopped short of are as they were.
+            let again = |w: usize| {
+                g.passes.iter().map(|&k| &new.passes[k]).any(|p| {
+                    let asked = p.take.filter(|&t| is_new(t)).and_then(|t| new.takes[t].words);
+                    asked.is_some_and(|(a, b)| (a..b).contains(&w)) && p.reads(w)
+                })
+            };
             // A repetition kept on purpose stays kept when a take is taken
             // away; recording its words again is what asks for a comp.
             let mut before = old.groups.iter().filter(|o| o.from < g.to && o.to > g.from).peekable();
-            if recorded.is_empty() && before.peek().is_some() && before.all(|o| self.status(o) == GroupStatus::Rejected) {
+            if !(g.from..g.to).any(again) && before.peek().is_some() && before.all(|o| self.status(o) == GroupStatus::Rejected) {
                 groups.insert(g.id.clone(), GroupDecision { status: GroupStatus::Rejected, ..GroupDecision::default() });
                 continue;
             }
@@ -1025,8 +1026,7 @@ impl Decisions {
                 let Some(d) = self.groups.get(&o.id).filter(|d| d.status != GroupStatus::Rejected) else { continue };
                 let member = |m: usize| now(o.passes[m]).and_then(|k| g.passes.iter().position(|&p| p == k));
                 for (w, m) in (o.from..o.to).zip(self.owner(o)) {
-                    let again = recorded.iter().any(|&(a, b)| (a..b).contains(&w));
-                    if let Some(i) = w.checked_sub(g.from).filter(|&i| i < owner.len() && !again)
+                    if let Some(i) = w.checked_sub(g.from).filter(|&i| i < owner.len() && !again(w))
                         && let Some(m) = m.and_then(member)
                     {
                         owner[i] = Some(m);
@@ -1787,6 +1787,10 @@ mod tests {
         let owner = carried.owner(&new.groups[0]);
         let take = new.groups[0].passes.len() - 1;
         assert!((3..8).all(|w| owner[w] == Some(take)), "{owner:?}");
+        assert!((13..g.to).all(|w| owner[w] == Some(0)), "{owner:?}");
+        // All of it asked for, but not all of it read: the rest is as it was.
+        let (_, short) = analyse_takes(SENTENCE, SAID, &[("found a reliable way to", Some((3, g.to)))]);
+        let owner = d.carried(&old, &short).owner(&short.groups[0]);
         assert!((13..g.to).all(|w| owner[w] == Some(0)), "{owner:?}");
         // And back, without the take, to what the person had made.
         assert_eq!(carried.carried(&new, &old), d);

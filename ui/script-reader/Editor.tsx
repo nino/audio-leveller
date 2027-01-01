@@ -92,6 +92,11 @@ export function Editor({ view, editor, send }: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editor.hear]);
 
+  // A take, put in or taken out, moves everything after it in the edit, and
+  // the words selected to record it are somewhere else now.
+  const takeStarts = editor.takeStarts.join();
+  useEffect(() => setSelection(null), [takeStarts]);
+
   const selected = editor.issues.find((i) => i.id === editor.selected) ?? null;
   // Choosing a suggestion moves the cursor to it, so space plays it.
   useEffect(() => {

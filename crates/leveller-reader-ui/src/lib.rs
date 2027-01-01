@@ -870,7 +870,9 @@ impl Model {
                 let spec = transcriber(&id)?;
                 // The aligner times every word whichever model transcribes,
                 // and the chosen model is in use; neither can go.
-                if id == WAV2VEC2_READING.id || id == self.settings.transcriber || self.analysing() {
+                // Nor can the one that is about to hear a take.
+                let hears_the_take = self.take.is_some() && self.project.as_ref().is_some_and(|p| p.model == id);
+                if id == WAV2VEC2_READING.id || id == self.settings.transcriber || self.analysing() || hears_the_take {
                     return None;
                 }
                 self.installed.remove(&id);
@@ -938,7 +940,7 @@ impl Model {
                     .project
                     .as_ref()
                     .filter(|p| p.script == self.script)
-                    .map(|p| Box::new(Kept { decisions: p.decisions.clone(), recordings: p.recordings.clone() }));
+                    .map(|p| Box::new(Kept::of(p)));
                 Some(Effect::Analyse { recording, script: self.script.clone(), kept, transcriber: spec, correction: false })
             }
             Msg::EditScript => {
@@ -1203,6 +1205,10 @@ impl Model {
                 None
             }
             Msg::ListTake => {
+                // Nothing can be listed under an analysis, so the sheet stays.
+                if self.analysing() {
+                    return None;
+                }
                 let take = self.take.take_if(|t| t.stage == TakeStage::Waiting)?;
                 let divergence = |id: &String| self.project.as_ref().is_some_and(|p| p.analysis.divergences.iter().any(|d| &d.id == id));
                 match take.issue.filter(divergence) {
@@ -1362,8 +1368,13 @@ impl Model {
                 }
                 // Decisions name words by their place in the script, so
                 // earlier ones undone onto another script would land on other
-                // words; and where takes were moved, on other audio.
-                if self.project.as_ref().is_none_or(|p| p.script != project.script || p.recordings != project.recordings) {
+                // words; and where the recording was replaced, on other audio.
+                let same = |p: &Project| {
+                    p.script == project.script
+                        && p.recordings == project.recordings
+                        && (p.analysis.duration - project.analysis.duration).abs() < 1e-6
+                };
+                if !self.project.as_ref().is_some_and(same) {
                     self.undo.clear();
                     self.redo.clear();
                 }
@@ -1706,7 +1717,8 @@ impl Model {
         self.focus_at = Some(at);
         self.pending = pending;
         self.status = Status::Working { phase: Phase::Aligning, fraction: 0.0 };
-        let kept = Some(Box::new(Kept { decisions, recordings }));
+        let duration = self.project.as_ref().map_or(0.0, |p| p.analysis.duration);
+        let kept = Some(Box::new(Kept { decisions, recordings, duration }));
         Some(Effect::Analyse { recording, script, kept, transcriber: spec, correction: true })
     }
 
