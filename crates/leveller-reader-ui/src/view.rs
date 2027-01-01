@@ -150,7 +150,8 @@ pub struct TakeView {
     pub before: String,
     pub text: String,
     pub after: String,
-    /// "waiting", "recording" or "finishing".
+    /// "waiting", "recording", "finishing" while it is written to the disk,
+    /// or "placing" while it is listened to and put in the chapter.
     pub stage: &'static str,
     pub microphone: Option<String>,
     pub problem: Option<String>,
@@ -740,6 +741,18 @@ fn editor(model: &Model, p: &Project, doc: &ScriptDoc) -> EditorView {
         .filter(|x| d.resolution(&x.id) == Resolution::AcceptRead && d.live(a, x, &owners))
         .count();
 
+    let take = |(from, to): (usize, usize), stage| {
+        let (a, b) = (from.saturating_sub(TAKE_CONTEXT), (to + TAKE_CONTEXT).min(doc.words.len()));
+        TakeView {
+            before: if a < from { doc.excerpt(a, from) } else { String::new() },
+            text: doc.excerpt(from, to),
+            after: if to < b { doc.excerpt(to, b) } else { String::new() },
+            stage,
+            microphone: None,
+            problem: None,
+            can_play: model.words_in_edit(from, to).is_some(),
+        }
+    };
     EditorView {
         duration: a.duration,
         take_starts: a.takes.iter().map(|t| t.start).collect(),
@@ -770,22 +783,18 @@ fn editor(model: &Model, p: &Project, doc: &ScriptDoc) -> EditorView {
         clarity: a.clarity.exp().clamp(0.0, 1.0),
         pause_settings: model.settings.pauses,
         long_pauses: model.pauses.iter().filter(|x| x.shortened.is_none()).count(),
-        take: model.take.as_ref().map(|t| {
-            let (a, b) = (t.from.saturating_sub(TAKE_CONTEXT), (t.to + TAKE_CONTEXT).min(doc.words.len()));
-            TakeView {
-                before: if a < t.from { doc.excerpt(a, t.from) } else { String::new() },
-                text: doc.excerpt(t.from, t.to),
-                after: if t.to < b { doc.excerpt(t.to, b) } else { String::new() },
-                stage: match t.stage {
+        take: match &model.take {
+            Some(t) => Some(TakeView {
+                microphone: t.microphone.clone(),
+                problem: t.problem.clone(),
+                ..take((t.from, t.to), match t.stage {
                     TakeStage::Waiting => "waiting",
                     TakeStage::Recording => "recording",
                     TakeStage::Finishing => "finishing",
-                },
-                microphone: t.microphone.clone(),
-                problem: t.problem.clone(),
-                can_play: model.words_in_edit(t.from, t.to).is_some(),
-            }
-        }),
+                })
+            }),
+            None => model.placing().map(|words| take(words, "placing")),
+        },
         said: model.said.as_ref().map(|s| SaidView { start: s.start, end: s.end, heard: s.heard.clone() }),
     }
 }

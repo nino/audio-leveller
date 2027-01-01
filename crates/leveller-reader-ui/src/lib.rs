@@ -624,6 +624,15 @@ impl Model {
         self.take.as_ref().map(|t| (t.from, t.to))
     }
 
+    /// The script words of a take that is being put in the chapter: it has to
+    /// be listened to first, which takes seconds.
+    fn placing(&self) -> Option<(usize, usize)> {
+        match self.pending {
+            Some(Pending::Changed { taken, .. }) if self.analysing() => taken,
+            _ => None,
+        }
+    }
+
     /// The analysis is running. An export may run alongside decisions, since
     /// it works from a copy of them; an analysis replaces them when it ends.
     fn analysing(&self) -> bool {
@@ -804,6 +813,13 @@ impl Model {
                     Ok(project) => self.analysed(*project, pending),
                     Err(message) => {
                         self.focus_at = None;
+                        if self.screen == Screen::Editor {
+                            // Only the setup screen draws the status.
+                            self.notice = Some(match pending {
+                                Some(Pending::Changed { taken: Some(_), .. }) => format!("The take could not be put in: {message}"),
+                                _ => format!("That could not be done: {message}"),
+                            });
+                        }
                         match pending {
                             Some(Pending::History { back, to, .. }) => {
                                 if back { &mut self.undo } else { &mut self.redo }.push(*to);

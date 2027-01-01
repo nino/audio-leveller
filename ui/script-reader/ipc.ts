@@ -205,7 +205,8 @@ export interface TakeView {
   before: string;
   text: string;
   after: string;
-  stage: "waiting" | "recording" | "finishing";
+  /** "finishing" is written to the disk, "placing" listened to and put in the chapter. */
+  stage: "waiting" | "recording" | "finishing" | "placing";
   /** Its name, once it is open. */
   microphone: string | null;
   problem: string | null;

@@ -26,6 +26,7 @@ import {
   type PauseView,
   type Resolution,
   type SaidView,
+  type StatusView,
   type TakeView,
   type View,
   type WordView,
@@ -173,7 +174,7 @@ export function Editor({ view, editor, send }: Props) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       // The keys are the recording sheet's while it is open.
-      if (typingIn(e.target) || editor.take) return;
+      if (typingIn(e.target) || (editor.take && editor.take.stage !== "placing")) return;
       if (e.metaKey || e.ctrlKey) {
         if (e.key.toLowerCase() === "z") {
           send({ kind: e.shiftKey ? "redo" : "undo" });
@@ -322,7 +323,7 @@ export function Editor({ view, editor, send }: Props) {
               onCancel={() => send({ kind: "cancelSaid" })}
             />
           )}
-          {editor.take && <TakeSheet take={editor.take} playing={view.playing} send={send} />}
+          {editor.take && <TakeSheet take={editor.take} status={view.status} playing={view.playing} send={send} />}
           <SelectionBar
             selection={selection}
             restorable={restorable}
@@ -1030,7 +1031,7 @@ const METER_FLOOR_DB = -60;
  * microphone. The take goes into the chapter as soon as it is stopped, where
  * it can be comped with the others, or undone.
  */
-function TakeSheet({ take, playing, send }: { take: TakeView; playing: boolean; send: Send }) {
+function TakeSheet({ take, status, playing, send }: { take: TakeView; status: StatusView; playing: boolean; send: Send }) {
   const [meter, setMeter] = useState<Meter | null>(null);
   useEffect(() => {
     let live = true;
@@ -1046,6 +1047,9 @@ function TakeSheet({ take, playing, send }: { take: TakeView; playing: boolean; 
   }, [take.text]);
 
   const waiting = take.stage === "waiting";
+  // Nothing is left to press: the sheet stays so that the words do not seem to
+  // have gone nowhere until the take is in the edit.
+  const placing = take.stage === "placing";
   const record = () => {
     if (take.stage === "recording") send({ kind: "stopTake" });
     else if (waiting && take.microphone) send({ kind: "startTake" });
@@ -1054,7 +1058,7 @@ function TakeSheet({ take, playing, send }: { take: TakeView; playing: boolean; 
   // Captured, so that a button last clicked is not pressed again by the
   // space that stops the take.
   const key = useStable((e: KeyboardEvent) => {
-    if (typingIn(e.target) || e.metaKey || e.ctrlKey) return;
+    if (placing || typingIn(e.target) || e.metaKey || e.ctrlKey) return;
     if (e.key === " ") {
       if (!e.repeat) record();
     } else if (e.key === "Escape") cancel();
@@ -1074,31 +1078,37 @@ function TakeSheet({ take, playing, send }: { take: TakeView; playing: boolean; 
       <p className="take-words" ref={words}>
         <span className="dim">{take.before}</span> <b>{take.text}</b> <span className="dim">{take.after}</span>
       </p>
-      <div className="said-row" onMouseDown={(e) => e.preventDefault()}>
-        <button
-          className="aqua-button small"
-          aria-label={playing ? "Stop" : "Play"}
-          title="Play how it is read now"
-          disabled={!take.canPlay || !waiting}
-          onClick={() => send({ kind: playing ? "stop" : "playTakeWords" })}
-        >
-          {playing ? "■" : "▶"}
-        </button>
-        <span className="take-microphone">{take.microphone ?? ""}</span>
-        <div className="meter" role="meter" aria-label="Level" aria-valuemin={0} aria-valuemax={1} aria-valuenow={level}>
-          <div className={meter && meter.peak >= 0.99 ? "over" : ""} style={{ width: `${Math.min(1, level) * 100}%` }} />
+      {placing ? (
+        <div className="said-row" role="status">
+          <span className="spinner" /> {status.kind === "working" ? status.label : ""}
         </div>
-        <span className="figures">{formatTime(waiting ? 0 : (meter?.seconds ?? 0))}</span>
-        <button className="aqua-button small" onClick={cancel} disabled={take.stage === "finishing"}>
-          Cancel
-        </button>
-        <button className="aqua-button small" disabled={!waiting} title="Put it on the list to record again" onClick={() => send({ kind: "listTake" })}>
-          Later
-        </button>
-        <button className="aqua-button small primary" disabled={take.stage === "finishing" || (waiting && !take.microphone)} onClick={record}>
-          {waiting ? "● Record" : "■ Stop"} <kbd>space</kbd>
-        </button>
-      </div>
+      ) : (
+        <div className="said-row" onMouseDown={(e) => e.preventDefault()}>
+          <button
+            className="aqua-button small"
+            aria-label={playing ? "Stop" : "Play"}
+            title="Play how it is read now"
+            disabled={!take.canPlay || !waiting}
+            onClick={() => send({ kind: playing ? "stop" : "playTakeWords" })}
+          >
+            {playing ? "■" : "▶"}
+          </button>
+          <span className="take-microphone">{take.microphone ?? ""}</span>
+          <div className="meter" role="meter" aria-label="Level" aria-valuemin={0} aria-valuemax={1} aria-valuenow={level}>
+            <div className={meter && meter.peak >= 0.99 ? "over" : ""} style={{ width: `${Math.min(1, level) * 100}%` }} />
+          </div>
+          <span className="figures">{formatTime(waiting ? 0 : (meter?.seconds ?? 0))}</span>
+          <button className="aqua-button small" onClick={cancel} disabled={take.stage === "finishing"}>
+            Cancel
+          </button>
+          <button className="aqua-button small" disabled={!waiting} title="Put it on the list to record again" onClick={() => send({ kind: "listTake" })}>
+            Later
+          </button>
+          <button className="aqua-button small primary" disabled={take.stage === "finishing" || (waiting && !take.microphone)} onClick={record}>
+            {waiting ? "● Record" : "■ Stop"} <kbd>space</kbd>
+          </button>
+        </div>
+      )}
       {take.problem && <p className="status error">{take.problem}</p>}
     </div>
   );

@@ -1430,6 +1430,11 @@ body.inactive .toolbar {
   background: linear-gradient(to bottom, #f08a7e, #c8382a);
 }
 
+/* As tall as the buttons it takes the place of, so nothing under it moves. */
+.take-sheet .said-row {
+  min-height: 24px;
+}
+
 .take-sheet .status {
   margin: 6px 0 0;
 }

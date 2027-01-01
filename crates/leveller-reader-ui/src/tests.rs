@@ -916,11 +916,17 @@ fn a_take_joins_the_comp_and_can_be_undone_and_redone() {
     assert_eq!(kept.recordings.len(), 1);
     assert_eq!((kept.recordings[0].words, kept.recordings[0].level), (Some((4, 5)), LEVEL));
     assert!(kept.recordings[0].at > m.project().unwrap().analysis.duration);
+    // Its words stay up until it is in the chapter.
+    let sheet = |m: &Model| m.view().editor.unwrap().take.map(|t| (t.text, t.stage));
+    assert_eq!(sheet(&m), Some(("old".into(), "placing")));
+    m.update(Msg::Progress { phase: Phase::Listening, fraction: 0.5 });
+    assert_eq!(sheet(&m), Some(("old".into(), "placing")));
 
     let with = story(&[("the old cat sat", (4, 5))]);
     let Some(Effect::Save(saved)) = m.update(back(&kept, with.clone())) else { panic!("saved") };
     assert_eq!(saved.recordings, with.recordings);
     assert!(saved.decisions.pickups.is_empty(), "recorded, so no longer to be");
+    assert_eq!(sheet(&m), None);
     let editor = m.view().editor.unwrap();
     assert!(editor.map.iter().any(|p| p.start >= editor.duration), "the take plays");
     assert!(editor.removed.iter().all(|r| r.1 <= editor.duration + 1e-9), "{:?}", editor.removed);
@@ -963,6 +969,8 @@ fn a_take_that_says_something_else_is_not_put_in() {
     // Nor is one whose analysis failed, or that was never written.
     record(&mut m, 9, 10);
     assert!(matches!(m.update(Msg::Analysed(Err("stopped".into()))), Some(Effect::Save(_))));
+    assert_eq!(m.view().notice.as_deref(), Some("The take could not be put in: stopped"));
+    assert_eq!(m.view().editor.unwrap().take, None);
     assert_eq!(m.project().unwrap().decisions.pickups, [(4, 5), (9, 10)]);
     m.update(Msg::AskTake { from: 4, to: 5 });
     m.update(Msg::Microphone(Ok("Desk".into())));
