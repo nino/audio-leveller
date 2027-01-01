@@ -90,6 +90,23 @@ impl ChapterAudio {
         Ok(chapter)
     }
 
+    /// The chapter as an analysis starts from it: its takes moved past the
+    /// end of its recording, if that was replaced by a longer one since they
+    /// were made. All by as much, so they stay in order and as far apart.
+    pub(crate) fn read_clear(recording: &Path, recordings: &[Recorded]) -> Result<Self, ReaderError> {
+        let mut chapter = Self::read(recording, &[])?;
+        let own = chapter.seconds();
+        let by = recordings.first().filter(|r| r.at < own).map_or(0.0, |r| (own + TAKE_GAP).ceil() - r.at);
+        let moved: Vec<Recorded> = recordings.iter().map(|r| Recorded { at: r.at + by, ..r.clone() }).collect();
+        chapter.set_recordings(recording, &moved)?;
+        Ok(chapter)
+    }
+
+    /// The length of the chapter's own recording.
+    pub(crate) fn seconds(&self) -> f64 {
+        self.own as f64 / f64::from(self.audio.signal.sample_rate())
+    }
+
     pub fn recordings(&self) -> &[Recorded] {
         &self.recordings
     }
@@ -102,6 +119,9 @@ impl ChapterAudio {
     /// Hold these recordings after the chapter's own, reading only the ones
     /// not held already. When one cannot be read nothing changes.
     pub fn set_recordings(&mut self, recording: &Path, recordings: &[Recorded]) -> Result<(), ReaderError> {
+        if recordings.iter().any(|r| r.at < self.seconds()) {
+            return Err(ReaderError::Longer);
+        }
         // The words a take was for say nothing about its audio.
         let same = |a: &Recorded, b: &Recorded| (&a.file, a.at) == (&b.file, b.at);
         let kept = self.recordings.iter().zip(recordings).take_while(|(a, b)| same(a, b)).count();
@@ -308,6 +328,14 @@ mod tests {
         assert_eq!(chapter.recordings(), std::slice::from_ref(&two));
         chapter.set_recordings(&wav, &[]).unwrap();
         assert_eq!(chapter.audio.signal.len(), 44_100);
+
+        // The recording replaced by one that reaches past them: refused, or
+        // moved after it for a new analysis.
+        write(&wav, 44_100, vec![vec![0.1; 4 * 44_100]]);
+        assert!(matches!(ChapterAudio::read(&wav, &[one.clone(), two.clone()]), Err(ReaderError::Longer)));
+        let moved = ChapterAudio::read_clear(&wav, &[one, two]).unwrap();
+        assert_eq!(moved.recordings().iter().map(|r| r.at).collect::<Vec<_>>(), [5.0, 7.0]);
+        assert_eq!(moved.model_input(None).len(), 4 * 16_000);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -20,7 +20,7 @@ use std::path::PathBuf;
 use leveller_io::reader::{Kept, PauseSettings, Phase, Project, Recent, Settings, Waveform};
 use leveller_io::takes::Recorded;
 use leveller_model::transcriber::{TranscriberSpec, WAV2VEC2_READING, transcriber};
-use leveller_reader::analysis::{Class, Kind, Overrides, Said};
+use leveller_reader::analysis::{Class, Kind, Overrides, RetakeGroup, Said};
 use leveller_reader::edit::{self, Decisions, EditMap, GroupStatus, Pause, Piece, Resolution, Side};
 use leveller_reader::script::ScriptDoc;
 use serde::Serialize;
@@ -995,11 +995,16 @@ impl Model {
                 let project = self.project.as_ref()?;
                 let a = &project.analysis;
                 let g = a.groups.get(group)?;
+                // A take was asked for, and is no restart to be denied.
+                let own: Vec<usize> = g.passes.iter().copied().filter(|&k| a.passes[k].take.is_none()).collect();
+                if own.len() < 2 {
+                    return None;
+                }
                 let mut overrides = project.decisions.overrides.clone();
                 let mut first = f64::INFINITY;
                 // Every later pass's reading of the group, from the words it
                 // added before its first script word to its last word in it.
-                for &k in g.passes.iter().skip(1) {
+                for &k in own.iter().skip(1) {
                     let p = &a.passes[k];
                     let lead = p.inserted.iter().filter(|i| i.before <= p.from).map(|i| i.start).fold(p.start, f64::min);
                     let last = (g.from..g.to).rev().find_map(|w| p.read(w)).map_or(p.end, |r| r.end);
@@ -1310,15 +1315,15 @@ impl Model {
     fn analysed(&mut self, mut project: Project, pending: Option<Pending>) -> Option<Effect> {
         self.status = Status::Idle;
         let mut save = false;
+        let mut select = None;
         match pending {
             Some(Pending::Changed { before, taken }) => {
                 let old = self.project.as_ref()?;
+                let take = project.analysis.takes.len().checked_sub(1);
+                let by_take = |p: &Project, k: usize| p.analysis.passes[k].take.is_some() && p.analysis.passes[k].take == take;
+                let read = |p: &Project, w: usize| (0..p.analysis.passes.len()).any(|k| by_take(p, k) && p.analysis.passes[k].reads(w));
                 if let Some((from, to)) = taken {
-                    let take = project.analysis.takes.len().checked_sub(1);
-                    let read = |w: usize| {
-                        project.analysis.passes.iter().any(|p| p.take.is_some() && p.take == take && p.read(w).is_some())
-                    };
-                    let missing = (from..to).filter(|&w| !read(w)).count();
+                    let missing = (from..to).filter(|&w| !read(&project, w)).count();
                     if missing == to - from {
                         // Not one of its words: a cough, a door, the wrong
                         // page. The project is left as it was.
@@ -1335,7 +1340,14 @@ impl Model {
                 }
                 project.decisions = project.decisions.carried(&old.analysis, &project.analysis);
                 if let Some((from, to)) = taken {
-                    project.decisions.picked_up(from, to);
+                    let heard: Vec<usize> = (from..to).filter(|&w| read(&project, w)).collect();
+                    for w in heard {
+                        project.decisions.picked_up(w, w + 1);
+                    }
+                    // The comp it went into, wherever in the take the words
+                    // begin.
+                    let joined = |g: &&RetakeGroup| g.from < to && g.to > from && g.passes.iter().any(|&k| by_take(&project, k));
+                    select = project.analysis.groups.iter().find(joined).map(|g| g.id.clone());
                 }
                 self.remember(before);
                 save = true;
@@ -1360,7 +1372,7 @@ impl Model {
         self.set_project(project);
         self.screen = Screen::Editor;
         if let Some(at) = self.focus_at.take() {
-            self.selected = self.issue_at(at);
+            self.selected = select.or_else(|| self.issue_at(at));
         }
         if save { self.project.clone().map(|p| Effect::Save(Box::new(p))) } else { None }
     }
@@ -1754,7 +1766,11 @@ impl Model {
     fn playback(&self, from: f64, to: f64) -> Playback {
         match self.hear {
             Hear::Original => {
-                let end = self.project.as_ref().map_or(to, |p| to.min(p.analysis.duration));
+                let end = self.project.as_ref().map_or(to, |p| {
+                    // To the end of the recording it starts in.
+                    let a = &p.analysis;
+                    to.min(a.take_at(from).map_or(a.duration, |t| a.takes[t].end))
+                });
                 Playback::Range { start: from, end }
             }
             Hear::Edit => self.edit_between(from, to),
@@ -1783,11 +1799,16 @@ impl Model {
             Hear::Original => (start, end),
             // Something the edit removed plays as the place it was removed.
             Hear::Edit => {
-                let a = edit_time_near(&self.map, start);
+                let a = self.map.near(&p.analysis, start);
                 (a, self.map.to_edit(end).unwrap_or(a).max(a))
             }
         };
-        let (a, b) = ((a - PRE_ROLL).max(0.0), b + PRE_ROLL);
+        // Not from the silence before a take, which is in no recording.
+        let first = match self.hear {
+            Hear::Original => p.analysis.take_at(start).map_or(0.0, |t| p.analysis.takes[t].start),
+            Hear::Edit => 0.0,
+        };
+        let (a, b) = ((a - PRE_ROLL).max(first), b + PRE_ROLL);
         Some(Effect::Play(self.playback(a, b)))
     }
 
@@ -1835,18 +1856,6 @@ fn sounds_silent(envelope: &[f32], loud: f32, start: f64, end: f64) -> bool {
     let Some(peaks) = envelope.get(a..b).filter(|p| !p.is_empty()) else { return true };
     let over = peaks.iter().filter(|&&x| x > loud).count();
     (over as f64) < LOUD_SHARE * peaks.len() as f64
-}
-
-/// Where a moment of the recording is in the edit, or where the edit
-/// carries on after it if the edit removed it.
-pub(crate) fn edit_time_near(map: &EditMap, source: f64) -> f64 {
-    map.to_edit(source).unwrap_or_else(|| {
-        map.placed
-            .iter()
-            .filter(|p| p.start >= source)
-            .min_by(|x, y| x.start.total_cmp(&y.start))
-            .map_or(map.duration(), |p| p.at)
-    })
 }
 
 /// The first `length` seconds of a run of pieces.

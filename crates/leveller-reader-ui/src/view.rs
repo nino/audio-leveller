@@ -17,7 +17,7 @@ use leveller_reader::edit::{self, EditMap, GroupStatus, Placed, PunchItem, Resol
 use leveller_reader::script::ScriptDoc;
 use serde::{Deserialize, Serialize};
 
-use crate::{Chapter, TakeStage, ExportStatus, Fetch, Hear, Model, Msg, Screen, Status, edit_time_near};
+use crate::{Chapter, TakeStage, ExportStatus, Fetch, Hear, Model, Msg, Screen, Status};
 use leveller_model::transcriber::{TRANSCRIBERS, WAV2VEC2_READING, transcriber};
 
 /// Script words in a label before it is cut short.
@@ -96,6 +96,8 @@ pub enum ExportView {
 pub struct EditorView {
     /// The recording's length.
     pub duration: f64,
+    /// Where on the timeline after it each take starts.
+    pub take_starts: Vec<f64>,
     /// The edit's length.
     pub edit_duration: f64,
     pub hear: Hear,
@@ -246,6 +248,9 @@ pub struct IssueView {
     pub can_cut: bool,
     /// Added words the person can say were a retake after all.
     pub can_retake: bool,
+    /// A retake the chapter's own recording has more than one take of, which
+    /// can be a repetition meant to be there, or no retake at all.
+    pub repeated: bool,
     pub group: Option<usize>,
     /// Open divergences just like this one, itself included, which one
     /// decision can settle together.
@@ -640,6 +645,16 @@ fn editor(model: &Model, p: &Project, doc: &ScriptDoc) -> EditorView {
     }
     marks(&mut words, p, map, &owners);
     pauses(&mut words, p, &model.pauses);
+    if model.hear == Hear::Original {
+        // The original is the chapter's own recording, and a word the edit
+        // takes from a take is on it where the chapter read it, if it did.
+        for (w, word) in words.iter_mut().enumerate() {
+            if owners[w].is_some_and(|k| a.passes[k].take.is_some()) {
+                let own = a.passes.iter().rev().filter(|p| p.take.is_none()).find_map(|p| p.read(w));
+                word.span = own.map(|r| (r.start, r.end));
+            }
+        }
+    }
 
     // How many open divergences share each kind and words, counted once
     // rather than per issue, which on a long chapter would be quadratic.
@@ -670,6 +685,7 @@ fn editor(model: &Model, p: &Project, doc: &ScriptDoc) -> EditorView {
         why: x.why.clone(),
         can_cut: x.kind == Kind::Insertion,
         can_retake: x.kind == Kind::Insertion && x.class != Class::Disfluency,
+        repeated: false,
         group: None,
         alike: alike(x),
     };
@@ -695,6 +711,7 @@ fn editor(model: &Model, p: &Project, doc: &ScriptDoc) -> EditorView {
             why: g.notes.join(" "),
             can_cut: false,
             can_retake: false,
+            repeated: g.passes.iter().filter(|&&k| a.passes[k].take.is_none()).count() > 1,
             group: Some(k),
             alike: 1,
         });
@@ -720,11 +737,12 @@ fn editor(model: &Model, p: &Project, doc: &ScriptDoc) -> EditorView {
     let script_edits = a
         .divergences
         .iter()
-        .filter(|x| d.resolution(&x.id) == Resolution::AcceptRead)
+        .filter(|x| d.resolution(&x.id) == Resolution::AcceptRead && d.live(a, x, &owners))
         .count();
 
     EditorView {
         duration: a.duration,
+        take_starts: a.takes.iter().map(|t| t.start).collect(),
         edit_duration: map.duration(),
         hear: model.hear,
         map: map.placed.clone(),
@@ -952,8 +970,8 @@ fn take_folder(a: &Analysis, d: &edit::Decisions, doc: &ScriptDoc, map: &EditMap
                 reach: s.reach,
                 trimmed_start: s.trimmed_start,
                 trimmed_end: s.trimmed_end,
-                at: edit_time_near(map, s.start),
-                until: edit_time_near(map, s.end),
+                at: map.near(a, s.start),
+                until: map.near(a, s.end),
                 stretch: s.stretch,
             })
             .collect()
@@ -968,7 +986,7 @@ fn take_folder(a: &Analysis, d: &edit::Decisions, doc: &ScriptDoc, map: &EditMap
     let at = if at.is_finite() {
         at
     } else {
-        edit::group_region(a, g).map_or(0.0, |(s, _)| edit_time_near(map, s))
+        edit::group_region(a, g).map_or(0.0, |(s, _)| map.near(a, s))
     };
     TakeFolder {
         group: k,
@@ -1026,7 +1044,7 @@ pub(crate) fn edits(p: &Project, doc: &ScriptDoc) -> Vec<EditView> {
         let resolution = d.resolution(&x.id);
         let expected = || short(doc, x.from, x.to.max(x.from));
         // Recorded again since: the take is in the list instead.
-        if resolution == Resolution::KeepScript && !d.live(a, x, &owners) {
+        if matches!(resolution, Resolution::KeepScript | Resolution::AcceptRead) && !d.live(a, x, &owners) {
             continue;
         }
         let (kind, label) = match (resolution, x.kind) {

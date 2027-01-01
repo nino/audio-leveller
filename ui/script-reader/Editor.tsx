@@ -73,7 +73,7 @@ export function Editor({ view, editor, send }: Props) {
   // The cursor is kept as a time in the recording, so it stays on the same
   // word when the timeline switches between the edit and the original.
   const [cursorSource, setCursorSource] = useState(0);
-  const cursor = nearestOnAxis(axis, editor.map, cursorSource);
+  const cursor = nearestOnAxis(axis, editor.map, cursorSource, editor.takeStarts);
   const setCursor = useCallback((t: number) => setCursorSource(axis.toSource(t)), [axis]);
   const [selection, setSelection] = useState<Selection | null>(null);
   const [focusEdit, setFocusEdit] = useState<string | null>(null);
@@ -88,7 +88,7 @@ export function Editor({ view, editor, send }: Props) {
   // cursor into view on the other.
   useEffect(() => {
     setSelection(null);
-    revealAt(nearestOnAxis(axis, editor.map, cursorSource));
+    revealAt(nearestOnAxis(axis, editor.map, cursorSource, editor.takeStarts));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editor.hear]);
 
@@ -99,7 +99,7 @@ export function Editor({ view, editor, send }: Props) {
     // A retake opens out its takes in the timeline.
     const folder = selected.group != null ? editor.takes[selected.group] : undefined;
     const range = axis.edit && folder ? folderSpan(folder) : null;
-    const t = range ? range[0] : nearestOnAxis(axis, editor.map, selected.start);
+    const t = range ? range[0] : nearestOnAxis(axis, editor.map, selected.start, editor.takeStarts);
     setCursorSource(axis.toSource(t));
     revealAt(t, range?.[1]);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -116,7 +116,7 @@ export function Editor({ view, editor, send }: Props) {
   });
   const goToEdit = useStable((edit: EditView) => {
     setFocusEdit(edit.id);
-    const t = nearestOnAxis(axis, editor.map, edit.at);
+    const t = nearestOnAxis(axis, editor.map, edit.at, editor.takeStarts);
     setSelection(null);
     setCursor(t);
     revealAt(t);
@@ -216,8 +216,9 @@ export function Editor({ view, editor, send }: Props) {
           send({ kind: "step", delta: 1, openOnly: false });
           break;
         case "k":
-          if (group != null) send({ kind: "setGroupStatus", group, status: "rejected" });
-          else send({ kind: "step", delta: -1, openOnly: false });
+          if (group != null) {
+            if (selected?.repeated) send({ kind: "setGroupStatus", group, status: "rejected" });
+          } else send({ kind: "step", delta: -1, openOnly: false });
           break;
         case "ArrowUp":
           send({ kind: "step", delta: -1, openOnly: false });
@@ -242,7 +243,7 @@ export function Editor({ view, editor, send }: Props) {
           if (selected?.canRetake) send({ kind: "markRetake", id: selected.id });
           break;
         case "n":
-          if (group != null) send({ kind: "notRetake", group });
+          if (group != null && selected?.repeated) send({ kind: "notRetake", group });
           break;
         case "Escape":
           if (view.playing) send({ kind: "stop" });
@@ -1281,8 +1282,7 @@ interface Action {
 function actionsFor(issue: IssueView): Action[] {
   if (issue.kind === "retake" && issue.group != null) {
     const group = issue.group;
-    return [
-      { label: "Sounds right", key: "a", pressed: issue.status === "applied", input: { kind: "setGroupStatus", group, status: "applied" } },
+    const repeated: Action[] = [
       {
         label: "Keep every take",
         key: "k",
@@ -1291,6 +1291,10 @@ function actionsFor(issue: IssueView): Action[] {
         title: "A deliberate repetition: leave all the takes in",
       },
       { label: "Not a retake", key: "n", pressed: false, input: { kind: "notRetake", group }, title: "The words were read once; the later reading is added words" },
+    ];
+    return [
+      { label: "Sounds right", key: "a", pressed: issue.status === "applied", input: { kind: "setGroupStatus", group, status: "applied" } },
+      ...(issue.repeated ? repeated : []),
       rerecord(issue),
       said(issue),
     ];

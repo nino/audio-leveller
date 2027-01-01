@@ -981,3 +981,54 @@ fn a_suggestion_is_recorded_as_its_sentence_or_put_on_the_list() {
     assert!(matches!(m.update(Msg::ListTake), Some(Effect::Save(_))));
     assert_eq!(m.project().unwrap().decisions.pickups, [(0, 2)]);
 }
+
+#[test]
+fn words_a_take_did_not_read_stay_on_the_list() {
+    let mut m = story_open();
+    m.update(Msg::Pickup { from: 3, to: 10 });
+    let kept = record(&mut m, 3, 10);
+    let some = story(&[("the old cat sat", (3, 10))]);
+    let read = |w| some.analysis.passes.iter().any(|p| p.take.is_some() && p.reads(w));
+    assert!((3..7).all(read) && !(7..10).any(read));
+    m.update(back(&kept, some.clone()));
+    assert_eq!(m.project().unwrap().decisions.pickups, [(7, 10)]);
+    assert!(m.view().notice.unwrap().starts_with("3 of those words"));
+}
+
+#[test]
+fn a_take_read_after_a_wait_is_shown_as_what_it_did() {
+    let mut m = story_open();
+    let kept = record(&mut m, 4, 5);
+    let late = story(&[("......................................................... the old cat sat", (4, 5))]);
+    let take = late.analysis.passes.iter().find(|p| p.take.is_some()).unwrap();
+    assert!(take.start - late.recordings[0].at > 1.5, "{} {}", take.start, late.recordings[0].at);
+    m.update(back(&kept, late.clone()));
+    assert_eq!(m.view().editor.unwrap().selected, Some(late.analysis.groups[0].id.clone()));
+}
+
+#[test]
+fn the_original_has_only_the_chapters_own_recording_on_it() {
+    let mut m = story_open();
+    let kept = record(&mut m, 4, 5);
+    m.update(back(&kept, story(&[("the old cat sat", (4, 5))])));
+    let duration = m.project().unwrap().analysis.duration;
+    assert!(m.view().editor.unwrap().words[4].span.unwrap().0 > duration, "the edit has the take's");
+    m.update(Msg::Hear(Hear::Original));
+    let editor = m.view().editor.unwrap();
+    assert!(editor.words.iter().all(|w| w.span.is_some_and(|s| s.1 <= duration)));
+
+    // The one reading the chapter has of it cannot be called one reading.
+    let group = editor.issues.iter().find(|i| i.kind == "retake").unwrap();
+    assert!(!group.repeated);
+    assert_eq!(m.update(Msg::NotRetake(group.group.unwrap())), None);
+
+    // What a take misread is heard in the take, whichever is shown.
+    let mut m = story_open();
+    let kept = record(&mut m, 3, 10);
+    m.update(back(&kept, story(&[("the old cat sat town by the fire", (3, 10))])));
+    let a = &m.project().unwrap().analysis;
+    let wrong = a.divergences.iter().find(|d| d.start > a.duration).expect("town for down").id.clone();
+    m.update(Msg::Hear(Hear::Original));
+    let Some(Effect::Play(Playback::Range { start, end })) = m.update(Msg::PlayIssue(wrong)) else { panic!("plays") };
+    assert!(start < end, "{start}..{end}");
+}

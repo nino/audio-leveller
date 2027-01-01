@@ -129,13 +129,16 @@ export function axisOf(editor: Pick<EditorView, "hear" | "map" | "duration" | "e
 /**
  * A time in the recording on the axis, or where the axis carries on after
  * it when the edit removed it: where a cursor put on the original lands in
- * the edit.
+ * the edit. Carries on in the same recording: a take is later on the
+ * timeline than the whole chapter, whose end does not carry on in one. The
+ * original has no place for a take, so a cursor in one goes to its end.
  */
-export function nearestOnAxis(axis: Axis, map: Placed[], source: number): number {
+export function nearestOnAxis(axis: Axis, map: Placed[], source: number, takeStarts: number[]): number {
   const t = axis.toAxis(source);
-  if (t !== null) return t;
+  if (t !== null) return Math.min(t, axis.duration);
+  const until = takeStarts.find((s) => s > source) ?? Infinity;
   let best: Placed | null = null;
-  for (const p of map) if (p.start >= source && (!best || p.start < best.start)) best = p;
+  for (const p of map) if (p.start >= source && p.start < until && (!best || p.start < best.start)) best = p;
   return best ? best.at : axis.duration;
 }
 

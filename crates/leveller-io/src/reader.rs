@@ -55,6 +55,8 @@ pub enum ReaderError {
     Project(String),
     #[error("the script is empty")]
     NoScript,
+    #[error("its recording is longer than when its takes were recorded. Check the script again.")]
+    Longer,
 }
 
 /// A step of an analysis, for the progress line.
@@ -544,7 +546,7 @@ pub fn analyse_recording(
         None => saved(recording, script)?,
     };
     progress(Phase::Reading, 0.0);
-    let audio = ChapterAudio::read(recording, &kept.recordings)?;
+    let audio = ChapterAudio::read_clear(recording, &kept.recordings)?;
     let inputs = prepare(recording, &audio, script, transcriber, progress, true)?.ok_or(ReaderError::NoModel)?;
     let project = analyse_inputs(&inputs, kept.decisions)?;
     Ok((project, audio, inputs))
@@ -751,7 +753,7 @@ pub fn prepare(
         // The analysis is a timeline, so it ends where the recording does, to
         // the sample: the model's frames round it, and an edit that cut
         // nothing must still be the whole recording.
-        duration: audio.own as f64 / f64::from(audio.audio.signal.sample_rate()),
+        duration: audio.seconds(),
         memo: Memo::default(),
     };
     if audio.recordings().is_empty() {

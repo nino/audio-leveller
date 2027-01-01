@@ -102,6 +102,8 @@ export interface IssueView {
   canCut: boolean;
   /** Added words the person can say were a retake after all. */
   canRetake: boolean;
+  /** A retake the chapter's own recording has more than one take of. */
+  repeated: boolean;
   /** Open divergences just like this one, itself included. */
   alike: number;
   group: number | null;
@@ -229,6 +231,8 @@ export interface EditView {
 
 export interface EditorView {
   duration: number;
+  /** Where on the timeline after the recording each take starts. */
+  takeStarts: number[];
   editDuration: number;
   hear: Hear;
   map: Placed[];
