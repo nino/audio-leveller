@@ -1091,7 +1091,7 @@ function TakeSheet({ take, status, playing, send }: { take: TakeView; status: St
   const placing = take.stage === "placing";
   const record = () => {
     if (take.stage === "recording") send({ kind: "stopTake" });
-    else if (waiting && take.microphone) send({ kind: "startTake" });
+    else if ((waiting && take.microphone) || take.stage === "unplaced") send({ kind: "startTake" });
   };
   const cancel = () => send({ kind: "cancelTake" });
   // Captured, so that a button last clicked is not pressed again by the
@@ -1130,6 +1130,17 @@ function TakeSheet({ take, status, playing, send }: { take: TakeView; status: St
           <span className="spinner" /> {status.kind === "working" ? status.label : ""}
           {status.kind === "working" && status.fraction > 0 && <span className="dim figures">{Math.round(status.fraction * 100)}%</span>}
         </div>
+      ) : take.stage === "unplaced" ? (
+        <div className="said-row" onMouseDown={(e) => e.preventDefault()}>
+          <span className="status error">{take.problem}</span>
+          <span className="spacer" />
+          <button className="aqua-button small" onClick={cancel}>
+            Leave it out
+          </button>
+          <button className="aqua-button small primary" onClick={record}>
+            Try again <kbd>space</kbd>
+          </button>
+        </div>
       ) : (
         <div className="said-row" onMouseDown={(e) => e.preventDefault()}>
           <button
@@ -1159,7 +1170,7 @@ function TakeSheet({ take, status, playing, send }: { take: TakeView; status: St
           </button>
         </div>
       )}
-      {take.problem && <p className="status error">{take.problem}</p>}
+      {take.problem && take.stage !== "unplaced" && <p className="status error">{take.problem}</p>}
     </div>
   );
 }

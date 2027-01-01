@@ -156,7 +156,8 @@ pub struct TakeView {
     pub text: String,
     pub after: String,
     /// "waiting", "recording", "finishing" while it is written to the disk,
-    /// or "placing" while it is listened to and put in the chapter.
+    /// "placing" while it is listened to and put in the chapter, or
+    /// "unplaced" when that could not be done.
     pub stage: &'static str,
     pub microphone: Option<String>,
     pub problem: Option<String>,
@@ -813,6 +814,7 @@ fn editor(model: &Model, p: &Project, doc: &ScriptDoc) -> EditorView {
                     TakeStage::Waiting => "waiting",
                     TakeStage::Recording => "recording",
                     TakeStage::Finishing => "finishing",
+                    TakeStage::Unplaced => "unplaced",
                 })
             }),
             None => model.placing().map(|wanted| take(wanted, "placing")),

@@ -19,6 +19,7 @@
 //!   dynamic program over script positions (see [`suggest`]).
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
@@ -339,9 +340,9 @@ impl Overrides {
         out
     }
 
-    /// These with every moment from `from` on put `by` seconds later.
-    pub(crate) fn moved(&self, from: f64, by: f64) -> Self {
-        let later = |t: f64| if t >= from { t + by } else { t };
+    /// These with every moment in `when` put `by` seconds later.
+    pub(crate) fn moved(&self, when: &Range<f64>, by: f64) -> Self {
+        let later = |t: f64| if when.contains(&t) { t + by } else { t };
         Self {
             retakes: self.retakes.iter().map(|&t| later(t)).collect(),
             not_retakes: self.not_retakes.iter().map(|&(a, b)| (later(a), later(b))).collect(),
@@ -505,21 +506,25 @@ impl Analysis {
     ///
     /// Not the one after the last word read: a stray "the end", or a remark
     /// about tomorrow, can be taken for the last line of a chapter that is
-    /// half read. What is left is where hardly anything was.
+    /// half read. Nor the first that was not: a word left out on page one is
+    /// not where the reading stopped. It is where the most was read before
+    /// and the least after, a word read weighing as much as several not.
     pub fn read_until(&self, words: usize) -> Option<usize> {
+        const READ: i64 = 4;
         let mut read = vec![false; words];
         for r in self.passes.iter().filter(|p| p.take.is_none()).flat_map(|p| &p.words) {
-            read[r.word] = true;
-        }
-        let (mut until, mut strays) = (None, 0);
-        for w in (0..words).rev() {
-            strays += usize::from(read[w]);
-            let begins = !read[w] && (w == 0 || read[w - 1]);
-            if begins && strays * 20 <= words - w {
-                until = Some(w);
+            if let Some(read) = read.get_mut(r.word) {
+                *read = true;
             }
         }
-        until
+        let (mut until, mut most, mut so_far) = (0, 0, 0);
+        for (w, read) in read.iter().enumerate() {
+            so_far += if *read { READ } else { -1 };
+            if so_far > most {
+                (until, most) = (w + 1, so_far);
+            }
+        }
+        (until < words).then_some(until)
     }
 
     /// Where the timeline ends, takes and all.
@@ -1921,6 +1926,10 @@ mod tests {
         // And in a take it is not the chapter's reading at all.
         stray.passes[1].take = Some(0);
         assert_eq!(stray.read_until(90), Some(40));
+        // Nor is a word left out near the start where it stopped.
+        let mut skipped = a.clone();
+        skipped.passes[0].words.retain(|r| r.word != 3);
+        assert_eq!(skipped.read_until(90), Some(40));
         // A page missed in the middle is not where the reading stopped.
         let mut missed = a.clone();
         pass.words = a.passes[0].words.clone();

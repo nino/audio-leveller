@@ -1239,10 +1239,23 @@ fn a_session_with_none_of_the_script_in_it_is_left_out() {
     // Nor is there anything in one that could not be listened to.
     m.update(Msg::AskOn);
     let more = sittings(&[first, "then the rain came"], &[]);
-    read_on(&mut m, &more.parts.sessions[1]);
+    let kept = read_on(&mut m, &more.parts.sessions[1]);
+    assert_eq!(m.update(Msg::PlayFrom(0.0)), None, "its audio is not the edit's any more");
     assert_eq!(m.update(Msg::Analysed(Err("stopped".into()))), None);
-    assert_eq!(m.view().notice.as_deref(), Some("The recording could not be put in: stopped"));
     assert_eq!(m.project(), Some(&before));
+    // But it was read, and can be put in once that works.
+    let sheet = m.view().editor.unwrap().take.unwrap();
+    assert_eq!((sheet.stage, sheet.problem.as_deref()), ("unplaced", Some("The recording could not be put in: stopped")));
+    assert!(m.holds_a_recording() && m.microphone() == Microphone::Off);
+    let Some(Effect::Analyse { kept: Some(again), .. }) = m.update(Msg::StartTake) else { panic!("tried again") };
+    assert_eq!(*again, kept);
+    m.update(Msg::Analysed(Err("stopped".into())));
+    m.update(Msg::CancelTake);
+    assert!(!m.holds_a_recording() && m.view().editor.unwrap().take.is_none());
+    m.update(Msg::AskOn);
+    let kept = read_on(&mut m, &more.parts.sessions[1]);
+    m.update(back(&kept, more));
+    assert!(!m.view().editor.unwrap().unfinished);
 }
 
 #[test]

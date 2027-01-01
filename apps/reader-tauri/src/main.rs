@@ -300,6 +300,17 @@ fn open_settings(app: &AppHandle) {
 }
 
 const SETTINGS: &str = "settings";
+const QUIT: &str = "quit";
+
+/// Whether the app may close. Not with a recording that is not in its chapter
+/// yet, which would be lost to it; that is said.
+fn may_close(app: &AppHandle) -> bool {
+    let holds = app.state::<Shell>().model.lock().expect("the model lock").holds_a_recording();
+    if holds {
+        publish(app, Msg::Notice("What was recorded is not in the chapter yet.".into()));
+    }
+    !holds
+}
 
 /// The platform's standard menus, with Settings… in the application menu
 /// where every Mac app has it, on ⌘,.
@@ -311,6 +322,13 @@ fn menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
         // After About and before Services, as AppKit lays it out.
         application.insert(&PredefinedMenuItem::separator(app)?, 1)?;
         application.insert(&settings, 2)?;
+        // The system's own Quit ends the app without asking it, in the middle
+        // of a recording too.
+        #[cfg(target_os = "macos")]
+        if let Some(MenuItemKind::Predefined(_)) = application.items()?.last() {
+            application.remove_at(application.items()?.len() - 1)?;
+            application.append(&MenuItem::with_id(app, QUIT, format!("Quit {}", app.package_info().name), true, Some("CmdOrCtrl+Q"))?)?;
+        }
     }
     Ok(menu)
 }
@@ -418,7 +436,12 @@ fn open(app: &AppHandle, path: PathBuf) {
     let app = app.clone();
     std::thread::spawn(move || match ChapterAudio::read(&path, &parts) {
         Ok(audio) => {
+            let missing: Vec<&str> = audio.missing().map(|(file, ..)| file).collect();
+            let notice = (!missing.is_empty()).then(|| format!("{} could not be read. What was read in it is silent.", missing.join(", ")));
             hold(&app, path.clone(), audio);
+            if let Some(notice) = notice {
+                publish(&app, Msg::Notice(notice));
+            }
             get_ready(&app, &path);
         }
         // A take that is gone is not played as silence: the chapter stays
@@ -822,6 +845,12 @@ fn write_outputs(
         Some(audio) => audio,
         None => Arc::new(ChapterAudio::read(&recording, &project.parts).map_err(|e| e.to_string())?),
     };
+    // Silence in the middle of a chapter is not something to find out from a
+    // listener.
+    let pieces = project.decisions.pieces(&project.analysis);
+    if let Some((file, ..)) = audio.missing().find(|&(_, from, to)| pieces.iter().any(|p| p.start < to && p.end > from)) {
+        return Err(format!("{file} could not be read, and words in the edit are from it."));
+    }
     let edited = reader::write_edit(&recording, &audio.audio, project).map_err(|e| e.to_string())?;
     if !level {
         return Ok((edited, None));
@@ -999,6 +1028,8 @@ fn main() {
         .on_menu_event(|app, event| {
             if event.id() == SETTINGS {
                 open_settings(app);
+            } else if event.id() == QUIT && may_close(app) {
+                app.exit(0);
             }
         })
         .on_window_event(|window, event| {
@@ -1029,10 +1060,8 @@ fn main() {
                 }
                 WindowEvent::DragDrop(DragDropEvent::Leave) => publish(app, Msg::DragOver(false)),
                 WindowEvent::CloseRequested { api, .. } => {
-                    let holds = app.state::<Shell>().model.lock().expect("the model lock").holds_a_recording();
-                    if holds {
+                    if !may_close(app) {
                         api.prevent_close();
-                        publish(app, Msg::Notice("What was recorded is not in the chapter yet.".into()));
                     }
                 }
                 WindowEvent::Focused(active) => {

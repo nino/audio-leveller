@@ -7,6 +7,7 @@
 //! and [`crate::render`] is what cuts them.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
@@ -1071,11 +1072,12 @@ impl Decisions {
         Self { groups, resolutions, ..self.clone() }
     }
 
-    /// These with every moment from `from` on put `by` seconds later, for
-    /// takes that were moved on the timeline: a cut made in one goes with it.
+    /// These with every moment in `when` put `by` seconds later, for what was
+    /// recorded there and is somewhere else on the timeline now: a cut made in
+    /// a take goes with it.
     #[must_use]
-    pub fn moved(&self, from: f64, by: f64) -> Self {
-        let later = |t: f64| if t >= from { t + by } else { t };
+    pub fn moved(&self, when: &Range<f64>, by: f64) -> Self {
+        let later = |t: f64| if when.contains(&t) { t + by } else { t };
         let both = |(a, b): (f64, f64)| (later(a), later(b));
         // A divergence is named by where it is, in hundredths of a second.
         let named = |id: &String| {
@@ -1089,7 +1091,7 @@ impl Decisions {
         Self {
             resolutions: self.resolutions.iter().map(|(id, r)| (named(id).unwrap_or_else(|| id.clone()), *r)).collect(),
             groups: self.groups.iter().map(|(id, d)| (id.clone(), GroupDecision { trims: trims(d), ..d.clone() })).collect(),
-            overrides: self.overrides.moved(from, by),
+            overrides: self.overrides.moved(when, by),
             cuts: self.cuts.iter().copied().map(both).collect(),
             pickups: self.pickups.clone(),
             shortened: self
@@ -1846,7 +1848,7 @@ mod tests {
         let at = placed.divergences.iter().position(|x| x.id == misread.id).unwrap();
         placed.divergences[at].id = "sub-4-placed-anew".into();
         placed.passes[1].start += 0.02;
-        let carried = d.moved(old.takes[0].start, by).carried(&old, &placed, by);
+        let carried = d.moved(&(old.takes[0].start..f64::INFINITY), by).carried(&old, &placed, by);
         assert_eq!(carried.owner(&placed.groups[0]), d.owner(g));
         assert_eq!(carried.resolution("sub-4-placed-anew"), Resolution::Ignore);
         assert_eq!(carried.resolutions.len(), 1);
@@ -1984,7 +1986,7 @@ mod tests {
         d.cut(1.0, 1.2);
         d.resolutions.insert(format!("ins-4-{:.0}", at * 100.0), Resolution::Cut);
         d.resolutions.insert("sub-4-80".into(), Resolution::Ignore);
-        let moved = d.moved(with.takes[0].start, 30.0);
+        let moved = d.moved(&(with.takes[0].start..f64::INFINITY), 30.0);
         assert_eq!(moved.cuts, [(1.0, 1.2), (at + 30.0, at + 0.2 + 30.0)]);
         assert_eq!((moved.added[0].at, moved.added[0].tone), (at + 30.0, (0.0, 0.3)));
         assert!(moved.resolutions.contains_key("sub-4-80"));

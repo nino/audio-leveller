@@ -215,9 +215,14 @@ pub fn recording_for(dir: &Path) -> Option<PathBuf> {
     #[derive(Deserialize)]
     struct Named {
         recording: String,
+        #[serde(default)]
+        scripted: bool,
     }
     let named: Named = serde_json::from_str(&text).ok()?;
-    Some(dir.parent()?.join(named.recording))
+    // One that began as a script is the folder and nothing else, which can be
+    // called something else since.
+    let name = if named.scripted { format!("{}.wav", dir.file_stem()?.to_string_lossy()) } else { named.recording };
+    Some(dir.parent()?.join(name))
 }
 
 /// A chapter opened before, newest first in the list.
@@ -547,6 +552,20 @@ impl Kept {
         on
     }
 
+    /// This for a chapter that is `seconds` long now because the recording it
+    /// was opened from is another one: its sessions are somewhere else, and
+    /// what was done in them goes with them.
+    fn reopened(self, seconds: f64) -> Self {
+        let length = laid(0.0, &self.parts.sessions).last().map_or(0.0, |span| span.end as f64 * FRAME_SEC);
+        let (ended, by) = (self.duration, seconds - self.duration);
+        let mut now = self.clear_of(seconds);
+        if length > 0.0 && by.abs() > 1e-6 {
+            // The takes are past these by now, if they were not before.
+            now.decisions = now.decisions.moved(&(ended - length - 1e-6..first_take(ended)), by);
+        }
+        now
+    }
+
     /// This for a recording of the chapter's own that is `seconds` long now.
     ///
     /// A longer one may reach over its takes, and over where takes were that
@@ -556,7 +575,7 @@ impl Kept {
     fn clear_of(mut self, seconds: f64) -> Self {
         let by = takes_moved(self.duration, seconds);
         if by > 0.0 {
-            self.decisions = self.decisions.moved(first_take(self.duration), by);
+            self.decisions = self.decisions.moved(&(first_take(self.duration)..f64::INFINITY), by);
             self.parts.recordings.iter_mut().for_each(|r| r.at += by);
         }
         Self { duration: seconds, ..self }
@@ -597,8 +616,8 @@ pub fn analyse_recording(
     };
     progress(Phase::Reading, 0.0);
     let mut audio = ChapterAudio::read(recording, &Parts { recordings: Vec::new(), ..kept.parts.clone() })?;
-    let kept = kept.clear_of(audio.seconds());
-    audio.set_parts(recording, &audio.beside(kept.parts))?;
+    let kept = kept.reopened(audio.seconds());
+    audio.put(recording, &audio.beside(kept.parts), true)?;
     let inputs = prepare(recording, &audio, script, transcriber, progress, true)?.ok_or(ReaderError::NoModel)?;
     let project = analyse_inputs(&inputs, kept.decisions)?;
     Ok((project, audio, inputs))
@@ -1226,6 +1245,11 @@ mod tests {
         let analysed = |kept: Option<Kept>| analyse_recording(&wav, script, kept, &WAV2VEC2_READING, &|_, _| {}).unwrap();
         let (empty, audio, inputs) = analysed(Some(scripted));
         assert!(!wav.exists() && recording_for(&project_dir(&wav)) == Some(wav.clone()));
+        // The folder is all there is of it, whatever it is called now.
+        let renamed = wav.with_file_name("Chapter 3.reader");
+        std::fs::rename(project_dir(&wav), &renamed).unwrap();
+        assert_eq!(recording_for(&renamed), Some(wav.with_file_name("Chapter 3.wav")));
+        std::fs::rename(&renamed, project_dir(&wav)).unwrap();
         assert_eq!((empty.analysis.duration, empty.analysis.unread.as_slice()), (0.0, &[(0, 12)][..]));
         assert!(empty.decisions.pieces(&empty.analysis).iter().all(|p| p.end <= p.start), "nothing to play");
 
@@ -1285,6 +1309,20 @@ mod tests {
         assert_eq!(both.analysis.passes.len(), 1, "read on, without going back");
         assert_eq!(whole.own(), whole.audio.signal.len());
         assert_eq!(std::fs::read(&wav).unwrap(), before);
+    }
+
+    #[test]
+    fn what_was_done_in_a_session_goes_with_it_when_another_recording_is_opened() {
+        let session = Session { file: "take-001.wav".into(), from: 0.0, to: 10.0, level: Default::default() };
+        let decisions = Decisions { cuts: vec![(5.0, 5.5), (62.0, 62.5), (73.0, 73.5)], ..Decisions::default() };
+        let parts = Parts { sessions: vec![session], ..Parts::default() };
+        let kept = Kept { decisions, parts, duration: 70.0 };
+        let cuts = |seconds: f64| kept.clone().reopened(seconds).decisions.cuts;
+        assert_eq!(cuts(70.0), kept.decisions.cuts);
+        // The chapter's own stays where it was, and a take is after it all.
+        assert_eq!(cuts(75.0), [(5.0, 5.5), (67.0, 67.5), (78.0, 78.5)]);
+        assert_eq!(cuts(150.0), [(5.0, 5.5), (142.0, 142.5), (153.0, 153.5)]);
+        assert_eq!(cuts(65.0), [(5.0, 5.5), (57.0, 57.5), (73.0, 73.5)]);
     }
 
     #[test]

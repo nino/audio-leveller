@@ -212,6 +212,9 @@ pub enum TakeStage {
     Recording,
     /// Stopped, and being written.
     Finishing,
+    /// Written, but it could not be put in the chapter: that can be tried
+    /// again, and minutes of reading are not to be done again for want of it.
+    Unplaced,
 }
 
 /// What the shell's microphone should be doing. A state rather than an
@@ -555,6 +558,8 @@ pub struct Model {
     /// what the transcript heard there, to start from.
     said: Option<SaidDraft>,
     take: Option<TakeDraft>,
+    /// The session last recorded, until it is in the chapter.
+    unplaced: Option<Taken>,
     hidden: BTreeSet<Class>,
     undo: Vec<Kept>,
     redo: Vec<Kept>,
@@ -597,6 +602,7 @@ impl Model {
             focus_at: None,
             said: None,
             take: None,
+            unplaced: None,
             hidden: default_hidden(),
             undo: Vec::new(),
             redo: Vec::new(),
@@ -630,6 +636,7 @@ impl Model {
                 TakeStage::Waiting => Microphone::Listening,
                 TakeStage::Recording => Microphone::Recording(recording.clone()),
                 TakeStage::Finishing => Microphone::Finishing,
+                TakeStage::Unplaced => Microphone::Off,
             },
             _ => Microphone::Off,
         }
@@ -729,7 +736,20 @@ impl Model {
             self.take = None;
         }
         // Nothing plays into a take.
-        effect.filter(|e| !(matches!(e, Effect::Play(_)) && self.recording_take()))
+        effect.filter(|e| !(matches!(e, Effect::Play(_)) && (self.recording_take() || self.moving())))
+    }
+
+    /// The chapter is being analysed with other sessions than it has, and so
+    /// with its takes elsewhere: the shell has the audio that will go with
+    /// that, and not the one the edit still shows.
+    fn moving(&self) -> bool {
+        let sessions = self.project.as_ref().map(|p| &p.parts.sessions);
+        self.analysing()
+            && match &self.pending {
+                Some(Pending::History { to, .. }) => sessions != Some(&to.parts.sessions),
+                Some(Pending::Changed { taken, .. }) => matches!(taken, Some(Wanted::On { .. })),
+                _ => false,
+            }
     }
 
     fn apply(&mut self, msg: Msg) -> Option<Effect> {
@@ -848,14 +868,16 @@ impl Model {
                 }
                 let pending = self.pending.take();
                 match result {
-                    Ok(project) => self.analysed(*project, pending),
+                    Ok(project) => {
+                        self.unplaced = None;
+                        self.analysed(*project, pending)
+                    }
                     Err(message) => {
                         self.focus_at = None;
                         if self.screen == Screen::Editor {
                             // Only the setup screen draws the status.
                             self.notice = Some(match pending {
                                 Some(Pending::Changed { taken: Some(Wanted::Again { .. }), .. }) => format!("The take could not be put in: {message}"),
-                                Some(Pending::Changed { taken: Some(Wanted::On { .. }), .. }) => format!("The recording could not be put in: {message}"),
                                 _ => format!("That could not be done: {message}"),
                             });
                         }
@@ -868,6 +890,11 @@ impl Model {
                             Some(Pending::Changed { taken: Some(Wanted::Again { from, to, .. }), .. }) => {
                                 self.status = Status::Failed(message);
                                 return self.keep_to_record(from, to);
+                            }
+                            Some(Pending::Changed { taken: Some(wanted @ Wanted::On { .. }), .. }) => {
+                                self.notice = None;
+                                let problem = Some(format!("The recording could not be put in: {message}"));
+                                self.take = Some(TakeDraft { wanted, stage: TakeStage::Unplaced, microphone: None, problem });
                             }
                             // There is no chapter of that name.
                             Some(Pending::Begun) => self.recording = None,
@@ -1278,6 +1305,10 @@ impl Model {
                 self.ask(Wanted::On { from })
             }
             Msg::StartTake => {
+                if self.take.as_ref().is_some_and(|t| t.stage == TakeStage::Unplaced) {
+                    let taken = self.unplaced.take()?;
+                    return self.taken(Ok(taken));
+                }
                 // An export still writing holds the analysis the take will need.
                 if self.is_working() {
                     return None;
@@ -1292,14 +1323,14 @@ impl Model {
                 None
             }
             Msg::CancelTake => {
-                // Minutes of reading are not thrown away by one key: they can
-                // be undone once they are in the chapter.
-                if self.take.as_ref().is_some_and(|t| matches!(t.wanted, Wanted::On { .. })) && self.recording_take() {
-                    return self.apply(Msg::StopTake);
-                }
-                // Once stopped it is being written, and arrives in a moment.
-                if self.take.as_ref().is_some_and(|t| t.stage != TakeStage::Finishing) {
-                    self.take = None;
+                let take = self.take.as_ref()?;
+                match take.stage {
+                    // Minutes of reading are not thrown away by one key: they
+                    // can be undone once they are in the chapter.
+                    TakeStage::Recording if matches!(take.wanted, Wanted::On { .. }) => return self.apply(Msg::StopTake),
+                    // It is being written, and arrives in a moment.
+                    TakeStage::Finishing => {}
+                    _ => (self.take, self.unplaced) = (None, None),
                 }
                 None
             }
@@ -1556,7 +1587,7 @@ impl Model {
                 return None;
             }
         };
-        self.notice = taken.cut_short.map(|why| format!("The recording stopped early: {why}"));
+        self.notice = taken.cut_short.as_ref().map(|why| format!("The recording stopped early: {why}"));
         if taken.seconds < SHORTEST_TAKE_SEC || taken.spoken.1 - taken.spoken.0 < SHORTEST_TAKE_SEC {
             self.notice.get_or_insert("That was too short to hear anything in.".into());
             return None;
@@ -1564,6 +1595,9 @@ impl Model {
         let project = self.project.as_ref()?;
         let before = Kept::of(project);
         let mut kept = before.clone();
+        if matches!(draft.wanted, Wanted::On { .. }) {
+            self.unplaced = Some(taken.clone());
+        }
         let Taken { file, seconds, level, .. } = taken;
         // A session begins with no suggestion: it is the rest of the chapter,
         // not the answer to something.

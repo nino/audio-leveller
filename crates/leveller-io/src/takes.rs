@@ -193,7 +193,8 @@ impl Reading {
     /// What a session is to sound like: the end of what has been read, which
     /// it goes on from. Nothing, of a chapter with nothing read.
     pub fn before(analysis: &Analysis) -> Self {
-        let last = own_reads(analysis, 0, usize::MAX).map(|(_, words)| words.1).max().unwrap_or(0);
+        let words = own_reads(analysis, 0, usize::MAX).map(|(_, words)| words.1).max().unwrap_or(0);
+        let last = analysis.read_until(words).unwrap_or(words);
         let around = own_reads(analysis, last.saturating_sub(LAST_WORDS), last).map(|(span, _)| span).collect();
         Self { words: Vec::new(), around }
     }
@@ -344,6 +345,8 @@ pub struct ChapterAudio {
     /// And how many are the chapter's own: that and the sessions.
     own: usize,
     parts: Parts,
+    /// The sessions whose files could not be read, which are silent in it.
+    missing: Vec<Session>,
 }
 
 /// A stretch of a file of its own, where the chapter's audio has it.
@@ -364,6 +367,10 @@ struct Clip {
 const EMPTY_RATE: u32 = 48_000;
 
 impl ChapterAudio {
+    /// A chapter as it is on the disk. A session whose file is gone is silent
+    /// in it, so that the rest can still be worked on and what was read in it
+    /// read again: a take can be taken out of the chapter, but a session is
+    /// what the ones after it follow.
     pub fn read(recording: &Path, parts: &Parts) -> Result<Self, ReaderError> {
         let audio = if parts.scripted {
             Audio { signal: Signal::mono(EMPTY_RATE, Vec::new()), bit_depth: TAKE_BITS, format: SampleFormat::Int }
@@ -371,9 +378,17 @@ impl ChapterAudio {
             read_recording(recording)?
         };
         let opened = audio.signal.len();
-        let mut chapter = Self { audio, opened, own: opened, parts: Parts { scripted: parts.scripted, ..Parts::default() } };
-        chapter.set_parts(recording, parts)?;
+        let mut chapter = Self { audio, opened, own: opened, parts: Parts { scripted: parts.scripted, ..Parts::default() }, missing: Vec::new() };
+        chapter.put(recording, parts, true)?;
         Ok(chapter)
+    }
+
+    /// The sessions that are silent in it, and the seconds of the chapter
+    /// each has.
+    pub fn missing(&self) -> impl Iterator<Item = (&str, f64, f64)> {
+        let spans = laid(self.opened_seconds(), &self.parts.sessions);
+        let silent = self.parts.sessions.iter().zip(spans).filter(|(s, _)| self.missing.contains(s));
+        silent.map(|(s, span)| (s.file.as_str(), span.start as f64 * FRAME_SEC, span.end as f64 * FRAME_SEC))
     }
 
     /// How many samples of it are the chapter's own recording, which comes
@@ -457,6 +472,12 @@ impl ChapterAudio {
     /// Hold these after the opened recording, reading only what is not held
     /// already. When one cannot be read nothing changes.
     pub fn set_parts(&mut self, recording: &Path, parts: &Parts) -> Result<(), ReaderError> {
+        self.put(recording, parts, false)
+    }
+
+    /// [`Self::set_parts`], where a session may be `silent` if it cannot be
+    /// read and another can.
+    pub(crate) fn put(&mut self, recording: &Path, parts: &Parts, silent: bool) -> Result<(), ReaderError> {
         let (held, clips) = (self.clips(&self.parts), self.clips(parts));
         let sessions = parts.sessions.len();
         let own_seconds = clips[..sessions].last().map_or(self.opened_seconds(), |c| c.end);
@@ -464,14 +485,31 @@ impl ChapterAudio {
             return Err(ReaderError::Longer);
         }
         let kept = held.iter().zip(&clips).take_while(|(a, b)| a == b).count();
-        let added = clips[kept..]
-            .iter()
-            .map(|c| read_recording(&takes_dir(recording).join(&c.file)).map(|audio| audio.signal))
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut added = Vec::new();
+        let mut unread = None;
+        for (i, clip) in clips.iter().enumerate().skip(kept) {
+            match read_recording(&takes_dir(recording).join(&clip.file)) {
+                Ok(audio) => added.push(Some(audio.signal)),
+                Err(e) if silent && i < sessions => {
+                    added.push(None);
+                    unread.get_or_insert(e);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        // With nothing at all to hear it is not a chapter with a gap in it.
+        if let Some(e) = unread
+            && self.opened == 0
+            && added.iter().all(Option::is_none)
+        {
+            return Err(e);
+        }
+        let mut missing: Vec<Session> = self.missing.iter().filter(|s| parts.sessions[..kept.min(sessions)].contains(s)).cloned().collect();
+        missing.extend(added.iter().zip(&parts.sessions[kept.min(sessions)..]).filter(|(file, _)| file.is_none()).map(|(_, s)| s.clone()));
         let signal = std::mem::replace(&mut self.audio.signal, Signal::new(EMPTY_RATE, Vec::new()));
         // Nothing is in the chapter to say what it is in but the first of
         // these.
-        let rate = match added.first() {
+        let rate = match added.iter().flatten().next() {
             Some(first) if self.opened == 0 && kept == 0 => first.sample_rate(),
             _ => signal.sample_rate(),
         };
@@ -483,6 +521,7 @@ impl ChapterAudio {
         for (clip, file) in clips[kept..].iter().zip(added) {
             // Recorded with whatever microphone was to hand: one voice, which
             // every channel of the chapter gets.
+            let file = file.unwrap_or_else(|| Signal::mono(rate, Vec::new()));
             let mut mono = file.to_mono();
             let from = ((clip.from * f64::from(file.sample_rate())).round() as usize).min(mono.len());
             mono.drain(..from);
@@ -512,6 +551,7 @@ impl ChapterAudio {
         self.own = if sessions == 0 { self.opened } else { sample(own_seconds) };
         self.audio.signal = Signal::new(rate, channels);
         self.parts = parts.clone();
+        self.missing = missing;
         Ok(())
     }
 
@@ -667,7 +707,7 @@ mod tests {
     fn chapter(channels: Vec<Vec<f32>>) -> ChapterAudio {
         let signal = Signal::new(44_100, channels);
         let own = signal.len();
-        ChapterAudio { opened: own, own, audio: Audio { signal, bit_depth: 24, format: SampleFormat::Int }, parts: Parts::default() }
+        ChapterAudio { opened: own, own, audio: Audio { signal, bit_depth: 24, format: SampleFormat::Int }, parts: Parts::default(), missing: Vec::new() }
     }
 
     fn taken(recordings: &[Recorded]) -> Parts {
@@ -808,6 +848,7 @@ mod tests {
         assert!(matches!(ChapterAudio::read(&wav, &taken(&[one, two])), Err(ReaderError::Longer)));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
     #[test]
     fn sessions_follow_each_other_and_the_takes_follow_them() {
         let dir = scratch("sessions");
@@ -853,6 +894,38 @@ mod tests {
         assert_eq!(chapter.own(), 51 * 882 + 2 * 44_100);
         assert_eq!(laid(chapter.opened_seconds(), &on.sessions), [51..101, 101..151]);
         assert_eq!(chapter.model_input_of(&(51..101)).len(), 50 * FRAME_SAMPLES);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_session_whose_file_is_gone_is_silent_and_the_rest_is_there() {
+        let dir = scratch("gone");
+        let wav = dir.join("chapter.wav");
+        std::fs::create_dir_all(takes_dir(&wav)).unwrap();
+        let session = |k: usize| Session { file: format!("take-{k:03}.wav"), from: 0.0, to: 1.0, level: Matched::default() };
+        for k in 1..4 {
+            write(&takes_dir(&wav).join(format!("take-{k:03}.wav")), 44_100, vec![vec![0.5; 44_100]]);
+        }
+        let parts = Parts { scripted: true, sessions: vec![session(1), session(2)], recordings: Vec::new() };
+        let gone = |k: usize| std::fs::remove_file(takes_dir(&wav).join(format!("take-{k:03}.wav"))).unwrap();
+        let level = |c: &ChapterAudio, seconds: f64| c.audio.signal.channel(0)[(seconds * 44_100.0) as usize];
+        assert_eq!(ChapterAudio::read(&wav, &parts).unwrap().missing().count(), 0);
+
+        gone(1);
+        let mut chapter = ChapterAudio::read(&wav, &parts).unwrap();
+        assert_eq!(chapter.missing().collect::<Vec<_>>(), [("take-001.wav", 0.0, 1.0)]);
+        assert_eq!((chapter.audio.signal.sample_rate(), chapter.own()), (44_100, 88_200));
+        assert!(level(&chapter, 0.5) == 0.0 && level(&chapter, 1.5) > 0.4);
+        // It can be read on from, and is as silent then.
+        let on = Parts { sessions: vec![session(1), session(2), session(3)], ..parts.clone() };
+        chapter.set_parts(&wav, &on).unwrap();
+        assert_eq!((chapter.missing().count(), chapter.own()), (1, 3 * 44_100));
+        assert!(level(&chapter, 2.5) > 0.4);
+        // One that was only just recorded is not to be silent unsaid.
+        assert!(chapter.set_parts(&wav, &Parts { sessions: vec![session(4)], ..parts.clone() }).is_err());
+        assert!(chapter.holds(&on));
+        gone(2);
+        assert!(ChapterAudio::read(&wav, &parts).is_err(), "there is nothing left of it");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
