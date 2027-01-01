@@ -9,8 +9,8 @@
  * it was. Any stretch can be cut; what the analysis noticed is a list of
  * suggestions, not a list of chores.
  *
- * Keys: space play or stop, ← → word by word, ⌫ cut the selection, p send it
- * to the re-record list, w say what was said there (or at a suggestion), o hear the original or the edit, ⌘Z ⇧⌘Z undo and redo,
+ * Keys: space play or stop, ← → word by word, ⌫ cut the selection, p record
+ * it again, w say what was said there (or at a suggestion), o hear the original or the edit, ⌘Z ⇧⌘Z undo and redo,
  * ⇥ ⇧⇥ next and previous open suggestion, j k next and previous suggestion,
  * and on a suggestion a, s, i, x, k, r, n as its buttons say.
  */
@@ -21,10 +21,13 @@ import {
   type EditorView,
   type EditView,
   type IssueView,
+  type Meter,
   type PauseSettings,
   type PauseView,
   type Resolution,
   type SaidView,
+  type StatusView,
+  type TakeView,
   type View,
   type WordView,
 } from "./ipc";
@@ -71,7 +74,7 @@ export function Editor({ view, editor, send }: Props) {
   // The cursor is kept as a time in the recording, so it stays on the same
   // word when the timeline switches between the edit and the original.
   const [cursorSource, setCursorSource] = useState(0);
-  const cursor = nearestOnAxis(axis, editor.map, cursorSource);
+  const cursor = nearestOnAxis(axis, editor.map, cursorSource, editor.takeStarts);
   const setCursor = useCallback((t: number) => setCursorSource(axis.toSource(t)), [axis]);
   const [selection, setSelection] = useState<Selection | null>(null);
   const [focusEdit, setFocusEdit] = useState<string | null>(null);
@@ -86,9 +89,14 @@ export function Editor({ view, editor, send }: Props) {
   // cursor into view on the other.
   useEffect(() => {
     setSelection(null);
-    revealAt(nearestOnAxis(axis, editor.map, cursorSource));
+    revealAt(nearestOnAxis(axis, editor.map, cursorSource, editor.takeStarts));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editor.hear]);
+
+  // A take, put in or taken out, moves everything after it in the edit, and
+  // the words selected to record it are somewhere else now.
+  const takeStarts = editor.takeStarts.join();
+  useEffect(() => setSelection(null), [takeStarts]);
 
   const selected = editor.issues.find((i) => i.id === editor.selected) ?? null;
   // Choosing a suggestion moves the cursor to it, so space plays it.
@@ -97,7 +105,7 @@ export function Editor({ view, editor, send }: Props) {
     // A retake opens out its takes in the timeline.
     const folder = selected.group != null ? editor.takes[selected.group] : undefined;
     const range = axis.edit && folder ? folderSpan(folder) : null;
-    const t = range ? range[0] : nearestOnAxis(axis, editor.map, selected.start);
+    const t = range ? range[0] : nearestOnAxis(axis, editor.map, selected.start, editor.takeStarts);
     setCursorSource(axis.toSource(t));
     revealAt(t, range?.[1]);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -114,7 +122,7 @@ export function Editor({ view, editor, send }: Props) {
   });
   const goToEdit = useStable((edit: EditView) => {
     setFocusEdit(edit.id);
-    const t = nearestOnAxis(axis, editor.map, edit.at);
+    const t = nearestOnAxis(axis, editor.map, edit.at, editor.takeStarts);
     setSelection(null);
     setCursor(t);
     revealAt(t);
@@ -140,10 +148,10 @@ export function Editor({ view, editor, send }: Props) {
     else if (selection && selection.to - selection.from >= 0.01) send({ kind: "askSaid", from: selection.from, to: selection.to });
   }, [selection, selected, send]);
 
-  const pickup = useCallback(() => {
+  const rerecord = useCallback(() => {
     if (!selection?.words) return;
     const [a, b] = selection.words;
-    send({ kind: "pickup", from: Math.min(a, b), to: Math.max(a, b) + 1 });
+    send({ kind: "askTake", from: Math.min(a, b), to: Math.max(a, b) + 1 });
   }, [selection, send]);
 
   // On the original, a selection over hand cuts can put them back.
@@ -165,7 +173,8 @@ export function Editor({ view, editor, send }: Props) {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (typingIn(e.target)) return;
+      // The keys are the recording sheet's while it is open.
+      if (typingIn(e.target) || (editor.take && editor.take.stage !== "placing")) return;
       if (e.metaKey || e.ctrlKey) {
         if (e.key.toLowerCase() === "z") {
           send({ kind: e.shiftKey ? "redo" : "undo" });
@@ -197,7 +206,7 @@ export function Editor({ view, editor, send }: Props) {
           cut();
           break;
         case "p":
-          pickup();
+          rerecord();
           break;
         case "w":
           askSaid();
@@ -213,8 +222,9 @@ export function Editor({ view, editor, send }: Props) {
           send({ kind: "step", delta: 1, openOnly: false });
           break;
         case "k":
-          if (group != null) send({ kind: "setGroupStatus", group, status: "rejected" });
-          else send({ kind: "step", delta: -1, openOnly: false });
+          if (group != null) {
+            if (selected?.repeated) send({ kind: "setGroupStatus", group, status: "rejected" });
+          } else send({ kind: "step", delta: -1, openOnly: false });
           break;
         case "ArrowUp":
           send({ kind: "step", delta: -1, openOnly: false });
@@ -224,7 +234,7 @@ export function Editor({ view, editor, send }: Props) {
           else resolve("acceptRead");
           break;
         case "s":
-          resolve("keepScript");
+          if (selected && actionsFor(selected).some((a) => a.input.kind === "askTakeAt")) send({ kind: "askTakeAt", id: selected.id });
           break;
         case "i":
           resolve("ignore");
@@ -239,7 +249,7 @@ export function Editor({ view, editor, send }: Props) {
           if (selected?.canRetake) send({ kind: "markRetake", id: selected.id });
           break;
         case "n":
-          if (group != null) send({ kind: "notRetake", group });
+          if (group != null && selected?.repeated) send({ kind: "notRetake", group });
           break;
         case "Escape":
           if (view.playing) send({ kind: "stop" });
@@ -313,13 +323,14 @@ export function Editor({ view, editor, send }: Props) {
               onCancel={() => send({ kind: "cancelSaid" })}
             />
           )}
+          {editor.take && <TakeSheet take={editor.take} status={view.status} playing={view.playing} send={send} />}
           <SelectionBar
             selection={selection}
             restorable={restorable}
             playing={view.playing}
             onPlay={play}
             onCut={cut}
-            onPickup={pickup}
+            onRerecord={rerecord}
             onSaid={() => selection && send({ kind: "askSaid", from: selection.from, to: selection.to })}
             saidKey={!selected}
             onRestore={() => {
@@ -376,7 +387,7 @@ function SelectionBar(props: {
   playing: boolean;
   onPlay: () => void;
   onCut: () => void;
-  onPickup: () => void;
+  onRerecord: () => void;
   onSaid: () => void;
   /** Whether w asks about the selection: not while a suggestion is open, which it asks about instead. */
   saidKey: boolean;
@@ -401,8 +412,8 @@ function SelectionBar(props: {
             Cut <kbd>⌫</kbd>
           </button>
           {s.words && (
-            <button className="aqua-button small" onClick={props.onPickup} title="Record these words again">
-              Re-record <kbd>p</kbd>
+            <button className="aqua-button small" onClick={props.onRerecord} title="Record these words again">
+              Re-record… <kbd>p</kbd>
             </button>
           )}
           <button className="aqua-button small" onClick={props.onSaid} title="Tell the transcript what was said here">
@@ -660,7 +671,7 @@ function Script(props: {
           },
         },
         ...(sel.words
-          ? [{ label: "Re-record these words", run: () => send({ kind: "pickup", from: sel.words![0], to: sel.words![1] + 1 }) }]
+          ? [{ label: "Re-record these words…", run: () => send({ kind: "askTake", from: sel.words![0], to: sel.words![1] + 1 }) }]
           : []),
         { label: "What was said…", disabled: sel.to - sel.from < 0.01, run: () => send({ kind: "askSaid", from: sel.from, to: sel.to }) },
       ]);
@@ -675,7 +686,7 @@ function Script(props: {
     // so renaming the button cannot bring the double back.
     let rerecords = false;
     if (issue?.kind === "divergence") {
-      rerecords = actionsFor(issue).some((a) => a.input.kind === "resolve" && a.input.resolution === "keepScript");
+      rerecords = actionsFor(issue).some((a) => a.input.kind === "askTakeAt");
       const items: MenuEntries = actionsFor(issue).map((a) => ({ label: a.label, checked: a.pressed, run: () => send(a.input) }));
       if (issue.alike > 1 && issue.resolution === "open")
         items.splice(items.findIndex((x) => x?.label === "Recording is correct") + 1, 0, {
@@ -697,7 +708,7 @@ function Script(props: {
         { label: `Cut ${quote(word.raw)}`, disabled: word.state === "cut", run: () => send({ kind: "cut", from: a, to: b }) },
         ...(rerecords
           ? []
-          : [{ label: `Re-record ${quote(word.raw)}`, run: () => send({ kind: "pickup", from: i, to: i + 1 }) }]),
+          : [{ label: `Re-record ${quote(word.raw)}…`, run: () => send({ kind: "askTake", from: i, to: i + 1 }) }]),
         { label: `Add a pause before ${quote(word.raw)}`, run: () => send({ kind: "addPause", at: a }) },
         { label: "What was said here…", run: () => send({ kind: "askSaid", from: a, to: b }) },
       ]);
@@ -1012,6 +1023,97 @@ function SaidSheet(props: {
   );
 }
 
+/** The quietest level the meter shows. */
+const METER_FLOOR_DB = -60;
+
+/**
+ * Recording words again: what to read, in the script around it, and the
+ * microphone. The take goes into the chapter as soon as it is stopped, where
+ * it can be comped with the others, or undone.
+ */
+function TakeSheet({ take, status, playing, send }: { take: TakeView; status: StatusView; playing: boolean; send: Send }) {
+  const [meter, setMeter] = useState<Meter | null>(null);
+  useEffect(() => {
+    let live = true;
+    const listening = shell.onMicrophone((m) => live && setMeter(m));
+    return () => {
+      live = false;
+      void listening.then((stop) => stop());
+    };
+  }, []);
+  const words = useRef<HTMLParagraphElement>(null);
+  useEffect(() => {
+    words.current?.querySelector("b")?.scrollIntoView({ block: "nearest" });
+  }, [take.text]);
+
+  const waiting = take.stage === "waiting";
+  // Nothing is left to press: the sheet stays so that the words do not seem to
+  // have gone nowhere until the take is in the edit.
+  const placing = take.stage === "placing";
+  const record = () => {
+    if (take.stage === "recording") send({ kind: "stopTake" });
+    else if (waiting && take.microphone) send({ kind: "startTake" });
+  };
+  const cancel = () => send({ kind: "cancelTake" });
+  // Captured, so that a button last clicked is not pressed again by the
+  // space that stops the take.
+  const key = useStable((e: KeyboardEvent) => {
+    if (placing || typingIn(e.target) || e.metaKey || e.ctrlKey) return;
+    if (e.key === " ") {
+      if (!e.repeat) record();
+    } else if (e.key === "Escape") cancel();
+    else return;
+    e.preventDefault();
+    e.stopPropagation();
+  });
+  useEffect(() => {
+    (document.activeElement as HTMLElement | null)?.blur?.();
+    window.addEventListener("keydown", key, true);
+    return () => window.removeEventListener("keydown", key, true);
+  }, [key]);
+
+  const level = meter && meter.peak > 0 ? Math.max(0, 1 - (20 * Math.log10(meter.peak)) / METER_FLOOR_DB) : 0;
+  return (
+    <div className={`said-sheet take-sheet ${take.stage}`} role="dialog" aria-label="Re-record">
+      <p className="take-words" ref={words}>
+        <span className="dim">{take.before}</span> <b>{take.text}</b> <span className="dim">{take.after}</span>
+      </p>
+      {placing ? (
+        <div className="said-row" role="status">
+          <span className="spinner" /> {status.kind === "working" ? status.label : ""}
+        </div>
+      ) : (
+        <div className="said-row" onMouseDown={(e) => e.preventDefault()}>
+          <button
+            className="aqua-button small"
+            aria-label={playing ? "Stop" : "Play"}
+            title="Play how it is read now"
+            disabled={!take.canPlay || !waiting}
+            onClick={() => send({ kind: playing ? "stop" : "playTakeWords" })}
+          >
+            {playing ? "■" : "▶"}
+          </button>
+          <span className="take-microphone">{take.microphone ?? ""}</span>
+          <div className="meter" role="meter" aria-label="Level" aria-valuemin={0} aria-valuemax={1} aria-valuenow={level}>
+            <div className={meter && meter.peak >= 0.99 ? "over" : ""} style={{ width: `${Math.min(1, level) * 100}%` }} />
+          </div>
+          <span className="figures">{formatTime(waiting ? 0 : (meter?.seconds ?? 0))}</span>
+          <button className="aqua-button small" onClick={cancel} disabled={take.stage === "finishing"}>
+            Cancel
+          </button>
+          <button className="aqua-button small" disabled={!waiting} title="Put it on the list to record again" onClick={() => send({ kind: "listTake" })}>
+            Later
+          </button>
+          <button className="aqua-button small primary" disabled={take.stage === "finishing" || (waiting && !take.microphone)} onClick={record}>
+            {waiting ? "● Record" : "■ Stop"} <kbd>space</kbd>
+          </button>
+        </div>
+      )}
+      {take.problem && <p className="status error">{take.problem}</p>}
+    </div>
+  );
+}
+
 /** The length a changed pause has, as a handle to drag from nothing to three seconds. */
 function PauseHandle(props: {
   pause: PauseView;
@@ -1195,8 +1297,7 @@ interface Action {
 function actionsFor(issue: IssueView): Action[] {
   if (issue.kind === "retake" && issue.group != null) {
     const group = issue.group;
-    return [
-      { label: "Sounds right", key: "a", pressed: issue.status === "applied", input: { kind: "setGroupStatus", group, status: "applied" } },
+    const repeated: Action[] = [
       {
         label: "Keep every take",
         key: "k",
@@ -1205,6 +1306,11 @@ function actionsFor(issue: IssueView): Action[] {
         title: "A deliberate repetition: leave all the takes in",
       },
       { label: "Not a retake", key: "n", pressed: false, input: { kind: "notRetake", group }, title: "The words were read once; the later reading is added words" },
+    ];
+    return [
+      { label: "Sounds right", key: "a", pressed: issue.status === "applied", input: { kind: "setGroupStatus", group, status: "applied" } },
+      ...(issue.repeated ? repeated : []),
+      rerecord(issue),
       said(issue),
     ];
   }
@@ -1232,10 +1338,15 @@ function actionsFor(issue: IssueView): Action[] {
   return [
     misheard,
     resolve("acceptRead", "Accept as read", "a", "The reading is fine: the script changes to match it"),
-    resolve("keepScript", "Re-record", "s", "Record it again"),
+    { ...rerecord(issue), pressed: issue.resolution === "keepScript" },
     resolve("ignore", "Dismiss", "i"),
     said(issue),
   ];
+}
+
+/** Record a suggestion's words again: a misreading's sentence, a retake's words. */
+function rerecord(issue: IssueView): Action {
+  return { label: "Re-record…", key: "s", pressed: false, input: { kind: "askTakeAt", id: issue.id }, title: "Record it again" };
 }
 
 /** Tell the transcript what was really said where a suggestion is. */
@@ -1371,7 +1482,16 @@ function Export({ view, editor, send, onClose }: { view: View; editor: EditorVie
         <ol className="pickups">
           {editor.punchList.map((p) => (
             <li key={p.id}>
-              <span className="figures">{formatTime(p.start)}</span> {p.text}
+              <span className="figures">{formatTime(p.start)}</span> {p.text}{" "}
+              <button
+                className="aqua-button small"
+                onClick={() => {
+                  send(p.id.startsWith("pickup-") ? { kind: "askTake", from: p.from, to: p.to } : { kind: "askTakeAt", id: p.id });
+                  onClose();
+                }}
+              >
+                Record…
+              </button>
             </li>
           ))}
         </ol>

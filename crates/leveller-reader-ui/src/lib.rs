@@ -17,9 +17,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use leveller_io::reader::{PauseSettings, Phase, Project, Recent, Settings, Waveform};
+use leveller_io::reader::{Kept, PauseSettings, Phase, Project, Recent, Settings, Waveform};
+use leveller_io::takes::{Matched, Recorded};
 use leveller_model::transcriber::{TranscriberSpec, WAV2VEC2_READING, transcriber};
-use leveller_reader::analysis::{Class, Kind, Overrides, Said};
+use leveller_reader::analysis::{Class, Kind, Overrides, RetakeGroup, Said};
 use leveller_reader::edit::{self, Decisions, EditMap, GroupStatus, Pause, Piece, Resolution, Side};
 use leveller_reader::script::ScriptDoc;
 use serde::Serialize;
@@ -178,6 +179,87 @@ pub struct SaidDraft {
     pub heard: String,
 }
 
+/// Words being recorded again, from the sheet's opening to the take.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TakeDraft {
+    /// Script words `from..to`.
+    pub from: usize,
+    pub to: usize,
+    /// The suggestion they were asked for from, when they were.
+    pub issue: Option<String>,
+    pub stage: TakeStage,
+    /// The microphone's name, once it is open.
+    pub microphone: Option<String>,
+    /// Why nothing can be recorded, or that nothing is heard.
+    pub problem: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TakeStage {
+    /// The microphone is listened to, for the meter, and nothing is kept.
+    Waiting,
+    Recording,
+    /// Stopped, and being written.
+    Finishing,
+}
+
+/// What the shell's microphone should be doing. A state rather than an
+/// effect, so that whatever closes the sheet closes the microphone: one left
+/// open is an orange light the person cannot explain.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Microphone {
+    #[default]
+    Off,
+    Listening,
+    /// Write a take for this chapter.
+    Recording(PathBuf),
+    /// Finish the take and answer with [`Msg::Taken`].
+    Finishing,
+}
+
+/// A take as the shell wrote it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Taken {
+    /// Its file's name, in the chapter's folder of takes.
+    pub file: String,
+    pub seconds: f64,
+    /// What makes it as loud as the chapter around it.
+    pub level: Matched,
+    /// Why it ended before the person stopped it, if it did.
+    pub cut_short: Option<String>,
+}
+
+/// What a microphone the system keeps the app from hearing looks like: open,
+/// and giving exact zeros, which no real one does.
+const NO_SOUND: &str = "No sound is coming from the microphone. Check that Script Reader is allowed to use it in System Settings › Privacy & Security › Microphone.";
+/// Shorter than this, Record was pressed by mistake.
+const SHORTEST_TAKE_SEC: f64 = 0.3;
+
+/// What a step of undo goes back to.
+#[derive(Clone, Debug, PartialEq)]
+struct Snapshot {
+    decisions: Decisions,
+    recordings: Vec<Recorded>,
+}
+
+impl Snapshot {
+    fn of(p: &Project) -> Self {
+        Self { decisions: p.decisions.clone(), recordings: p.recordings.clone() }
+    }
+}
+
+/// What an analysis with other recordings is for, and so what to do when it
+/// is done.
+#[derive(Clone, Debug, PartialEq)]
+enum Pending {
+    /// Takes were added or taken away: `before` is what undo goes back to,
+    /// and `taken` the words the last take was just recorded for.
+    Changed { before: Snapshot, taken: Option<(usize, usize)> },
+    /// A step of undo (`back`) or redo to `to`, which goes back where it
+    /// came from if the analysis fails.
+    History { back: bool, before: Snapshot, to: Box<Snapshot> },
+}
+
 /// The longest stretch whose words can be corrected at once. Longer, a
 /// selection made by mistake would replace a page of transcript with what
 /// fits in a text field.
@@ -188,18 +270,18 @@ const SAID_GAP_SEC: f64 = 5.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
-    /// `decisions`, when given, are the ones to keep: the model's own, which
-    /// may be newer than the saved project's, with any new corrections to
-    /// the retakes in them. None keeps the saved project's.
+    /// `kept`, when given, is the work to keep: the model's own, which may
+    /// be newer than the saved project's, with any new corrections to the
+    /// retakes and any new takes in it. None keeps the saved project's.
     ///
-    /// `correction` says that only the corrections to the retakes changed,
-    /// so the shell may start from what it kept of the last analysis rather
+    /// `correction` says that only the corrections to the retakes or the
+    /// takes changed, so the shell may start from what it kept of the last analysis rather
     /// than reading the recording again. A check of the script reads it
     /// again, in case the file changed.
     Analyse {
         recording: PathBuf,
         script: String,
-        decisions: Option<Box<Decisions>>,
+        kept: Option<Box<Kept>>,
         transcriber: &'static TranscriberSpec,
         correction: bool,
     },
@@ -302,6 +384,12 @@ pub enum Msg {
     /// A download ended: done, stopped, or failed with a reason.
     Downloaded { id: String, generation: u64, result: Result<(), String> },
     Progress { phase: Phase, fraction: f64 },
+    /// The microphone is open, by name, or why it is not.
+    Microphone(Result<String, String>),
+    /// Whether the microphone gives nothing at all, not even noise.
+    MicrophoneSilent(bool),
+    /// The take is written, or could not be.
+    Taken(Result<Taken, String>),
     Analysed(Result<Box<Project>, String>),
     Exported(Result<(PathBuf, Option<PathBuf>), String>),
     /// A save failed. Said out loud, because what failed to save is the
@@ -373,8 +461,19 @@ pub enum Msg {
     Cut { from: f64, to: f64 },
     /// Put back the hand cuts in `from..to` of the recording.
     Restore { from: f64, to: f64 },
-    /// Script words `from..to` to record again.
+    /// Script words `from..to` to record again, later.
     Pickup { from: usize, to: usize },
+    /// Record script words `from..to` again, now.
+    AskTake { from: usize, to: usize },
+    /// Record the sentence a suggestion is in again.
+    AskTakeAt(String),
+    StartTake,
+    StopTake,
+    CancelTake,
+    /// Not now: put the words on the list of what to record again.
+    ListTake,
+    /// Play how the edit reads the words being recorded.
+    PlayTakeWords,
     /// Tighten the silence `start..end` of the recording to `keep` seconds,
     /// or to the length set. A `keep` as long as the silence puts it back.
     ShortenPause { start: f64, end: f64, keep: Option<f64> },
@@ -429,6 +528,8 @@ pub struct Model {
     /// The pauses the text offers to tighten, and the ones tightened.
     pauses: Vec<Pause>,
     envelope: Vec<f32>,
+    /// Counts the envelopes, so the webview knows to draw a new one.
+    envelopes: usize,
     settings: Settings,
     hear: Hear,
     selected: Option<String>,
@@ -437,9 +538,11 @@ pub struct Model {
     /// The stretch of the recording the person is saying the words of, and
     /// what the transcript heard there, to start from.
     said: Option<SaidDraft>,
+    take: Option<TakeDraft>,
     hidden: BTreeSet<Class>,
-    undo: Vec<Decisions>,
-    redo: Vec<Decisions>,
+    undo: Vec<Snapshot>,
+    redo: Vec<Snapshot>,
+    pending: Option<Pending>,
     notice: Option<String>,
     export: ExportStatus,
     playing: bool,
@@ -471,14 +574,17 @@ impl Model {
             map: EditMap::default(),
             pauses: Vec::new(),
             envelope: Vec::new(),
+            envelopes: 0,
             settings: Settings::default(),
             hear: Hear::Edit,
             selected: None,
             focus_at: None,
             said: None,
+            take: None,
             hidden: default_hidden(),
             undo: Vec::new(),
             redo: Vec::new(),
+            pending: None,
             notice: None,
             export: ExportStatus::Idle,
             playing: false,
@@ -492,7 +598,39 @@ impl Model {
     }
 
     pub fn is_working(&self) -> bool {
-        matches!(self.status, Status::Working { .. }) || self.export == ExportStatus::Working
+        self.analysing() || self.export == ExportStatus::Working || self.recording_take()
+    }
+
+    /// A take is being recorded or written: nothing may play into it, and no
+    /// other chapter may open under it.
+    fn recording_take(&self) -> bool {
+        self.take.as_ref().is_some_and(|t| t.stage != TakeStage::Waiting)
+    }
+
+    /// What the microphone should be doing now.
+    pub fn microphone(&self) -> Microphone {
+        match (&self.take, &self.recording) {
+            (Some(t), Some(recording)) => match t.stage {
+                TakeStage::Waiting => Microphone::Listening,
+                TakeStage::Recording => Microphone::Recording(recording.clone()),
+                TakeStage::Finishing => Microphone::Finishing,
+            },
+            _ => Microphone::Off,
+        }
+    }
+
+    /// The script words being recorded.
+    pub fn take_words(&self) -> Option<(usize, usize)> {
+        self.take.as_ref().map(|t| (t.from, t.to))
+    }
+
+    /// The script words of a take that is being put in the chapter: it has to
+    /// be listened to first, which takes seconds.
+    fn placing(&self) -> Option<(usize, usize)> {
+        match self.pending {
+            Some(Pending::Changed { taken, .. }) if self.analysing() => taken,
+            _ => None,
+        }
     }
 
     /// The analysis is running. An export may run alongside decisions, since
@@ -547,6 +685,16 @@ impl Model {
 
     pub fn update(&mut self, msg: Msg) -> Option<Effect> {
         self.revision += 1;
+        let effect = self.apply(msg);
+        // The sheet is the editor's, and goes with it.
+        if self.screen != Screen::Editor {
+            self.take = None;
+        }
+        // Nothing plays into a take.
+        effect.filter(|e| !(matches!(e, Effect::Play(_)) && self.recording_take()))
+    }
+
+    fn apply(&mut self, msg: Msg) -> Option<Effect> {
         match msg {
             Msg::Opened { recording, project } => {
                 if self.is_working() {
@@ -555,6 +703,8 @@ impl Model {
                 // A correction being written belongs to the chapter it was
                 // asked of; one checked again keeps it.
                 self.said = None;
+                self.take = None;
+                self.pending = None;
                 let another = self.recording.as_ref() != Some(&recording);
                 if another {
                     self.envelope.clear();
@@ -589,6 +739,7 @@ impl Model {
             }
             Msg::Envelope(envelope) => {
                 self.envelope = envelope;
+                self.envelopes += 1;
                 self.refresh_pauses();
                 None
             }
@@ -633,37 +784,58 @@ impl Model {
                 }
                 None
             }
+            Msg::Microphone(result) => {
+                let take = self.take.as_mut()?;
+                match result {
+                    Ok(name) => {
+                        take.microphone = Some(name);
+                        take.problem = None;
+                    }
+                    Err(message) => {
+                        take.microphone = None;
+                        take.problem = Some(message);
+                    }
+                }
+                None
+            }
+            Msg::MicrophoneSilent(silent) => {
+                let take = self.take.as_mut().filter(|t| t.microphone.is_some())?;
+                take.problem = silent.then(|| NO_SOUND.to_string());
+                None
+            }
+            Msg::Taken(result) => self.taken(result),
             Msg::Analysed(result) => {
                 if !self.analysing() {
                     return None;
                 }
+                let pending = self.pending.take();
                 match result {
-                    Ok(project) => {
-                        let had = self.project.as_ref().is_some_and(|p| !p.decisions.is_empty());
-                        if had && project.decisions.is_empty() {
-                            self.notice =
-                                Some("The script changed, so the earlier decisions were set aside.".into());
-                        }
-                        // Decisions name words by their place in the script,
-                        // so earlier ones undone onto another script would
-                        // land on other words.
-                        if self.project.as_ref().is_none_or(|p| p.script != project.script) {
-                            self.undo.clear();
-                            self.redo.clear();
-                        }
-                        self.status = Status::Idle;
-                        self.set_project(*project);
-                        self.screen = Screen::Editor;
-                        if let Some(at) = self.focus_at.take() {
-                            self.selected = self.issue_at(at);
-                        }
-                    }
+                    Ok(project) => self.analysed(*project, pending),
                     Err(message) => {
                         self.focus_at = None;
+                        if self.screen == Screen::Editor {
+                            // Only the setup screen draws the status.
+                            self.notice = Some(match pending {
+                                Some(Pending::Changed { taken: Some(_), .. }) => format!("The take could not be put in: {message}"),
+                                _ => format!("That could not be done: {message}"),
+                            });
+                        }
+                        match pending {
+                            Some(Pending::History { back, to, .. }) => {
+                                if back { &mut self.undo } else { &mut self.redo }.push(*to);
+                            }
+                            // The take is on the disk, but not in the
+                            // chapter: its words are still to be recorded.
+                            Some(Pending::Changed { taken: Some((from, to)), .. }) => {
+                                self.status = Status::Failed(message);
+                                return self.keep_to_record(from, to);
+                            }
+                            _ => {}
+                        }
                         self.status = Status::Failed(message);
+                        None
                     }
                 }
-                None
             }
             Msg::Exported(result) => {
                 self.export = match result {
@@ -721,7 +893,9 @@ impl Model {
                 let spec = transcriber(&id)?;
                 // The aligner times every word whichever model transcribes,
                 // and the chosen model is in use; neither can go.
-                if id == WAV2VEC2_READING.id || id == self.settings.transcriber || self.analysing() {
+                // Nor can the one that is about to hear a take.
+                let hears_the_take = self.take.is_some() && self.project.as_ref().is_some_and(|p| p.model == id);
+                if id == WAV2VEC2_READING.id || id == self.settings.transcriber || self.analysing() || hears_the_take {
                     return None;
                 }
                 self.installed.remove(&id);
@@ -785,12 +959,12 @@ impl Model {
                 self.status = Status::Working { phase: Phase::Reading, fraction: 0.0 };
                 // Checking the same script again keeps what was decided;
                 // another script sets it aside, as the saved project would.
-                let decisions = self
+                let kept = self
                     .project
                     .as_ref()
                     .filter(|p| p.script == self.script)
-                    .map(|p| Box::new(p.decisions.clone()));
-                Some(Effect::Analyse { recording, script: self.script.clone(), decisions, transcriber: spec, correction: false })
+                    .map(|p| Box::new(Kept::of(p)));
+                Some(Effect::Analyse { recording, script: self.script.clone(), kept, transcriber: spec, correction: false })
             }
             Msg::EditScript => {
                 // While an analysis runs it stays the one thing happening:
@@ -846,11 +1020,16 @@ impl Model {
                 let project = self.project.as_ref()?;
                 let a = &project.analysis;
                 let g = a.groups.get(group)?;
+                // A take was asked for, and is no restart to be denied.
+                let own: Vec<usize> = g.passes.iter().copied().filter(|&k| a.passes[k].take.is_none()).collect();
+                if own.len() < 2 {
+                    return None;
+                }
                 let mut overrides = project.decisions.overrides.clone();
                 let mut first = f64::INFINITY;
                 // Every later pass's reading of the group, from the words it
                 // added before its first script word to its last word in it.
-                for &k in g.passes.iter().skip(1) {
+                for &k in own.iter().skip(1) {
                     let p = &a.passes[k];
                     let lead = p.inserted.iter().filter(|i| i.before <= p.from).map(|i| i.start).fold(p.start, f64::min);
                     let last = (g.from..g.to).rev().find_map(|w| p.read(w)).map_or(p.end, |r| r.end);
@@ -1017,6 +1196,55 @@ impl Model {
                 p.decisions.pickup(from, to);
                 to > from
             }),
+            Msg::AskTake { from, to } => self.ask_take(from, to, None),
+            Msg::AskTakeAt(id) => {
+                let a = &self.project.as_ref()?.analysis;
+                let doc = self.doc.as_ref()?;
+                let (from, to) = match a.divergences.iter().find(|d| d.id == id) {
+                    Some(d) => doc.sentences_around(d.from, d.to),
+                    None => a.groups.iter().find(|g| g.id == id).map(|g| (g.from, g.to))?,
+                };
+                self.ask_take(from, to, Some(id))
+            }
+            Msg::StartTake => {
+                // An export still writing holds the analysis the take will need.
+                if self.is_working() {
+                    return None;
+                }
+                let take = self.take.as_mut().filter(|t| t.stage == TakeStage::Waiting && t.microphone.is_some())?;
+                take.stage = TakeStage::Recording;
+                Some(Effect::Stop)
+            }
+            Msg::StopTake => {
+                let take = self.take.as_mut().filter(|t| t.stage == TakeStage::Recording)?;
+                take.stage = TakeStage::Finishing;
+                None
+            }
+            Msg::CancelTake => {
+                // Once stopped it is being written, and arrives in a moment.
+                if self.take.as_ref().is_some_and(|t| t.stage != TakeStage::Finishing) {
+                    self.take = None;
+                }
+                None
+            }
+            Msg::ListTake => {
+                // Nothing can be listed under an analysis, so the sheet stays.
+                if self.analysing() {
+                    return None;
+                }
+                let take = self.take.take_if(|t| t.stage == TakeStage::Waiting)?;
+                let divergence = |id: &String| self.project.as_ref().is_some_and(|p| p.analysis.divergences.iter().any(|d| &d.id == id));
+                match take.issue.filter(divergence) {
+                    Some(id) if self.project.as_ref()?.decisions.resolution(&id) == Resolution::KeepScript => None,
+                    Some(id) => self.resolve(&id, Resolution::KeepScript),
+                    None => self.keep_to_record(take.from, take.to),
+                }
+            }
+            Msg::PlayTakeWords => {
+                let take = self.take.as_ref()?;
+                let (a, b) = self.words_in_edit(take.from, take.to)?;
+                Some(Effect::Play(self.edit_between(a, b)))
+            }
             Msg::ShortenPause { start, end, keep } => {
                 let asked = keep.is_some();
                 let keep = keep.unwrap_or(self.settings.pauses.shorten_to);
@@ -1098,7 +1326,7 @@ impl Model {
             }
             Msg::Stop => Some(Effect::Stop),
             Msg::Export { level } => {
-                if self.is_working() {
+                if self.is_working() || self.take.is_some() {
                     return None;
                 }
                 let project = self.project.clone()?;
@@ -1110,6 +1338,173 @@ impl Model {
                 None
             }
         }
+    }
+
+    /// An analysis came back.
+    fn analysed(&mut self, mut project: Project, pending: Option<Pending>) -> Option<Effect> {
+        self.status = Status::Idle;
+        let mut save = false;
+        let mut select = None;
+        match pending {
+            Some(Pending::Changed { before, taken }) => {
+                let old = self.project.as_ref()?;
+                let take = project.analysis.takes.len().checked_sub(1);
+                let by_take = |p: &Project, k: usize| p.analysis.passes[k].take.is_some() && p.analysis.passes[k].take == take;
+                let read = |p: &Project, w: usize| (0..p.analysis.passes.len()).any(|k| by_take(p, k) && p.analysis.passes[k].reads(w));
+                if let Some((from, to)) = taken {
+                    let missing = (from..to).filter(|&w| !read(&project, w)).count();
+                    if missing == to - from {
+                        // Not one of its words: a cough, a door, the wrong
+                        // page. The project is left as it was.
+                        self.focus_at = None;
+                        self.notice = Some("None of those words were heard in the recording.".into());
+                        return self.keep_to_record(from, to).or_else(|| self.project.clone().map(|p| Effect::Save(Box::new(p))));
+                    }
+                    if missing > 0 && self.notice.is_none() {
+                        self.notice = Some(match missing {
+                            1 => "One of those words was not heard in the recording.".into(),
+                            n => format!("{n} of those words were not heard in the recording."),
+                        });
+                    }
+                }
+                project.decisions = project.decisions.carried(&old.analysis, &project.analysis);
+                if let Some((from, to)) = taken {
+                    let heard: Vec<usize> = (from..to).filter(|&w| read(&project, w)).collect();
+                    for w in heard {
+                        project.decisions.picked_up(w, w + 1);
+                    }
+                    // The comp it went into, wherever in the take the words
+                    // begin.
+                    let joined = |g: &&RetakeGroup| g.from < to && g.to > from && g.passes.iter().any(|&k| by_take(&project, k));
+                    select = project.analysis.groups.iter().find(joined).map(|g| g.id.clone());
+                }
+                self.remember(before);
+                save = true;
+            }
+            Some(Pending::History { back, before, .. }) => {
+                if back { &mut self.redo } else { &mut self.undo }.push(before);
+            }
+            None => {
+                let had = self.project.as_ref().is_some_and(|p| !p.decisions.is_empty());
+                if had && project.decisions.is_empty() && self.project.as_ref().is_some_and(|p| p.script != project.script) {
+                    self.notice = Some("The script changed, so the earlier decisions were set aside.".into());
+                }
+                // Decisions name words by their place in the script, so
+                // earlier ones undone onto another script would land on other
+                // words; and where the recording was replaced, on other audio.
+                let same = |p: &Project| {
+                    p.script == project.script
+                        && p.recordings == project.recordings
+                        && (p.analysis.duration - project.analysis.duration).abs() < 1e-6
+                };
+                if !self.project.as_ref().is_some_and(same) {
+                    self.undo.clear();
+                    self.redo.clear();
+                }
+            }
+        }
+        self.set_project(project);
+        self.screen = Screen::Editor;
+        if let Some(at) = self.focus_at.take() {
+            self.selected = select.or_else(|| self.issue_at(at));
+        }
+        if save { self.project.clone().map(|p| Effect::Save(Box::new(p))) } else { None }
+    }
+
+    /// Ask to record words `from..to` again: the sheet, with the microphone
+    /// listening.
+    fn ask_take(&mut self, from: usize, to: usize, issue: Option<String>) -> Option<Effect> {
+        if self.is_working() {
+            return None;
+        }
+        let words = self.doc.as_ref()?.words.len();
+        let (from, to) = (from.min(to), from.max(to).min(words));
+        if from >= to {
+            return None;
+        }
+        // Asked now, not after the reading: the take is listened to by the
+        // models the chapter was checked with.
+        let model = transcriber(&self.project.as_ref()?.model).unwrap_or(&WAV2VEC2_READING);
+        if ![model.id, WAV2VEC2_READING.id].iter().all(|id| self.installed.contains(*id)) {
+            self.notice = Some("Download the speech models in Settings first.".into());
+            return None;
+        }
+        self.said = None;
+        // Other words, with the sheet open: the microphone is listening
+        // already, and will not say so again.
+        let (microphone, problem) = match self.take.take() {
+            Some(open) if open.stage != TakeStage::Waiting => {
+                self.take = Some(open);
+                return None;
+            }
+            Some(open) => (open.microphone, open.problem),
+            None => (None, None),
+        };
+        self.take = Some(TakeDraft { from, to, issue, stage: TakeStage::Waiting, microphone, problem });
+        self.playing.then_some(Effect::Stop)
+    }
+
+    /// The take is written: put it in the chapter.
+    fn taken(&mut self, result: Result<Taken, String>) -> Option<Effect> {
+        let draft = self.take.take_if(|t| t.stage != TakeStage::Waiting)?;
+        let taken = match result {
+            Ok(taken) => taken,
+            Err(message) => {
+                self.notice = Some(format!("The recording could not be kept: {message}"));
+                return None;
+            }
+        };
+        self.notice = taken.cut_short.map(|why| format!("The recording stopped early: {why}"));
+        if taken.seconds < SHORTEST_TAKE_SEC {
+            self.notice.get_or_insert("That was too short to hear anything in.".into());
+            return None;
+        }
+        let project = self.project.as_ref()?;
+        let words = (draft.from, draft.to);
+        let at = project.next_position();
+        let mut recordings = project.recordings.clone();
+        recordings.push(Recorded { file: taken.file, at, seconds: taken.seconds, words: Some(words), level: taken.level });
+        let before = Snapshot::of(project);
+        let decisions = project.decisions.clone();
+        self.analyse_with(decisions, recordings, at, Some(Pending::Changed { before, taken: Some(words) }))
+    }
+
+    /// Put words on the list of what to record again, unless they are on it.
+    fn keep_to_record(&mut self, from: usize, to: usize) -> Option<Effect> {
+        let notice = self.notice.take();
+        let effect = self.change(|p, _| {
+            p.decisions.pickup(from, to);
+            true
+        });
+        self.notice = notice;
+        effect
+    }
+
+    /// Where the edit plays its reading of words `from..to`, from the first
+    /// it has to the last.
+    fn words_in_edit(&self, from: usize, to: usize) -> Option<(f64, f64)> {
+        let p = self.project.as_ref()?;
+        let owners = p.decisions.owners(&p.analysis, self.doc.as_ref()?.words.len());
+        let placed = |w: usize| {
+            let r = owners[w].and_then(|k| p.analysis.passes[k].read(w))?;
+            Some((self.map.to_edit(r.start)?, self.map.to_edit(r.end)?))
+        };
+        let a = (from..to).find_map(placed)?.0;
+        let b = (from..to).rev().find_map(placed)?.1;
+        (a < b).then_some((a, b))
+    }
+
+    fn edit_between(&self, from: f64, to: f64) -> Playback {
+        let pieces = self.map.from(&self.pieces, from);
+        Playback::Pieces(if to.is_finite() { until(&pieces, to - from) } else { pieces })
+    }
+
+    fn remember(&mut self, before: Snapshot) {
+        self.undo.push(before);
+        if self.undo.len() > UNDO_LIMIT {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
     }
 
     fn set_project(&mut self, project: Project) {
@@ -1175,19 +1570,15 @@ impl Model {
             return None;
         }
         let project = self.project.as_mut()?;
-        let before = project.decisions.clone();
+        let before = Snapshot::of(project);
         let mut notice = None;
         let changed = apply(project, &mut notice);
         self.notice = notice;
-        if !changed || project.decisions == before {
+        if !changed || project.decisions == before.decisions {
             return None;
         }
-        self.undo.push(before);
-        if self.undo.len() > UNDO_LIMIT {
-            self.undo.remove(0);
-        }
-        self.redo.clear();
         let effect = Effect::Save(Box::new(project.clone()));
+        self.remember(before);
         self.refresh_edit();
         Some(effect)
     }
@@ -1205,20 +1596,46 @@ impl Model {
     }
 
     fn step_history(&mut self, back: bool) -> Option<Effect> {
-        if self.analysing() {
+        if self.analysing() || self.recording_take() {
             return None;
         }
         let project = self.project.as_mut()?;
         let (from, to) = if back { (&mut self.undo, &mut self.redo) } else { (&mut self.redo, &mut self.undo) };
-        let Some(mut decisions) = from.pop() else {
+        let Some(next) = from.last() else {
             self.notice = Some(if back { "Nothing to undo." } else { "Nothing to redo." }.into());
             return None;
         };
-        decisions.overrides = project.decisions.overrides.clone();
-        to.push(std::mem::replace(&mut project.decisions, decisions));
+        // Across a take, the chapter is analysed again with the takes it had
+        // then; an export reads the takes it has now, so that waits for it.
+        if next.recordings != project.recordings {
+            if self.export == ExportStatus::Working {
+                return None;
+            }
+            let next = from.pop()?;
+            let before = Snapshot::of(project);
+            let decisions = Decisions { overrides: project.decisions.overrides.clone(), ..next.decisions.clone() };
+            // Where the take is, or was: its words are what changed.
+            let changed = before.recordings.iter().chain(&next.recordings);
+            let words = changed.filter(|r| !(before.recordings.contains(r) && next.recordings.contains(r))).find_map(|r| r.words);
+            let at = words.map_or(0.0, |w| self.recorded_at(w));
+            let recordings = next.recordings.clone();
+            return self.analyse_with(decisions, recordings, at, Some(Pending::History { back, before, to: Box::new(next) }));
+        }
+        let before = Snapshot::of(project);
+        let Snapshot { decisions, .. } = from.pop()?;
+        project.decisions = Decisions { overrides: project.decisions.overrides.clone(), ..decisions };
+        to.push(before);
         let effect = Effect::Save(Box::new(project.clone()));
         self.refresh_edit();
         Some(effect)
+    }
+
+    /// Where the chapter's own recording reads the first of some words it
+    /// reads.
+    fn recorded_at(&self, (from, to): (usize, usize)) -> f64 {
+        let Some(p) = &self.project else { return 0.0 };
+        let own = || p.analysis.passes.iter().filter(|k| k.take.is_none());
+        (from..to).find_map(|w| own().find_map(|k| k.read(w))).map_or(0.0, |r| r.start)
     }
 
     fn remove_edit(&mut self, id: &str) -> Option<Effect> {
@@ -1247,6 +1664,15 @@ impl Model {
             }),
             "res" => self.change(|p, _| p.decisions.resolutions.remove(rest).is_some()),
             "group" => self.change(|p, _| p.decisions.groups.remove(rest).is_some()),
+            "take" => {
+                let project = self.project.as_ref()?;
+                let mut recordings = project.recordings.clone();
+                let i = index.filter(|&i| i < recordings.len())?;
+                let words = recordings.remove(i).words;
+                let (before, decisions) = (Snapshot::of(project), project.decisions.clone());
+                let at = words.map_or(0.0, |w| self.recorded_at(w));
+                self.analyse_with(decisions, recordings, at, Some(Pending::Changed { before, taken: None }))
+            }
             "retake" | "notRetake" | "said" => {
                 let project = self.project.as_ref()?;
                 let mut overrides = project.decisions.overrides.clone();
@@ -1282,6 +1708,21 @@ impl Model {
     /// Run the analysis again with new corrections, and select what is at
     /// `at` once it is back, so the person sees what their correction made.
     fn reanalyse(&mut self, overrides: Overrides, at: f64) -> Option<Effect> {
+        let project = self.project.as_ref()?;
+        let decisions = Decisions { overrides, ..project.decisions.clone() };
+        let recordings = project.recordings.clone();
+        self.analyse_with(decisions, recordings, at, None)
+    }
+
+    /// Run the analysis of the open script again with these decisions and
+    /// recordings.
+    fn analyse_with(
+        &mut self,
+        decisions: Decisions,
+        recordings: Vec<Recorded>,
+        at: f64,
+        pending: Option<Pending>,
+    ) -> Option<Effect> {
         if self.is_working() {
             return None;
         }
@@ -1291,15 +1732,17 @@ impl Model {
         // every decision aside.
         let project = self.project.as_ref()?;
         let script = project.script.clone();
-        let decisions = Box::new(Decisions { overrides, ..project.decisions.clone() });
         // The model the project was checked with, whatever is chosen now or
         // installed: its reading is cached beside the project, so a correction
         // needs no model at all, and another model would quietly change what
         // was heard. Where the cache is gone too, the analysis says so.
         let spec = transcriber(&project.model).unwrap_or(&WAV2VEC2_READING);
         self.focus_at = Some(at);
+        self.pending = pending;
         self.status = Status::Working { phase: Phase::Aligning, fraction: 0.0 };
-        Some(Effect::Analyse { recording, script, decisions: Some(decisions), transcriber: spec, correction: true })
+        let duration = self.project.as_ref().map_or(0.0, |p| p.analysis.duration);
+        let kept = Some(Box::new(Kept { decisions, recordings, duration }));
+        Some(Effect::Analyse { recording, script, kept, transcriber: spec, correction: true })
     }
 
     fn resolve(&mut self, id: &str, resolution: Resolution) -> Option<Effect> {
@@ -1368,16 +1811,14 @@ impl Model {
     fn playback(&self, from: f64, to: f64) -> Playback {
         match self.hear {
             Hear::Original => {
-                let end = self.project.as_ref().map_or(to, |p| to.min(p.analysis.duration));
+                let end = self.project.as_ref().map_or(to, |p| {
+                    // To the end of the recording it starts in.
+                    let a = &p.analysis;
+                    to.min(a.take_at(from).map_or(a.duration, |t| a.takes[t].end))
+                });
                 Playback::Range { start: from, end }
             }
-            Hear::Edit => {
-                let mut pieces = self.map.from(&self.pieces, from);
-                if to.is_finite() {
-                    pieces = until(&pieces, to - from);
-                }
-                Playback::Pieces(pieces)
-            }
+            Hear::Edit => self.edit_between(from, to),
         }
     }
 
@@ -1393,13 +1834,7 @@ impl Model {
                 Hear::Original => edit::group_region(&p.analysis, g)?,
                 // The comp, from where its first word lands to its last.
                 Hear::Edit => {
-                    let owners = p.decisions.owners(&p.analysis, self.doc.as_ref()?.words.len());
-                    let edit = |w: usize| {
-                        let r = owners[w].and_then(|k| p.analysis.passes[k].read(w))?;
-                        Some((self.map.to_edit(r.start)?, self.map.to_edit(r.end)?))
-                    };
-                    let a = (g.from..g.to).find_map(edit)?.0;
-                    let b = (g.from..g.to).rev().find_map(edit)?.1;
+                    let (a, b) = self.words_in_edit(g.from, g.to)?;
                     let (a, b) = ((a - PRE_ROLL).max(0.0), b + PRE_ROLL);
                     return Some(Effect::Play(self.playback(a, b)));
                 }
@@ -1409,11 +1844,16 @@ impl Model {
             Hear::Original => (start, end),
             // Something the edit removed plays as the place it was removed.
             Hear::Edit => {
-                let a = edit_time_near(&self.map, start);
+                let a = self.map.near(&p.analysis, start);
                 (a, self.map.to_edit(end).unwrap_or(a).max(a))
             }
         };
-        let (a, b) = ((a - PRE_ROLL).max(0.0), b + PRE_ROLL);
+        // Not from the silence before a take, which is in no recording.
+        let first = match self.hear {
+            Hear::Original => p.analysis.take_at(start).map_or(0.0, |t| p.analysis.takes[t].start),
+            Hear::Edit => 0.0,
+        };
+        let (a, b) = ((a - PRE_ROLL).max(first), b + PRE_ROLL);
         Some(Effect::Play(self.playback(a, b)))
     }
 
@@ -1461,18 +1901,6 @@ fn sounds_silent(envelope: &[f32], loud: f32, start: f64, end: f64) -> bool {
     let Some(peaks) = envelope.get(a..b).filter(|p| !p.is_empty()) else { return true };
     let over = peaks.iter().filter(|&&x| x > loud).count();
     (over as f64) < LOUD_SHARE * peaks.len() as f64
-}
-
-/// Where a moment of the recording is in the edit, or where the edit
-/// carries on after it if the edit removed it.
-pub(crate) fn edit_time_near(map: &EditMap, source: f64) -> f64 {
-    map.to_edit(source).unwrap_or_else(|| {
-        map.placed
-            .iter()
-            .filter(|p| p.start >= source)
-            .min_by(|x, y| x.start.total_cmp(&y.start))
-            .map_or(map.duration(), |p| p.at)
-    })
 }
 
 /// The first `length` seconds of a run of pieces.

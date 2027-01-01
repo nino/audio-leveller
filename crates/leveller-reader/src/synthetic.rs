@@ -6,7 +6,7 @@
 //! nothing like real speech, which is why the bounds that matter belong on a
 //! labelled real recording, not on these.
 
-use crate::analysis::{Analysis, Levels, analyse};
+use crate::analysis::{Analysis, Levels, Memo, Overrides, Take, Timeline, analyse, analyse_remembering};
 use crate::ctc::{self, BLANK, Emissions, Heard, SEPARATOR, VOCAB, symbol};
 use crate::script::ScriptDoc;
 
@@ -59,3 +59,28 @@ pub fn analyse_said(script: &str, text: &str) -> (ScriptDoc, Analysis) {
     (doc, a)
 }
 
+/// Run the whole analysis on a [`said`] recording with takes after it, each
+/// what was said in it and the script words it was recorded for.
+pub fn analyse_takes(script: &str, text: &str, takes: &[(&str, Option<(usize, usize)>)]) -> (ScriptDoc, Analysis) {
+    let (doc, mut e, mut heard, _) = said(script, text);
+    let recording = e.seconds(e.frames);
+    let mut timeline = Vec::new();
+    for &(text, words) in takes {
+        let (_, take, own, _) = said(script, text);
+        let at = e.frames + 50;
+        e.extend_at(at, &take);
+        heard.extend(own.into_iter().map(|h| Heard { start: h.start + at, end: h.end + at, ..h }));
+        timeline.push(Take { start: e.seconds(at), end: e.seconds(e.frames), words });
+    }
+    let levels = vec![-20.0f32; e.frames];
+    let a = analyse_remembering(
+        &doc,
+        &e,
+        &heard,
+        &Levels { frame_db: &levels },
+        Timeline { recording, takes: &timeline },
+        &Overrides::default(),
+        &Memo::default(),
+    );
+    (doc, a)
+}

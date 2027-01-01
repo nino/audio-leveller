@@ -43,9 +43,11 @@ pub struct Placed {
     pub fill: Option<f64>,
 }
 
-/// The edit, rendered.
-pub fn render(channels: &[Vec<f32>], sample_rate: u32, pieces: &[Piece]) -> Vec<Vec<f32>> {
-    render_placed(channels, sample_rate, pieces).0
+/// The edit, rendered. The first `own` samples are the chapter's own
+/// recording, and any after them what was recorded since: where it ends is
+/// its end, not a cut, whether there are takes behind it or not.
+pub fn render(channels: &[Vec<f32>], sample_rate: u32, own: usize, pieces: &[Piece]) -> Vec<Vec<f32>> {
+    render_placed(channels, sample_rate, own, pieces).0
 }
 
 /// The edit, rendered, and where each piece landed in it. The places are
@@ -53,7 +55,7 @@ pub fn render(channels: &[Vec<f32>], sample_rate: u32, pieces: &[Piece]) -> Vec<
 /// two pieces and each settled edge moves, and over a chapter of joins the
 /// difference is seconds, which a playhead drawn from the pieces would drift
 /// by.
-pub fn render_placed(channels: &[Vec<f32>], sample_rate: u32, pieces: &[Piece]) -> (Vec<Vec<f32>>, Vec<Placed>) {
+pub fn render_placed(channels: &[Vec<f32>], sample_rate: u32, own: usize, pieces: &[Piece]) -> (Vec<Vec<f32>>, Vec<Placed>) {
     let rate = f64::from(sample_rate);
     let length = channels.first().map_or(0, Vec::len);
     let at = |seconds: f64| ((seconds * rate).round().max(0.0) as usize).min(length);
@@ -69,7 +71,7 @@ pub fn render_placed(channels: &[Vec<f32>], sample_rate: u32, pieces: &[Piece]) 
             let mut start = at(p.start);
             let mut end = at(p.end);
             let cut_before = start > 0 && !(i > 0 && continues(&pieces[i - 1], p));
-            let cut_after = end < length && !pieces.get(i + 1).is_some_and(|next| continues(p, next));
+            let cut_after = end < length && end != own && !pieces.get(i + 1).is_some_and(|next| continues(p, next));
             if p.lead > 0.0 {
                 start = settle(channels, at(p.start - p.lead), start, rate);
             } else if cut_before {
@@ -205,8 +207,12 @@ mod tests {
     #[test]
     fn the_whole_recording_as_one_piece_comes_back_unchanged() {
         let signal: Vec<f32> = (0..2000).map(|i| ((i as f32) * 0.37).sin()).collect();
-        let out = render(std::slice::from_ref(&signal), RATE, &[piece(0.0, 2.0, 0.0, 0.0)]);
+        let out = render(std::slice::from_ref(&signal), RATE, usize::MAX, &[piece(0.0, 2.0, 0.0, 0.0)]);
         assert_eq!(out[0], signal, "a bypassed edit must be bit-identical");
+        // With a take after it, too.
+        let longer = [signal.clone(), vec![0.0; 1000], vec![0.3; 500]].concat();
+        let out = render(&[longer], RATE, signal.len(), &[piece(0.0, 2.0, 0.0, 0.0)]);
+        assert_eq!(out[0], signal);
     }
 
     #[test]
@@ -217,7 +223,7 @@ mod tests {
             .collect();
         // Keep up to the word ending at 0.98 s, with room to move into the
         // gap; then from 2.0 s.
-        let out = render(&[signal], RATE, &[piece(0.0, 0.98, 0.0, 0.3), piece(2.0, 3.0, 0.0, 0.0)]);
+        let out = render(&[signal], RATE, usize::MAX, &[piece(0.0, 0.98, 0.0, 0.3), piece(2.0, 3.0, 0.0, 0.0)]);
         let kept_first = out[0].len() - 1000 + 10;
         assert!(kept_first > 1000 && kept_first < 1200, "the cut moved into the silence: {kept_first}");
     }
@@ -227,7 +233,7 @@ mod tests {
         let a = vec![1.0f32; 1000];
         let b = vec![-1.0f32; 1000];
         let signal: Vec<f32> = a.into_iter().chain(b).collect();
-        let out = render(&[signal], RATE, &[piece(0.0, 0.5, 0.0, 0.0), piece(1.5, 2.0, 0.0, 0.0)]);
+        let out = render(&[signal], RATE, usize::MAX, &[piece(0.0, 0.5, 0.0, 0.0), piece(1.5, 2.0, 0.0, 0.0)]);
         let steps = out[0].windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
         assert!(steps < 0.5, "no sample-to-sample jump of a full step: {steps}");
         assert_eq!(out[0].len(), 1000 - 10);
@@ -242,7 +248,7 @@ mod tests {
                 ((i as f32 - centre) * 0.02).sin()
             })
             .collect();
-        let (_, placed) = render_placed(std::slice::from_ref(&signal), RATE, &[piece(0.0, 0.5, 0.0, 0.0), piece(1.5, 3.0, 0.0, 0.0)]);
+        let (_, placed) = render_placed(std::slice::from_ref(&signal), RATE, usize::MAX, &[piece(0.0, 0.5, 0.0, 0.0), piece(1.5, 3.0, 0.0, 0.0)]);
         let end = ((placed[0].start + placed[0].length) * f64::from(RATE)).round() as usize;
         let start = (placed[1].start * f64::from(RATE)).round() as usize;
         assert_eq!((end, start), (502, 1499), "both edges moved onto their crossings");
@@ -255,7 +261,7 @@ mod tests {
     fn the_places_are_where_the_pieces_landed() {
         // No crossings, so the edges stay where they were asked to be.
         let signal: Vec<f32> = (0..3000).map(|i| if i % 2 == 0 { 0.5 } else { 0.25 }).collect();
-        let (out, placed) = render_placed(&[signal], RATE, &[piece(0.0, 0.5, 0.0, 0.0), piece(1.5, 2.0, 0.0, 0.0)]);
+        let (out, placed) = render_placed(&[signal], RATE, usize::MAX, &[piece(0.0, 0.5, 0.0, 0.0), piece(1.5, 2.0, 0.0, 0.0)]);
         assert_eq!(placed[0], Placed { at: 0.0, start: 0.0, length: 0.5, fill: None });
         // The second fades in over the last 10 ms of the first.
         assert_eq!(placed[1], Placed { at: 0.49, start: 1.5, length: 0.5, fill: None });

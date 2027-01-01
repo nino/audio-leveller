@@ -17,11 +17,13 @@ use leveller_reader::edit::{self, EditMap, GroupStatus, Placed, PunchItem, Resol
 use leveller_reader::script::ScriptDoc;
 use serde::{Deserialize, Serialize};
 
-use crate::{Chapter, ExportStatus, Fetch, Hear, Model, Msg, Screen, Status, edit_time_near};
+use crate::{Chapter, TakeStage, ExportStatus, Fetch, Hear, Model, Msg, Screen, Status};
 use leveller_model::transcriber::{TRANSCRIBERS, WAV2VEC2_READING, transcriber};
 
 /// Script words in a label before it is cut short.
 const LABEL_WORDS: usize = 6;
+/// Script words shown either side of the ones being recorded.
+const TAKE_CONTEXT: usize = 12;
 /// Less taken out between two words than this is the edit's own crossfade
 /// margin, not something the person would call a cut.
 const MARK_MIN_SEC: f64 = 0.05;
@@ -94,6 +96,8 @@ pub enum ExportView {
 pub struct EditorView {
     /// The recording's length.
     pub duration: f64,
+    /// Where on the timeline after it each take starts.
+    pub take_starts: Vec<f64>,
     /// The edit's length.
     pub edit_duration: f64,
     pub hear: Hear,
@@ -104,8 +108,8 @@ pub struct EditorView {
     pub removed: Vec<(f64, f64)>,
     /// Of those, the ones the person cut by hand.
     pub cuts: Vec<(f64, f64)>,
-    /// How many peaks the shell holds for the recording; the frontend asks
-    /// for them again when this changes.
+    /// Which waveform the shell holds, or none yet; the frontend asks for it
+    /// again when this changes.
     pub envelope: usize,
     pub model: String,
     pub word_count: usize,
@@ -134,6 +138,25 @@ pub struct EditorView {
     pub long_pauses: usize,
     /// A correction of what was said, being written.
     pub said: Option<SaidView>,
+    /// Words being recorded again.
+    pub take: Option<TakeView>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TakeView {
+    /// The words, and the script either side of them to read into and out
+    /// of.
+    pub before: String,
+    pub text: String,
+    pub after: String,
+    /// "waiting", "recording", "finishing" while it is written to the disk,
+    /// or "placing" while it is listened to and put in the chapter.
+    pub stage: &'static str,
+    pub microphone: Option<String>,
+    pub problem: Option<String>,
+    /// The edit has a reading of the words, which can be played.
+    pub can_play: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -226,6 +249,9 @@ pub struct IssueView {
     pub can_cut: bool,
     /// Added words the person can say were a retake after all.
     pub can_retake: bool,
+    /// A retake the chapter's own recording has more than one take of, which
+    /// can be a repetition meant to be there, or no retake at all.
+    pub repeated: bool,
     pub group: Option<usize>,
     /// Open divergences just like this one, itself included, which one
     /// decision can settle together.
@@ -331,7 +357,8 @@ pub struct TakeLane {
 #[serde(rename_all = "camelCase")]
 pub struct EditView {
     pub id: String,
-    /// "cut", "script", "pickup", "takes", "retake", "pause".
+    /// "cut", "script", "pickup", "takes", "retake", "pause", "heard",
+    /// "said", "recorded".
     pub kind: &'static str,
     pub label: String,
     /// In the recording.
@@ -381,7 +408,13 @@ pub enum Input {
     Hear { hear: Hear },
     Cut { from: f64, to: f64 },
     Restore { from: f64, to: f64 },
-    Pickup { from: usize, to: usize },
+    AskTake { from: usize, to: usize },
+    AskTakeAt { id: String },
+    StartTake,
+    StopTake,
+    CancelTake,
+    ListTake,
+    PlayTakeWords,
     ShortenPause { start: f64, end: f64, keep: Option<f64> },
     ShortenAllPauses,
     AddPause { at: f64 },
@@ -436,7 +469,13 @@ impl From<Input> for Msg {
             Input::Hear { hear } => Msg::Hear(hear),
             Input::Cut { from, to } => Msg::Cut { from, to },
             Input::Restore { from, to } => Msg::Restore { from, to },
-            Input::Pickup { from, to } => Msg::Pickup { from, to },
+            Input::AskTake { from, to } => Msg::AskTake { from, to },
+            Input::AskTakeAt { id } => Msg::AskTakeAt(id),
+            Input::StartTake => Msg::StartTake,
+            Input::StopTake => Msg::StopTake,
+            Input::CancelTake => Msg::CancelTake,
+            Input::ListTake => Msg::ListTake,
+            Input::PlayTakeWords => Msg::PlayTakeWords,
             Input::ShortenPause { start, end, keep } => Msg::ShortenPause { start, end, keep },
             Input::ShortenAllPauses => Msg::ShortenAllPauses,
             Input::AddPause { at } => Msg::AddPause { at },
@@ -607,6 +646,16 @@ fn editor(model: &Model, p: &Project, doc: &ScriptDoc) -> EditorView {
     }
     marks(&mut words, p, map, &owners);
     pauses(&mut words, p, &model.pauses);
+    if model.hear == Hear::Original {
+        // The original is the chapter's own recording, and a word the edit
+        // takes from a take is on it where the chapter read it, if it did.
+        for (w, word) in words.iter_mut().enumerate() {
+            if owners[w].is_some_and(|k| a.passes[k].take.is_some()) {
+                let own = a.passes.iter().rev().filter(|p| p.take.is_none()).find_map(|p| p.read(w));
+                word.span = own.map(|r| (r.start, r.end));
+            }
+        }
+    }
 
     // How many open divergences share each kind and words, counted once
     // rather than per issue, which on a long chapter would be quadratic.
@@ -637,6 +686,7 @@ fn editor(model: &Model, p: &Project, doc: &ScriptDoc) -> EditorView {
         why: x.why.clone(),
         can_cut: x.kind == Kind::Insertion,
         can_retake: x.kind == Kind::Insertion && x.class != Class::Disfluency,
+        repeated: false,
         group: None,
         alike: alike(x),
     };
@@ -662,6 +712,7 @@ fn editor(model: &Model, p: &Project, doc: &ScriptDoc) -> EditorView {
             why: g.notes.join(" "),
             can_cut: false,
             can_retake: false,
+            repeated: g.passes.iter().filter(|&&k| a.passes[k].take.is_none()).count() > 1,
             group: Some(k),
             alike: 1,
         });
@@ -687,17 +738,30 @@ fn editor(model: &Model, p: &Project, doc: &ScriptDoc) -> EditorView {
     let script_edits = a
         .divergences
         .iter()
-        .filter(|x| d.resolution(&x.id) == Resolution::AcceptRead)
+        .filter(|x| d.resolution(&x.id) == Resolution::AcceptRead && d.live(a, x, &owners))
         .count();
 
+    let take = |(from, to): (usize, usize), stage| {
+        let (a, b) = (from.saturating_sub(TAKE_CONTEXT), (to + TAKE_CONTEXT).min(doc.words.len()));
+        TakeView {
+            before: if a < from { doc.excerpt(a, from) } else { String::new() },
+            text: doc.excerpt(from, to),
+            after: if to < b { doc.excerpt(to, b) } else { String::new() },
+            stage,
+            microphone: None,
+            problem: None,
+            can_play: model.words_in_edit(from, to).is_some(),
+        }
+    };
     EditorView {
         duration: a.duration,
+        take_starts: a.takes.iter().map(|t| t.start).collect(),
         edit_duration: map.duration(),
         hear: model.hear,
         map: map.placed.clone(),
         removed: removed(map, a.duration),
         cuts: d.cuts.clone(),
-        envelope: model.envelope.len(),
+        envelope: if model.envelope.is_empty() { 0 } else { model.envelopes },
         model: p.model.clone(),
         word_count: doc.words.len(),
         words,
@@ -719,6 +783,18 @@ fn editor(model: &Model, p: &Project, doc: &ScriptDoc) -> EditorView {
         clarity: a.clarity.exp().clamp(0.0, 1.0),
         pause_settings: model.settings.pauses,
         long_pauses: model.pauses.iter().filter(|x| x.shortened.is_none()).count(),
+        take: match &model.take {
+            Some(t) => Some(TakeView {
+                microphone: t.microphone.clone(),
+                problem: t.problem.clone(),
+                ..take((t.from, t.to), match t.stage {
+                    TakeStage::Waiting => "waiting",
+                    TakeStage::Recording => "recording",
+                    TakeStage::Finishing => "finishing",
+                })
+            }),
+            None => model.placing().map(|words| take(words, "placing")),
+        },
         said: model.said.as_ref().map(|s| SaidView { start: s.start, end: s.end, heard: s.heard.clone() }),
     }
 }
@@ -730,7 +806,9 @@ fn removed(map: &EditMap, duration: f64) -> Vec<(f64, f64)> {
     kept.sort_by(|x, y| x.0.total_cmp(&y.0));
     let mut out = Vec::new();
     let mut cursor = 0.0;
-    for (s, e) in kept {
+    // A take the edit plays lies after the recording, and takes nothing out
+    // of it.
+    for (s, e) in kept.into_iter().filter(|k| k.0 < duration) {
         if s > cursor + 1e-3 {
             out.push((cursor, s));
         }
@@ -801,7 +879,13 @@ fn pauses(words: &mut [WordView], p: &Project, pauses: &[edit::Pause]) {
         .filter_map(|(i, w)| w.span.map(|s| (s.0, i)))
         .collect();
     starts.sort_by(|x, y| x.0.total_cmp(&y.0));
-    let word_after = |t: f64| starts.get(starts.partition_point(|s| s.0 < t)).map(|s| s.1);
+    // In the same recording: the one after the chapter's last word is not
+    // before the first of a take.
+    let a = &p.analysis;
+    let word_after = |t: f64| {
+        let (start, w) = *starts.get(starts.partition_point(|s| s.0 < t))?;
+        (a.holds(t) && a.take_at(start) == a.take_at(t)).then_some(w)
+    };
     let d = &p.decisions;
     for x in pauses {
         let Some(w) = word_after(x.end - 0.05) else { continue };
@@ -901,8 +985,8 @@ fn take_folder(a: &Analysis, d: &edit::Decisions, doc: &ScriptDoc, map: &EditMap
                 reach: s.reach,
                 trimmed_start: s.trimmed_start,
                 trimmed_end: s.trimmed_end,
-                at: edit_time_near(map, s.start),
-                until: edit_time_near(map, s.end),
+                at: map.near(a, s.start),
+                until: map.near(a, s.end),
                 stretch: s.stretch,
             })
             .collect()
@@ -917,7 +1001,7 @@ fn take_folder(a: &Analysis, d: &edit::Decisions, doc: &ScriptDoc, map: &EditMap
     let at = if at.is_finite() {
         at
     } else {
-        edit::group_region(a, g).map_or(0.0, |(s, _)| edit_time_near(map, s))
+        edit::group_region(a, g).map_or(0.0, |(s, _)| map.near(a, s))
     };
     TakeFolder {
         group: k,
@@ -974,6 +1058,10 @@ pub(crate) fn edits(p: &Project, doc: &ScriptDoc) -> Vec<EditView> {
     for x in &a.divergences {
         let resolution = d.resolution(&x.id);
         let expected = || short(doc, x.from, x.to.max(x.from));
+        // Recorded again since: the take is in the list instead.
+        if matches!(resolution, Resolution::KeepScript | Resolution::AcceptRead) && !d.live(a, x, &owners) {
+            continue;
+        }
         let (kind, label) = match (resolution, x.kind) {
             (Resolution::Cut, _) => ("cut", format!("Cut “{}”", x.heard)),
             (Resolution::AcceptRead, Kind::Deletion) => ("script", format!("Script drops “{}”", expected())),
@@ -1001,6 +1089,17 @@ pub(crate) fn edits(p: &Project, doc: &ScriptDoc) -> Vec<EditView> {
     for (i, &(f, t)) in d.pickups.iter().enumerate() {
         let at = (f..t).find_map(|w| owners[w].and_then(|k| a.passes[k].read(w))).map_or(0.0, |r| r.start);
         out.push(EditView { id: format!("pickup:{i}"), kind: "pickup", label: format!("Re-record “{}”", short(doc, f, t)), at });
+    }
+    for (i, r) in p.recordings.iter().enumerate() {
+        let (label, at) = match r.words {
+            Some((f, t)) => {
+                let own = a.passes.iter().filter(|k| k.take.is_none());
+                let at = own.filter_map(|k| (f..t).find_map(|w| k.read(w))).map(|r| r.start).fold(f64::INFINITY, f64::min);
+                (format!("Recorded “{}”", short(doc, f, t)), if at.is_finite() { at } else { 0.0 })
+            }
+            None => (format!("Recorded {:.1} s", r.seconds), 0.0),
+        };
+        out.push(EditView { id: format!("take:{i}"), kind: "recorded", label, at });
     }
     for (i, &t) in d.overrides.retakes.iter().enumerate() {
         out.push(EditView { id: format!("retake:{i}"), kind: "retake", label: "Marked as a retake".into(), at: t });

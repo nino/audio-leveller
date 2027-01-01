@@ -23,7 +23,12 @@ describe("the edit map", () => {
   });
   test("a removed moment lands where the edit carries on", () => {
     const axis = axisOf(editor);
-    expect(nearestOnAxis(axis, map, 4)).toBe(3);
+    expect(nearestOnAxis(axis, map, 4, [])).toBe(3);
+    // Not in a take, which is later than the end of the chapter.
+    const withTake = [{ start: 0, end: 2, at: 0 }, { start: 12, end: 13, at: 2 }, { start: 3, end: 8, at: 3 }];
+    const edit = axisOf({ ...editor, map: withTake });
+    expect(nearestOnAxis(edit, withTake, 9, [12])).toBe(8);
+    expect(nearestOnAxis(axisOf({ ...editor, hear: "original" }), withTake, 12.5, [12])).toBe(10);
     expect(axis.joins).toEqual([3]);
     expect(axisOf({ ...editor, hear: "original" }).toAxis(4)).toBe(4);
   });

@@ -7,6 +7,7 @@
 
 pub mod models;
 pub mod reader;
+pub mod takes;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

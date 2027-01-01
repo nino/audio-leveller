@@ -1384,3 +1384,57 @@ body.inactive .toolbar {
 .said-row .aqua-button {
   white-space: nowrap;
 }
+
+/* Recording words again: the same sheet, with the words to read large. */
+.take-words {
+  max-height: 180px;
+  margin: 0 0 8px;
+  overflow-y: auto;
+  font: 17px/1.5 Palatino, "Palatino Linotype", Georgia, serif;
+  color: #111;
+}
+
+.take-words .dim {
+  color: #999;
+}
+
+.take-words b {
+  font-weight: normal;
+}
+
+.take-microphone {
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #555;
+}
+
+.meter {
+  flex: 1;
+  min-width: 40px;
+  height: 8px;
+  overflow: hidden;
+  border: 1px solid #8e8e8e;
+  border-radius: 4px;
+  background: #e2e4e8;
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.2);
+}
+
+.meter > div {
+  height: 100%;
+  background: linear-gradient(to bottom, #8fdc7a, #46a830);
+}
+
+.meter > div.over {
+  background: linear-gradient(to bottom, #f08a7e, #c8382a);
+}
+
+/* As tall as the buttons it takes the place of, so nothing under it moves. */
+.take-sheet .said-row {
+  min-height: 24px;
+}
+
+.take-sheet .status {
+  margin: 6px 0 0;
+}
