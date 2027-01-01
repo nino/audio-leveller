@@ -70,6 +70,14 @@ pub fn thread(app: AppHandle, commands: Receiver<Microphone>) {
     }
 }
 
+/// What is being recorded.
+struct Recording {
+    file: TakeWriter,
+    awake: Option<Awake>,
+    /// Why it ended, when nobody ended it.
+    cut_short: Option<String>,
+}
+
 /// Keeps the screen on for as long as it is held: a session is minutes of
 /// reading from it with nobody touching the computer.
 struct Awake {
@@ -102,7 +110,7 @@ struct Ears {
     source: Option<Source>,
     /// When opening it was last tried.
     tried: Option<Instant>,
-    take: Option<(TakeWriter, Option<Awake>)>,
+    take: Option<Recording>,
     heard: Vec<f32>,
     /// When something other than an exact zero was last heard.
     sound_at: Instant,
@@ -130,8 +138,8 @@ impl Ears {
     }
 
     fn discard(&mut self) {
-        if let Some((take, _)) = self.take.take() {
-            take.discard();
+        if let Some(take) = self.take.take() {
+            take.file.discard();
         }
     }
 
@@ -143,7 +151,7 @@ impl Ears {
         // What was heard before is not in the take.
         source.start();
         match TakeWriter::create(recording, source.channels(), source.sample_rate()) {
-            Ok(take) => self.take = Some((take, Some(Awake::new()))),
+            Ok(file) => self.take = Some(Recording { file, awake: Some(Awake::new()), cut_short: None }),
             Err(e) => publish(&self.app, Msg::Taken(Err(e.to_string()))),
         }
     }
@@ -170,12 +178,12 @@ impl Ears {
             publish(&self.app, Msg::MicrophoneSilent(silent));
         }
         let mut stopped = failure;
-        if let Some((take, _)) = &mut self.take
-            && let Err(e) = take.append(&self.heard)
+        if let Some(take) = &mut self.take
+            && let Err(e) = take.file.append(&self.heard)
         {
             stopped = Some(e.to_string());
         }
-        let seconds = self.take.as_ref().map(|(take, _)| take.seconds());
+        let seconds = self.take.as_ref().map(|take| take.file.seconds());
         let _ = self.app.emit("microphone", Meter { peak, seconds });
         if stopped.is_some() {
             self.source = None;
@@ -193,11 +201,13 @@ impl Ears {
 
     /// End the take, if one is being recorded, and hand it over.
     fn finish(&mut self, cut_short: Option<String>) {
-        let Some((take, awake)) = &mut self.take else { return };
-        *awake = None;
-        match take.finish() {
+        let Some(take) = &mut self.take else { return };
+        take.awake = None;
+        // Why it ended is still so when only the second try can write it.
+        take.cut_short = take.cut_short.take().or(cut_short);
+        match take.file.finish() {
             Ok((file, seconds)) => {
-                self.take = None;
+                let cut_short = self.take.take().and_then(|take| take.cut_short);
                 // Where that cannot be told, all of it as it is.
                 let (spoken, level) = crate::heard_in(&self.app, &file).unwrap_or(((0.0, seconds), Matched::default()));
                 publish(&self.app, Msg::Taken(Ok(Taken { file, seconds, spoken, level, cut_short })));

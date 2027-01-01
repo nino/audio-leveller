@@ -619,13 +619,7 @@ pub fn analyse_recording(
     let kept = kept.reopened(audio.seconds());
     audio.put(recording, &audio.beside(kept.parts), true)?;
     let inputs = prepare(recording, &audio, script, transcriber, progress, true)?.ok_or(ReaderError::NoModel)?;
-    let mut decisions = kept.decisions;
-    // A session whose file is gone has nothing read in it now, and minutes of
-    // silence are no part of the edit. Before the analysis, which saves them.
-    for (_, from, to) in audio.missing() {
-        decisions.cut(from, to);
-    }
-    let project = analyse_inputs(&inputs, decisions)?;
+    let project = analyse_inputs(&inputs, kept.decisions)?;
     Ok((project, audio, inputs))
 }
 
@@ -682,6 +676,8 @@ pub struct Inputs {
     ends: Vec<usize>,
     /// The length of the chapter's own recording, to the sample.
     duration: f64,
+    /// Where it is silent: see [`Analysis::silent`].
+    silent: Vec<(f64, f64)>,
     /// The alignments worked out so far, so a correction aligns only the
     /// words it moved.
     memo: Memo,
@@ -735,6 +731,7 @@ impl Inputs {
             levels: self.levels[..frames].to_vec(),
             ends: self.ends[..=kept].to_vec(),
             duration: audio.seconds(),
+            silent: audio.missing().map(|(_, from, to)| (from, to)).collect(),
             memo: self.memo.up_to(frames),
         };
         let doc = ScriptDoc::parse(&self.script);
@@ -880,6 +877,7 @@ pub fn prepare(
         // the sample: the model's frames round it, and an edit that cut
         // nothing must still be the whole recording.
         duration: audio.seconds(),
+        silent: audio.missing().map(|(_, from, to)| (from, to)).collect(),
         memo: Memo::default(),
     };
     if &inputs.parts == parts {
@@ -912,6 +910,7 @@ pub fn analyse_inputs(inputs: &Inputs, decisions: Decisions) -> Result<Project, 
         &inputs.memo,
     );
     analysis.duration = inputs.duration;
+    analysis.silent = inputs.silent.clone();
     let project = Project {
         version: PROJECT_VERSION,
         script: inputs.script.clone(),
@@ -1306,13 +1305,25 @@ mod tests {
 
         // Without the file of one, what was read in it is to be read again,
         // and its silence is not in the edit.
-        std::fs::remove_file(crate::takes::takes_dir(&wav).join(&two.file)).unwrap();
+        let file = crate::takes::takes_dir(&wav).join(&two.file);
+        let moved = file.with_extension("away");
+        std::fs::rename(&file, &moved).unwrap();
+        let all = ChapterAudio::read(&wav, &both.parts).unwrap();
+        let listened = std::fs::read(Cache::of_take(&wav, &two.file).emissions()).unwrap();
+        assert_eq!(all.missing_from(&both.decisions.pieces(&both.analysis)), Some(two.file.as_str()));
         let (gone, audio, _) = analysed(None);
         assert_eq!(audio.missing().count(), 1);
         assert!(gone.analysis.unread.contains(&(6, 12)), "{:?}", gone.analysis.unread);
-        let (_, from, to) = audio.missing().next().unwrap();
-        assert!(gone.decisions.pieces(&gone.analysis).iter().all(|p| p.start >= to - 0.011 || p.end <= from + 0.011));
-        assert_eq!(load_project(&wav).unwrap().unwrap().decisions.cuts, gone.decisions.cuts);
+        let saved = load_project(&wav).unwrap().unwrap();
+        for p in [&gone, &saved] {
+            assert_eq!(audio.missing_from(&p.decisions.pieces(&p.analysis)), None);
+        }
+        // With the file there again, so is everything.
+        std::fs::rename(&moved, &file).unwrap();
+        std::fs::write(Cache::of_take(&wav, &two.file).emissions(), listened).unwrap();
+        let (again, audio, _) = analysed(None);
+        assert_eq!(audio.missing().count(), 0);
+        assert_eq!((&again.analysis, &again.decisions), (&both.analysis, &saved.decisions));
 
         // And without a project that can be read it is left as it was, since
         // there is no recording to begin again from.

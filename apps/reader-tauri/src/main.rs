@@ -411,6 +411,11 @@ fn open(app: &AppHandle, path: PathBuf) {
     // writes a fresh one.
     let (project, unreadable) = match reader::load_project(&path) {
         Ok(project) => (project.map(Box::new), None),
+        // Without a recording there is nothing for it to open as.
+        Err(e) if !path.is_file() => {
+            publish(app, Msg::Notice(format!("{} could not be opened: {e}", reader::project_dir(&path).display())));
+            return;
+        }
         Err(e) => (None, Some(e)),
     };
     *app.state::<Shell>().audio.lock().expect("the audio lock") = None;
@@ -422,6 +427,7 @@ fn open(app: &AppHandle, path: PathBuf) {
         other => (other, None),
     };
     let parts = project.as_ref().map(|p| p.parts.clone()).unwrap_or_default();
+    let was_silent = project.as_ref().is_some_and(|p| !p.analysis.silent.is_empty());
     publish(app, Msg::Opened { recording: path.clone(), project });
     remember(&path);
     if let Some(script) = stale_script {
@@ -437,7 +443,11 @@ fn open(app: &AppHandle, path: PathBuf) {
     std::thread::spawn(move || match ChapterAudio::read(&path, &parts) {
         Ok(audio) => {
             let missing: Vec<&str> = audio.missing().map(|(file, ..)| file).collect();
-            let notice = (!missing.is_empty()).then(|| format!("{} could not be read. What was read in it is silent.", missing.join(", ")));
+            let notice = if !missing.is_empty() {
+                Some(format!("{} could not be read. What was read in it is silent.", missing.join(", ")))
+            } else {
+                was_silent.then(|| "A recording that was missing can be read now. Check the reading again to put it back in.".into())
+            };
             hold(&app, path.clone(), audio);
             if let Some(notice) = notice {
                 publish(&app, Msg::Notice(notice));
@@ -847,8 +857,7 @@ fn write_outputs(
     };
     // Silence in the middle of a chapter is not something to find out from a
     // listener.
-    let pieces = project.decisions.pieces(&project.analysis);
-    if let Some((file, ..)) = audio.missing().find(|&(_, from, to)| pieces.iter().any(|p| p.start < to && p.end > from)) {
+    if let Some(file) = audio.missing_from(&project.decisions.pieces(&project.analysis)) {
         return Err(format!("{file} could not be read. Check the reading again, and record what was in it."));
     }
     let edited = reader::write_edit(&recording, &audio.audio, project).map_err(|e| e.to_string())?;

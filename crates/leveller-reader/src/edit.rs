@@ -680,6 +680,24 @@ impl Decisions {
         out
     }
 
+    /// The first word of the script that is still to be read: where the
+    /// reading stopped ([`Analysis::read_until`]), past any sentences from
+    /// there on that the edit has from takes. Whole ones only: a take can run
+    /// a word or two into the next, and that is not where to begin reading.
+    pub fn read_until(&self, analysis: &Analysis, doc: &ScriptDoc) -> Option<usize> {
+        let words = doc.words.len();
+        let mut from = analysis.read_until(words)?;
+        let owners = self.owners(analysis, words);
+        while from < words {
+            let (_, end) = doc.sentences_around(from, from + 1);
+            if !owners[from..end].iter().all(|k| k.is_some_and(|k| analysis.passes[k].take.is_some())) {
+                return Some(from);
+            }
+            from = end;
+        }
+        None
+    }
+
     /// Whether a divergence is in audio the comps keep. One in a pass the
     /// comp does not take is in audio that will be cut, so it is not worth
     /// anyone's attention. A group whose takes are all kept has no comp, so
@@ -850,7 +868,8 @@ impl Decisions {
         for (span, window) in in_takes {
             out = subtract(out, &[span], window);
         }
-        merge(subtract(out, &self.cuts, CUT_WINDOW))
+        // What is silent goes at its very edges, where sessions are faded.
+        merge(subtract(subtract(out, &self.cuts, CUT_WINDOW), &analysis.silent, 0.0))
     }
 
     /// The silences the text offers to tighten: each one the edit plays
@@ -1395,17 +1414,20 @@ pub fn pause_point(analysis: &Analysis, source: f64) -> f64 {
         .map_or(source, |(a, b)| (a + b) / 2.0)
 }
 
+/// What of a stretch is in none of `silent`.
+fn outside(stretch: (f64, f64), silent: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    subtract(vec![Piece::span(stretch.0, stretch.1)], silent, 0.0).into_iter().map(|p| (p.start, p.end)).collect()
+}
+
 /// A stretch of the recording to fill an added pause with: the quietest
 /// part of any silence long enough to hold one, judged by its loudest peak
 /// so a click or a breath rules a stretch out. `envelope` holds the peak of
 /// every `envelope_sec` of the recording; without it, the longest silence.
-/// Nothing at all is not the quiet of a room, and is taken only when there is
-/// no other.
 ///
 /// Only the chapter's own: a take has its own room and microphone, and can be
-/// taken away again.
+/// taken away again. Nor where there is silence for want of a file.
 pub fn room_tone(analysis: &Analysis, envelope: &[f32], envelope_sec: f64) -> Option<(f64, f64)> {
-    let own = silences(analysis).into_iter().filter(|s| s.1 <= analysis.duration);
+    let own = silences(analysis).into_iter().flat_map(|s| outside(s, &analysis.silent)).filter(|s| s.1 <= analysis.duration);
     let candidates = own.filter_map(|(a, b)| {
         let (a, b) = (a + TONE_MARGIN, b - TONE_MARGIN);
         let length = (b - a).min(TONE_MAX);
@@ -1418,8 +1440,7 @@ pub fn room_tone(analysis: &Analysis, envelope: &[f32], envelope_sec: f64) -> Op
         let (i, j) = ((a / envelope_sec) as usize, ((b / envelope_sec).ceil() as usize).min(envelope.len()));
         envelope.get(i..j).map_or(0.0, |peaks| peaks.iter().copied().fold(0.0f32, f32::max))
     };
-    let tone = |s: (f64, f64)| Some(loudest(s)).filter(|&peak| peak > 0.0).unwrap_or(f32::INFINITY);
-    candidates.min_by(|&x, &y| tone(x).total_cmp(&tone(y)).then((y.1 - y.0).total_cmp(&(x.1 - x.0))))
+    candidates.min_by(|&x, &y| loudest(x).total_cmp(&loudest(y)).then((y.1 - y.0).total_cmp(&(x.1 - x.0))))
 }
 
 /// The pieces with each added pause put in: the piece it falls in is split
@@ -1427,7 +1448,9 @@ pub fn room_tone(analysis: &Analysis, envelope: &[f32], envelope_sec: f64) -> Op
 fn add_pauses(analysis: &Analysis, pieces: Vec<Piece>, added: &[AddedPause]) -> Vec<Piece> {
     let mut out = pieces;
     for pause in added.iter().filter(|p| analysis.holds(p.at)) {
-        let (t0, t1) = pause.tone;
+        // Tone that was in a file that is gone is another room now.
+        let gone = analysis.silent.iter().any(|&(a, b)| a < pause.tone.1 && b > pause.tone.0);
+        let (t0, t1) = gone.then(|| room_tone(analysis, &[], 1.0)).flatten().unwrap_or(pause.tone);
         let length = t1 - t0;
         if length <= 1e-3 {
             continue;
@@ -1932,11 +1955,6 @@ mod tests {
         if let Some((_, to)) = room_tone(&a, &envelope, 0.01) {
             assert!(to <= a.duration);
         }
-        // Nor what is not a room at all, while there is one.
-        let (_, a2) = analyse_takes(STORY, TOLD, &[]);
-        let picked = room_tone(&a2, &[], 0.01).expect("a silence long enough for tone");
-        let gone: Vec<f32> = (0..(a2.end() * 100.0) as usize).map(|k| if (picked.0..picked.1).contains(&(k as f64 * 0.01)) { 0.0 } else { 0.1 }).collect();
-        assert_ne!(room_tone(&a2, &gone, 0.01), Some(picked));
         // A pause near the end, and then the end cut off with it.
         let mut d = Decisions::default();
         let tone = (0.0, 0.3);
@@ -1948,6 +1966,46 @@ mod tests {
         assert!(pieces.last().unwrap().fill.is_some(), "{pieces:?}");
         let map = EditMap::new(&d.pieces(&a).into_iter().filter(|p| p.fill.is_none()).collect::<Vec<_>>());
         assert_eq!(map.near(&a, at), map.duration());
+    }
+
+    #[test]
+    fn what_is_silent_for_want_of_a_file_is_not_in_the_edit_or_its_pauses() {
+        let (_, a) = analyse_takes(STORY, TOLD, &[]);
+        let tone = room_tone(&a, &[], 0.01).expect("a silence long enough for tone");
+        let mut d = Decisions::default();
+        assert!(d.add_pause(a.duration - 0.05, 1.0, tone));
+        let gone = Analysis { silent: vec![(tone.0 - 0.1, tone.1 + 0.1)], ..a.clone() };
+        assert_ne!(room_tone(&gone, &[], 0.01), Some(tone));
+        let (from, to) = gone.silent[0];
+        let pieces = d.pieces(&gone);
+        assert!(pieces.iter().filter(|p| p.fill.is_none()).all(|p| p.end <= from || p.start >= to), "{pieces:?}");
+        assert!(room_tone(&gone, &[], 0.01).is_some());
+        assert!(pieces.iter().all(|p| p.end <= from || p.start >= to), "{pieces:?}");
+        // With the file there again nothing was decided about it.
+        assert!(d.pieces(&a).iter().any(|p| p.start < from && p.end > to));
+    }
+
+    #[test]
+    fn sentences_the_edit_has_from_a_take_are_not_left_to_read() {
+        const TWO: &str = "The old cat sat by the fire. It was late. The dog was out.";
+        let doc = ScriptDoc::parse(TWO);
+        let left = |takes: &[(&str, Option<(usize, usize)>)]| {
+            let (_, a) = analyse_takes(TWO, "the old cat sat by the fire", takes);
+            (Decisions::default().read_until(&a, &doc), a)
+        };
+        assert_eq!(left(&[]).0, Some(7));
+        let (from, a) = left(&[("it was late", Some((7, 10)))]);
+        assert_eq!(from, Some(10));
+        assert_eq!(left(&[("it was late the dog was out", Some((7, 14)))]).0, None);
+        // Not one it was only begun in.
+        assert_eq!(left(&[("sat by the fire it was", Some((3, 7)))]).0, Some(7));
+        // Nor one it was taken out of again.
+        let mut d = Decisions::default();
+        for g in &a.groups {
+            d.set_status(g, GroupStatus::Rejected);
+        }
+        assert!(!a.groups.is_empty());
+        assert_eq!(d.read_until(&a, &doc), Some(7));
     }
 
     #[test]

@@ -22,6 +22,7 @@ use leveller_dsp::loudness::{Weighted, loudness_from_mean_square};
 use leveller_dsp::signal::to_db;
 use leveller_model::wav2vec2::{self, FRAME_SAMPLES, FRAME_SEC};
 use leveller_reader::analysis::{Analysis, Take};
+use leveller_reader::edit::Piece;
 use leveller_wav::{Audio, SampleFormat};
 use serde::{Deserialize, Serialize};
 
@@ -161,6 +162,9 @@ const SAME_DB: f64 = 0.1;
 /// and how far under the loud parts a whisper can be.
 const OVER_ROOM_DB: f64 = 10.0;
 const WHISPER_RANGE_DB: f64 = 45.0;
+/// How far from the rest of the reading a whisper still belongs to it: more
+/// than the pause between two paragraphs.
+const NEAR_SEC: f64 = 2.0;
 /// What is kept of a session before its first syllable, for the breath, and
 /// after its last, for the pause there would have been had it gone on. The
 /// rest is somebody settling down to read, and getting up again.
@@ -238,7 +242,7 @@ pub fn matched(chapter: &ChapterAudio, reading: &Reading, take: &Signal) -> Matc
     // channel of two is as loud as half of it in both.
     let mono = take.to_mono();
     let frames = loudness_frames(&vec![mono.clone(); signal.channel_count()], take.sample_rate());
-    let spoken = spoken_frames(&frames, SPEECH_RANGE_DB);
+    let spoken = spoken_frames(&frames);
     let gain_db = match (level(&reading.around), speech_level(&frames[spoken.clone()])) {
         (Some(around), Some(take_level)) => {
             let words = level(&reading.words).unwrap_or(around);
@@ -256,17 +260,27 @@ pub fn matched(chapter: &ChapterAudio, reading: &Reading, take: &Signal) -> Matc
 /// The seconds of a recording somebody is reading in, with room for a breath
 /// before and a pause after: what of it a session puts in the chapter.
 ///
-/// Further down than [`SPEECH_RANGE_DB`], to where the room begins: what is
-/// left out here is not in the chapter at all, and a last line can be a
-/// whisper.
+/// What is left out here is not in the chapter at all, and a last line can be
+/// a whisper, so it goes on from what is surely speech with anything over the
+/// room that is near it. Not with what is further off: that is the chair, and
+/// the seconds of settling down between it and the first word.
 pub fn spoken(recording: &Signal) -> (f64, f64) {
     let frames = loudness_frames(&[recording.to_mono()], recording.sample_rate());
-    let mut sorted = frames.clone();
-    sorted.sort_by(f64::total_cmp);
-    let room = sorted.get(sorted.len() / 10).copied().unwrap_or_default() * ratio(OVER_ROOM_DB);
-    let range = loud(&frames).map_or(SPEECH_RANGE_DB, |loud| 10.0 * (loud / room.max(1e-12)).log10());
-    let spoken = spoken_frames(&frames, range.clamp(SPEECH_RANGE_DB, WHISPER_RANGE_DB));
     let frame = |seconds: f64| (seconds / LEVEL_FRAME_SEC).round() as usize;
+    let mut spoken = spoken_frames(&frames);
+    if let Some(loud) = loud(&frames) {
+        let mut sorted = frames.clone();
+        sorted.sort_by(f64::total_cmp);
+        let room = sorted[sorted.len() / 10] * ratio(OVER_ROOM_DB);
+        let quiet = room.clamp(loud / ratio(WHISPER_RANGE_DB), loud / ratio(SPEECH_RANGE_DB));
+        let syllable = |f: &usize| frames.get(*f..*f + SYLLABLE_FRAMES).is_some_and(|s| s.iter().all(|&z| z >= quiet));
+        while let Some(f) = (spoken.end..spoken.end + frame(NEAR_SEC)).rev().find(syllable) {
+            spoken.end = f + SYLLABLE_FRAMES;
+        }
+        while let Some(f) = (spoken.start.saturating_sub(frame(NEAR_SEC))..spoken.start).find(syllable) {
+            spoken.start = f;
+        }
+    }
     let from = spoken.start.saturating_sub(frame(LEAD_SEC));
     let to = (spoken.end + frame(TAIL_SEC)).min(frames.len());
     (from as f64 * LEVEL_FRAME_SEC, to as f64 * LEVEL_FRAME_SEC)
@@ -301,11 +315,11 @@ fn loud(frames: &[f64]) -> Option<f64> {
 }
 
 /// From the first syllable to the last, without the wait before them and the
-/// click of the key after: what is within `range_db` of the loud parts.
-fn spoken_frames(frames: &[f64], range_db: f64) -> Range<usize> {
+/// click of the key after.
+fn spoken_frames(frames: &[f64]) -> Range<usize> {
     let all = 0..frames.len();
     let Some(loud) = loud(frames) else { return all };
-    let quiet = loud / ratio(range_db);
+    let quiet = loud / ratio(SPEECH_RANGE_DB);
     let syllable = |f: &usize| frames[*f..*f + SYLLABLE_FRAMES].iter().all(|&z| z >= quiet);
     let mut starts = (0..(frames.len() + 1).saturating_sub(SYLLABLE_FRAMES)).filter(syllable);
     let Some(first) = starts.next() else { return all };
@@ -401,6 +415,14 @@ impl ChapterAudio {
         let spans = laid(self.opened_seconds(), &self.parts.sessions);
         let silent = self.parts.sessions.iter().zip(spans).filter(|(s, _)| self.missing.contains(s));
         silent.map(|(s, span)| (s.file.as_str(), span.start as f64 * FRAME_SEC, span.end as f64 * FRAME_SEC))
+    }
+
+    /// The first of those that `pieces` of the chapter play from, by more than
+    /// a time is off by once it has been written down and read back.
+    pub fn missing_from(&self, pieces: &[Piece]) -> Option<&str> {
+        const OFF: f64 = 1e-3;
+        let plays = |from: f64, to: f64| pieces.iter().any(|p| p.start < to - OFF && p.end > from + OFF);
+        self.missing().find(|&(_, from, to)| plays(from, to)).map(|(file, ..)| file)
     }
 
     /// How many samples of it are the chapter's own recording, which comes
@@ -962,6 +984,10 @@ mod tests {
         read.iter_mut().enumerate().for_each(|(i, s)| *s += ((i * 7919) % 101) as f32 * 1e-5 - 5e-4);
         let (from, to) = spoken(&Signal::mono(48_000, read));
         assert!((from - 3.7).abs() < 0.03 && (to - 13.7).abs() < 0.15, "{from} {to}");
+        // But not the chair, as loud as that, well before the first word.
+        let read = [room(0.5), voice(48_000, 0.2, 0.006), room(3.3), voice(48_000, 6.2, 0.1), room(3.0)].concat();
+        let (from, to) = spoken(&Signal::mono(48_000, read));
+        assert!((from - 3.7).abs() < 0.03 && (to - 10.7).abs() < 0.03, "{from} {to}");
     }
 
     #[test]

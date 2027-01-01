@@ -492,6 +492,12 @@ pub struct Analysis {
     pub groups: Vec<RetakeGroup>,
     /// Script words `from..to` no pass read.
     pub unread: Vec<(usize, usize)>,
+    /// Stretches of the chapter's own recording that were silent because the
+    /// file they are from could not be read. They are left out of the edit,
+    /// and are worked out again with every analysis, not decided: when the
+    /// file is back, so is what was read in it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub silent: Vec<(f64, f64)>,
     /// The reader's own pause after a word, by what follows it in the script:
     /// within a phrase, at a comma, at a sentence end, at a paragraph end.
     pub pauses: Pauses,
@@ -508,8 +514,7 @@ impl Analysis {
     /// about tomorrow, can be taken for the last line of a chapter that is
     /// half read. Nor the first that was not: a word left out on page one is
     /// not where the reading stopped. It is where the most was read before
-    /// and the least after, a word read weighing as much as several not; and
-    /// past any words from there on that a take has read already.
+    /// and the least after, a word read weighing as much as several not.
     pub fn read_until(&self, words: usize) -> Option<usize> {
         const READ: i64 = 4;
         let mut read = vec![false; words];
@@ -525,8 +530,7 @@ impl Analysis {
                 (until, most) = (w + 1, so_far);
             }
         }
-        let in_a_take = |w: usize| self.passes.iter().any(|p| p.take.is_some() && p.words.iter().any(|r| r.word == w));
-        (until..words).find(|&w| !in_a_take(w))
+        (until < words).then_some(until)
     }
 
     /// Where the timeline ends, takes and all.
@@ -1504,6 +1508,7 @@ pub fn analyse_remembering(
 
     Analysis {
         duration: timeline.recording,
+        silent: Vec::new(),
         takes: timeline.takes.to_vec(),
         passes,
         jumps,
@@ -1928,9 +1933,6 @@ mod tests {
         // And in a take it is not the chapter's reading at all.
         stray.passes[1].take = Some(0);
         assert_eq!(stray.read_until(90), Some(40));
-        // But what is left and is in one is not left to read.
-        stray.passes[1].words.iter_mut().zip(40..).for_each(|(r, w)| r.word = w);
-        assert_eq!((stray.read_until(90), stray.read_until(42)), (Some(42), None));
         // Nor is a word left out near the start where it stopped.
         let mut skipped = a.clone();
         skipped.passes[0].words.retain(|r| r.word != 3);

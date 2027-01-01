@@ -365,7 +365,7 @@ impl Chapter {
             let order = suggestion_order(p, doc.words.len(), &default_hidden());
             let left = order.iter().filter(|o| o.2).count();
             let words = doc.words.len();
-            let to_read = p.analysis.read_until(words).map_or(0, |from| words - from);
+            let to_read = p.decisions.read_until(&p.analysis, &doc).map_or(0, |from| words - from);
             (left, order.len(), view::edits(p, &doc).len(), words, to_read)
         });
         Self {
@@ -679,7 +679,8 @@ impl Model {
     /// The first word of the script that is still to be read, if the reading
     /// has not come to its end.
     fn resume(&self) -> Option<usize> {
-        self.project.as_ref()?.analysis.read_until(self.doc.as_ref()?.words.len())
+        let project = self.project.as_ref()?;
+        project.decisions.read_until(&project.analysis, self.doc.as_ref()?)
     }
 
     /// The analysis is running. An export may run alongside decisions, since
